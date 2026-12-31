@@ -27,6 +27,10 @@ LINK = "120000"
 MAX_FILE = 512 * 1024**2  # a file is held in memory, and the server has 2 GB
 MAX_PATH = 4096  # in bytes, as on Linux
 MAX_LINK = 4096
+# These bound the memory that names and folders take, which the limits on contents do not.
+MAX_DEPTH = 100  # parts in a path
+MAX_ENTRIES = 200_000  # files and folders in one source
+MAX_DIRECTORY = 32 * 1024**2  # a zip's listing, which zipfile loads whole
 LFS_PREFIX = b"version https://git-lfs.github.com/spec/v1"
 
 
@@ -51,9 +55,10 @@ class _Tree:
     """The paths seen so far, refusing any that could not all exist in one folder."""
 
     def __init__(self):
-        # Folder path ("" is the root) to {name: (mode, hash)}; a subfolder's value is None.
-        # A folder is always added after its parent.
-        self._folders: dict[str, dict] = {"": {}}
+        # A folder is {name: folder, or (mode, hash) for a file or link}. Each name is kept
+        # once, so that deep paths cost no more than their parts.
+        self._root: dict = {}
+        self._size = 0  # files and folders
 
     def add(self, path: str, mode: str, data: bytes | None = None) -> None:
         """Take in one path. The data is only needed for a path that hash() will cover."""
@@ -70,44 +75,54 @@ class _Tree:
             or any(part in ("", ".", "..") for part in parts)
         ):
             raise SourceError(f"{path!r}: unsafe path")
+        if len(parts) > MAX_DEPTH:
+            raise SourceError(f"{path!r} has more than {MAX_DEPTH} parts")
         if any(part.casefold() == ".git" for part in parts):
             raise SourceError(f"{path!r}: .git folders are not allowed")
         if mode not in MODES:
             raise SourceError(f"{path!r}: unsupported file mode {mode}")
 
-        folder = ""
-        for part in parts[:-1]:
-            child = f"{folder}/{part}" if folder else part
-            if child not in self._folders:
-                if existing := self._folders[folder].get(part):
-                    kind = "a link" if existing[0] == LINK else "a file"
-                    raise SourceError(f"{path!r}: {child!r} is {kind}, not a folder")
-                self._folders[folder][part] = None
-                self._folders[child] = {}
+        folder = self._root
+        for depth, part in enumerate(parts[:-1], 1):
+            child = folder.get(part)
+            if child is None:
+                self._count()
+                child = folder[part] = {}
+            elif not isinstance(child, dict):
+                kind = "a link" if child[0] == LINK else "a file"
+                above = "/".join(parts[:depth])
+                raise SourceError(f"{path!r}: {above!r} is {kind}, not a folder")
             folder = child
-        if path in self._folders:
+        existing = folder.get(parts[-1])
+        if isinstance(existing, dict):
             kind = "a link" if mode == LINK else "a file"
             raise SourceError(f"{path!r} is both a folder and {kind}")
-        if parts[-1] in self._folders[folder]:
+        if existing is not None:
             raise SourceError(f"{path!r} appears twice")
-        digest = None if data is None else _git_hash(b"blob", data)
-        self._folders[folder][parts[-1]] = (mode, digest)
+        self._count()
+        folder[parts[-1]] = (mode, None if data is None else _git_hash(b"blob", data))
+
+    def _count(self) -> None:
+        self._size += 1
+        if self._size > MAX_ENTRIES:
+            raise SourceError(f"there are more than {MAX_ENTRIES} files and folders")
 
     def hash(self) -> str:
         """The Git tree ID."""
-        hashes: dict[str, bytes] = {}
-        for folder, children in reversed(self._folders.items()):
-            records = []
-            for name, value in children.items():
-                if value is None:
-                    mode, digest = "40000", hashes[f"{folder}/{name}" if folder else name]
-                    order = name.encode() + b"/"  # Git sorts a folder as if it ended in "/"
-                else:
-                    mode, digest = value
-                    order = name.encode()
-                records.append((order, b"%s %s\0%s" % (mode.encode(), name.encode(), digest)))
-            hashes[folder] = _git_hash(b"tree", b"".join(record for _, record in sorted(records)))
-        return hashes[""].hex()
+        return _hash_folder(self._root).hex()
+
+
+def _hash_folder(folder: dict) -> bytes:
+    records = []
+    for name, value in folder.items():
+        if isinstance(value, dict):
+            mode, digest = "40000", _hash_folder(value)  # no deeper than MAX_DEPTH
+            order = name.encode() + b"/"  # Git sorts a folder as if it ended in "/"
+        else:
+            mode, digest = value
+            order = name.encode()
+        records.append((order, b"%s %s\0%s" % (mode.encode(), name.encode(), digest)))
+    return _git_hash(b"tree", b"".join(record for _, record in sorted(records)))
 
 
 def _check_link(path: str, target: bytes) -> None:
@@ -145,18 +160,26 @@ def tree_id(entries: Iterable[Entry]) -> str:
     tree = _Tree()
     for entry in entries:
         tree.add(entry.path, entry.mode, entry.data)
+        del entry  # not to hold one file while the next is produced
     return tree.hash()
 
 
 def write_zip(entries: Iterable[Entry], out: Path) -> None:
-    """The same entries in the same order give the same bytes."""
+    """The same entries in the same order give the same bytes.
+
+    Entries are checked as unpack checks them. After a SourceError the file is incomplete.
+    """
+    tree = _Tree()
     with zipfile.ZipFile(out, "w") as archive:
         for entry in entries:
+            tree.add(entry.path, entry.mode)
+            _check_data(entry.path, entry.mode, entry.data)
             info = zipfile.ZipInfo(entry.path, date_time=(1980, 1, 1, 0, 0, 0))
             info.create_system = 3  # Unix, so that the mode is kept, also when written on Windows
             info.external_attr = int(entry.mode, 8) << 16
             info.compress_type = zipfile.ZIP_DEFLATED
             archive.writestr(info, entry.data)
+            del entry  # not to hold one file while the next is produced
 
 
 @contextmanager
@@ -187,11 +210,18 @@ def _read_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo, limit: int) ->
     info.file_size = sys.maxsize
     content = io.BytesIO()
     with archive.open(info) as member:
-        while chunk := member.read(65536):
+        while chunk := member.read(min(65536, limit + 1 - content.tell())):
             content.write(chunk)
             if content.tell() > limit:
                 return None
     return content.getvalue()
+
+
+def _listing_size(file: io.BufferedReader) -> int:
+    """How many bytes of listing zipfile will load from this zip, whatever count it states."""
+    # zipfile's own reading of the end records, zip64 included, so the two cannot disagree.
+    end = zipfile._EndRecData(file)
+    return end[zipfile._ECD_SIZE] if end else 0  # without one, ZipFile refuses the file
 
 
 def read_zip(path: Path, max_unpacked: int = 2 * 1024**3) -> Iterator[Entry]:
@@ -201,21 +231,29 @@ def read_zip(path: Path, max_unpacked: int = 2 * 1024**3) -> Iterator[Entry]:
     """
     total = 0
 
-    def read(info: zipfile.ZipInfo) -> bytes:
+    def read(info: zipfile.ZipInfo, mode: str) -> bytes:
         nonlocal total
         name = info.orig_filename
+        cap = MAX_LINK if mode == LINK else MAX_FILE
         with _reading_zip():
-            data = _read_member(archive, info, min(MAX_FILE, max_unpacked - total))
+            data = _read_member(archive, info, min(cap, max_unpacked - total))
         if data is None:
-            if max_unpacked - total < MAX_FILE:
+            if max_unpacked - total < cap:
                 raise SourceError(f"the files unpack to more than {max_unpacked} bytes")
-            raise SourceError(f"{name!r} is larger than {MAX_FILE} bytes")
+            if mode == LINK:
+                raise SourceError(f"{name!r}: link target longer than {cap} bytes")
+            raise SourceError(f"{name!r} is larger than {cap} bytes")
         total += len(data)
         return data
 
     with path.open("rb") as file:
         with _reading_zip():
+            if _listing_size(file) > MAX_DIRECTORY:
+                raise SourceError(f"the zip's listing is larger than {MAX_DIRECTORY} bytes")
             archive = zipfile.ZipFile(file)
+        # zipfile only warns about two entries at one place, and on stderr.
+        if len({info.header_offset for info in archive.infolist()}) < len(archive.infolist()):
+            raise SourceError("the zip is damaged: two entries share their data")
         tree = _Tree()
         members = []  # (entry information, mode)
         for info in archive.infolist():
@@ -232,13 +270,14 @@ def read_zip(path: Path, max_unpacked: int = 2 * 1024**3) -> Iterator[Entry]:
             mode = f"{unix_mode:o}"
             tree.add(name, mode)
             if stat.S_ISLNK(unix_mode):
-                _check_data(name, mode, read(info))  # read again later rather than kept
+                _check_data(name, mode, read(info, mode))  # read again later rather than kept
             members.append((info, mode))
 
+        del tree  # unpack builds its own
         total = 0  # the links are about to be counted again
         for info, mode in members:
             name = info.orig_filename
-            data = read(info)
+            data = read(info, mode)
             _check_data(name, mode, data)
             yield Entry(name, mode, data)
             del data  # not to hold one file while reading the next

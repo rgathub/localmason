@@ -1,7 +1,10 @@
 import os
 import stat
+import struct
 import subprocess
+import tracemalloc
 import warnings
+import weakref
 import zipfile
 
 import pytest
@@ -75,7 +78,9 @@ def real_symlinks(tmp_path):
 
 
 def git(repo, *args, stdin=None):
-    env = os.environ | {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    # Without the GIT_* of a calling git, such as a hook, which would point somewhere else.
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
     done = subprocess.run(
         ["git", "-C", str(repo), *args], input=stdin, env=env, capture_output=True, check=True
     )
@@ -304,14 +309,17 @@ def test_damaged_zips_only_raise_source_error(tmp_path, compression):
             flipped = bytearray(good)
             flipped[position] ^= mask
             damaged.append(bytes(flipped))
-    refused = 0
+    refused = []
     for data in damaged:
         path.write_bytes(data)
         try:
             list(read_zip(path))
         except SourceError:
-            refused += 1
-    assert refused > len(good)
+            refused.append(True)
+        else:
+            refused.append(False)
+    assert all(refused[: len(good)])  # every truncation
+    assert sum(refused) > len(good)  # and some of the flipped bytes
 
 
 LFS = b"version https://git-lfs.github.com/spec/v1\noid sha256:00\nsize 12345\n"
@@ -386,3 +394,196 @@ def test_unpack_takes_one_entry_at_a_time(tmp_path):
         yield Entry("second", FILE, b"2")
 
     unpack(entries(), tmp_path / "out")
+
+
+def test_git_helper_ignores_inherited_git_variables(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "elsewhere"))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(tmp_path / "index"))
+    (tmp_path / "repo").mkdir()
+    git(tmp_path / "repo", "init", "--quiet")
+    assert (tmp_path / "repo" / ".git").is_dir()
+    assert not (tmp_path / "elsewhere").exists()
+
+
+def every_way_in(tmp_path, entries):
+    """The four functions that take source in, each given the same entries."""
+    path = make_zip(tmp_path / "in.zip", *((e.path, e.data, int(e.mode, 8)) for e in entries))
+    return {
+        "read_zip": lambda: list(read_zip(path)),
+        "unpack": lambda: unpack(entries, tmp_path / "out"),
+        "tree_id": lambda: tree_id(entries),
+        "write_zip": lambda: write_zip(entries, tmp_path / "written.zip"),
+    }
+
+
+WAYS = ["read_zip", "unpack", "tree_id", "write_zip"]
+
+
+@pytest.mark.parametrize("way", WAYS)
+def test_a_path_has_at_most_100_parts(tmp_path, way):
+    assert source.MAX_DEPTH == 100
+    every_way_in(tmp_path, [Entry("/".join("d" * 100), FILE, b"")])[way]()
+    (tmp_path / "over").mkdir()
+    deeper = every_way_in(tmp_path / "over", [Entry("/".join("d" * 101), FILE, b"")])
+    with pytest.raises(SourceError, match="more than 100 parts"):
+        deeper[way]()
+
+
+@pytest.mark.parametrize("way", WAYS)
+def test_files_and_folders_together_are_limited(tmp_path, monkeypatch, way):
+    assert source.MAX_ENTRIES == 200_000
+    monkeypatch.setattr(source, "MAX_ENTRIES", 4)
+    fits = [Entry("a/b/c", FILE, b""), Entry("a/d", FILE, b"")]  # two files, two folders
+    every_way_in(tmp_path, fits)[way]()
+    (tmp_path / "over").mkdir()
+    over = every_way_in(tmp_path / "over", [*fits, Entry("e", FILE, b"")])
+    with pytest.raises(SourceError, match="more than 4 files and folders"):
+        over[way]()
+
+
+def test_memory_does_not_grow_with_the_square_of_the_depth():
+    # 50 files, each at the bottom of its own 99 folders: 5,000 files and folders.
+    entries = [
+        Entry("/".join(f"{file:02}-{level:02}".ljust(39, "x") for level in range(100)), FILE, b"")
+        for file in range(50)
+    ]
+    tracemalloc.start()
+    try:
+        tree_id(entries)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    # Under 800 bytes for each. Keeping every folder's full path takes three times that.
+    assert peak < 4_000_000
+
+
+@pytest.fixture
+def no_listing(monkeypatch):
+    """Fail if zipfile gets as far as reading the listing."""
+
+    def read_listing(self):
+        pytest.fail("zipfile read the listing")
+
+    def forbid():
+        monkeypatch.setattr(zipfile.ZipFile, "_RealGetContents", read_listing)
+
+    return forbid
+
+
+END = struct.Struct("<4s4H2LH")  # end of the central directory
+
+
+def split_end(data):
+    """A zip without a comment, as what comes before the end record and its fields."""
+    return data[: -END.size], list(END.unpack(data[-END.size :]))
+
+
+def long_listing(tmp_path):
+    return make_zip(tmp_path / "s.zip", *((f"{n:03}", b"") for n in range(20))).read_bytes()
+
+
+def test_listing_is_bounded_by_its_size_not_the_stated_count(tmp_path, monkeypatch, no_listing):
+    assert source.MAX_DIRECTORY == 32 * 1024**2
+    body, end = split_end(long_listing(tmp_path))
+    end[3] = end[4] = 1  # entries on this disk and in all
+    (tmp_path / "s.zip").write_bytes(body + END.pack(*end))
+    monkeypatch.setattr(source, "MAX_DIRECTORY", 500)
+    no_listing()
+    with pytest.raises(SourceError, match="listing"):
+        first_entry(tmp_path / "s.zip")
+
+
+@pytest.mark.parametrize("stated", ["small", "overflowed"])
+def test_zip64_cannot_hide_the_size_of_the_listing(tmp_path, monkeypatch, no_listing, stated):
+    body, end = split_end(long_listing(tmp_path))
+    count, size, offset = end[4], end[5], end[6]
+    record = struct.pack("<4sQ2H2L4Q", b"PK\x06\x06", 44, 45, 45, 0, 0, count, count, size, offset)
+    locator = struct.pack("<4sLQL", b"PK\x06\x07", 0, len(body), 1)
+    end[3] = end[4] = 1
+    end[5] = 47 if stated == "small" else 0xFFFFFFFF
+    path = tmp_path / "s.zip"
+    path.write_bytes(body + record + locator + END.pack(*end))
+    assert len(list(read_zip(path))) == 20  # a zip64 file zipfile accepts
+    monkeypatch.setattr(source, "MAX_DIRECTORY", 500)
+    no_listing()
+    with pytest.raises(SourceError, match="listing"):
+        first_entry(path)
+
+
+@pytest.fixture
+def bytes_read(monkeypatch):
+    """The sizes of everything read out of zips."""
+    sizes = []
+    read = zipfile.ZipExtFile.read
+
+    def counting_read(self, n=-1):
+        data = read(self, n)
+        sizes.append(len(data))
+        return data
+
+    monkeypatch.setattr(zipfile.ZipExtFile, "read", counting_read)
+    return sizes
+
+
+def test_only_the_start_of_a_long_link_target_is_read(tmp_path, bytes_read):
+    path = make_zip(tmp_path / "s.zip", ("l", b"a" * 1_000_000, UNIX_LINK))
+    with pytest.raises(SourceError, match="link target longer than 4096"):
+        first_entry(path)
+    assert sum(bytes_read) == 4097
+
+
+@pytest.mark.parametrize("name", BAD_NAMES)
+def test_write_zip_refuses_bad_names(tmp_path, name):
+    with pytest.raises(SourceError):
+        write_zip([Entry(name, FILE, b"x")], tmp_path / "s.zip")
+
+
+@pytest.mark.parametrize("name, target", BAD_TARGETS)
+def test_write_zip_refuses_bad_link_targets(tmp_path, name, target):
+    with pytest.raises(SourceError):
+        write_zip([Entry(name, LINK, target)], tmp_path / "s.zip")
+
+
+@pytest.mark.parametrize(
+    "entries, message",
+    [
+        ([Entry("x", "100664", b"")], "mode"),
+        ([Entry("x", FILE, b""), Entry("x", FILE, b"")], "twice"),
+        ([Entry("x", LINK, b"y"), Entry("x/z", FILE, b"")], "link"),
+        ([Entry("x", FILE, LFS)], "LFS"),
+        ([Entry("x", FILE, b"a" * 101)], "larger"),
+    ],
+)
+def test_write_zip_checks_entries_as_unpack_does(tmp_path, monkeypatch, entries, message):
+    monkeypatch.setattr(source, "MAX_FILE", 100)
+    with pytest.raises(SourceError, match=message):
+        write_zip(entries, tmp_path / "s.zip")
+
+
+@pytest.mark.parametrize("way", ["unpack", "tree_id", "write_zip"])
+def test_an_entry_is_released_before_the_next_is_fetched(tmp_path, way):
+    def entries():
+        previous = None
+        for name in ("a", "b", "c"):
+            assert previous is None or previous() is None, "still holding the last entry"
+            entry = Entry(name, FILE, name.encode())
+            previous = weakref.ref(entry)
+            yield entry
+            del entry
+
+    {
+        "unpack": lambda: unpack(entries(), tmp_path / "out"),
+        "tree_id": lambda: tree_id(entries()),
+        "write_zip": lambda: write_zip(entries(), tmp_path / "s.zip"),
+    }[way]()
+
+
+@pytest.mark.filterwarnings("error")
+def test_entries_sharing_data_are_refused_without_a_warning(tmp_path):
+    path = make_zip(tmp_path / "s.zip", ("x", b"1"), ("d/", b"", 0o40755))
+    data = bytearray(path.read_bytes())
+    folder = data.rindex(b"PK\x01\x02")
+    data[folder + 42 : folder + 46] = bytes(4)  # the folder's data is now where x's is
+    path.write_bytes(data)
+    with pytest.raises(SourceError, match="share"):
+        first_entry(path)
