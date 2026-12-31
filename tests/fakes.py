@@ -3,6 +3,7 @@
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal
@@ -40,11 +41,13 @@ class _Container:
     oom: bool
     broken_output: bool = False
     exited: threading.Event = field(default_factory=threading.Event)
+    finished_at: datetime | None = None
     removed: bool = False
 
-    def end(self) -> None:
-        self.removed = True
-        self.exited.set()
+    def exit(self, when: datetime) -> None:
+        if not self.exited.is_set():
+            self.finished_at = when
+            self.exited.set()
 
 
 class FakeRunner(Runner):
@@ -56,7 +59,8 @@ class FakeRunner(Runner):
     RunnerError, or "healthy" to make it unhealthy.
     """
 
-    def __init__(self):
+    def __init__(self, clock: Callable[[], datetime] = lambda: datetime.now(UTC)):
+        self.clock = clock  # for when steps finish
         self.started: list[Started] = []
         self.failing: set[str] = set()
         self._scripts: dict[tuple[int, int], _Script] = {}
@@ -90,12 +94,12 @@ class FakeRunner(Runner):
         """A container that was started before the server restarted."""
         container = _Container(tuple(output), exit_code, oom)
         if not running:
-            container.exited.set()
+            container.exit(self.clock())
         self._containers[build_id, step] = container
 
     def release(self, build_id: int, step: int) -> None:
         """Let a blocked step exit, with the code of its script."""
-        self._containers[build_id, step].exited.set()
+        self._containers[build_id, step].exit(self.clock())
 
     def _check(self, method: str) -> None:
         if method in self.failing:
@@ -120,9 +124,9 @@ class FakeRunner(Runner):
         script = self._scripts.get((build_id, step), _Script())
         container = _Container(script.output, script.exit_code, script.oom, script.broken_output)
         if not script.block:
-            container.exited.set()
+            container.exit(self.clock())
         if old := self._containers.get((build_id, step)):
-            old.end()
+            self._remove(old)
         self._containers[build_id, step] = container
         self.started.append(Started(build_id, step, project, tuple(command)))
 
@@ -147,7 +151,7 @@ class FakeRunner(Runner):
         self._until_exit(container)
         if container.removed:
             raise RunnerError(f"the container of build {build_id} step {step} was removed")
-        return StepResult(container.exit_code, container.oom)
+        return StepResult(container.exit_code, container.oom, container.finished_at)
 
     def stop(self, build_id: int) -> None:
         self._check("stop")
@@ -155,12 +159,16 @@ class FakeRunner(Runner):
             container = self._containers[key]
             if not container.exited.is_set():
                 container.exit_code = STOPPED
-                container.exited.set()
+                container.exit(self.clock())
+
+    def _remove(self, container: _Container) -> None:
+        container.removed = True
+        container.exit(self.clock())
 
     def remove(self, build_id: int) -> None:
         self._check("remove")
         for key in self._of(build_id):
-            self._containers.pop(key).end()
+            self._remove(self._containers.pop(key))
 
     def labelled(self) -> set[int]:
         self._check("labelled")

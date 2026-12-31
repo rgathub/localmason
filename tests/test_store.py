@@ -133,6 +133,13 @@ def test_the_limits_a_build_was_started_with(store):
     assert store.internal(build_id) == InternalRow(0, 0, False, 6.5, 2**40, 1800)
 
 
+def test_why_a_build_is_being_stopped(store):
+    build_id = add(store).id
+    assert store.internal(build_id).stop_cause is None
+    store.update(build_id, stop_cause="timeout")
+    assert store.internal(build_id).stop_cause == "timeout"
+
+
 def test_queue_positions(store):
     ids = [add(store).id for _ in range(3)]
     assert [(b.id, b.position) for b in store.queued()] == list(zip(ids, [1, 2, 3], strict=True))

@@ -11,7 +11,8 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Literal, Protocol
 
 import docker
@@ -73,6 +74,9 @@ class RunnerError(Exception):
 class StepResult:
     exit_code: int
     oom: bool
+    # By the clock of the Docker host. None if Docker does not know. Two results are equal
+    # whenever they came about.
+    finished_at: datetime | None = field(default=None, compare=False)
 
 
 class Runner(Protocol):
@@ -173,6 +177,15 @@ def _docker(doing: str) -> Iterator[None]:
         yield
     except DOCKER_ERRORS as error:
         raise RunnerError(f"Docker could not {doing}: {error}") from error
+
+
+def _finish_time(text: str) -> datetime | None:
+    if text.startswith("0001-01-01"):  # Go's zero time, for a container that never finished
+        return None
+    try:
+        return datetime.fromisoformat(text)  # which drops what is below a microsecond
+    except ValueError as error:
+        raise RunnerError(f"Docker gave an unusable finish time: {text!r}") from error
 
 
 def _close(stream: CancellableStream) -> None:
@@ -330,6 +343,16 @@ class DockerRunner(Runner):
                     time.sleep(FOLLOW_PAUSE)
             except NotFound:  # removed meanwhile
                 return
+            except APIError as error:
+                if error.status_code != 409 or not self._is_going(container_id):
+                    raise
+
+    def _is_going(self, container_id: str) -> bool:
+        """Whether Docker is removing the container, or has, and so gives no logs of it."""
+        try:
+            return self._state(container_id)["Status"] in ("removing", "dead")
+        except NotFound:
+            return True
 
     def wait(self, build_id: int, step: int) -> StepResult:
         with _docker(f"wait for build {build_id}"):
@@ -341,8 +364,10 @@ class DockerRunner(Runner):
             result = self._client().api.wait(container_id, timeout=None)
             if message := (result.get("Error") or {}).get("Message"):
                 raise RunnerError(f"Docker could not wait for build {build_id}: {message}")
-            oom = self._state(container_id)["OOMKilled"]
-            return StepResult(result["StatusCode"], oom)
+            state = self._state(container_id)
+            return StepResult(
+                result["StatusCode"], state["OOMKilled"], _finish_time(state["FinishedAt"])
+            )
 
     def _each(self, build_id: int, action: Callable[[str], None]) -> None:
         """Do it to every container of the build, and only then raise the first error."""

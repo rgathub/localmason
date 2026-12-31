@@ -50,12 +50,13 @@ _COLUMNS = {
     "cpus": "REAL",
     "memory": "INTEGER",
     "timeout": "INTEGER",
+    "stop_cause": "TEXT",
 }
 # What may change while a build goes on. Its request is fixed, and only finish() records the end.
 _UPDATABLE = frozenset(
     (
         "state tree started_at step step_index step_log_offset cancel_requested "
-        "waiting_reason progress progress_message log_size log_cut cpus memory timeout"
+        "waiting_reason progress progress_message log_size log_cut cpus memory timeout stop_cause"
     ).split()
 )
 _FINAL_SQL = ", ".join(f"'{state}'" for state in sorted(FINAL))
@@ -78,6 +79,8 @@ class InternalRow:
     cpus: float | None = None
     memory: int | None = None
     timeout: int | None = None
+    # The limit that a build went over, stored before it is stopped for it.
+    stop_cause: str | None = None
 
 
 def _utc(value: datetime) -> str:
@@ -201,14 +204,15 @@ class Store:
 
     def internal(self, build_id: int) -> InternalRow:
         rows = self._rows(
-            "SELECT step_index, step_log_offset, cancel_requested, cpus, memory, timeout "
+            "SELECT step_index, step_log_offset, cancel_requested, cpus, memory, timeout, "
+            "stop_cause "
             "FROM builds WHERE id = ?",
             (build_id,),
         )
         if not rows:
             raise KeyError(build_id)
-        step_index, step_log_offset, cancel_requested, *limits = rows[0]
-        return InternalRow(step_index, step_log_offset, bool(cancel_requested), *limits)
+        step_index, step_log_offset, cancel_requested, *rest = rows[0]
+        return InternalRow(step_index, step_log_offset, bool(cancel_requested), *rest)
 
     def update(self, build_id: int, **fields) -> BuildView:
         """Change columns of a build and return it as it is afterwards.

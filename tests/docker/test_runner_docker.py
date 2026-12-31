@@ -17,6 +17,7 @@ import os
 import shutil
 import threading
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import docker
@@ -115,7 +116,10 @@ def build(runner):
 
 def test_output_and_exit_code(build):
     code = "import sys; print('out'); print('err', file=sys.stderr); sys.exit(3)"
+    began = datetime.now(UTC)
     output, result = build.run(code)
+    # Docker's clock is this machine's.
+    assert began - timedelta(seconds=1) < result.finished_at < datetime.now(UTC)
     assert sorted(output.splitlines()) == ["err", "out"]
     assert result == StepResult(3, False)
     # The container has exited: all of it can still be read.
@@ -169,10 +173,12 @@ assert int(quota) == int(period), (quota, period)
 assert read("memory.max") == ["{MEMORY}"], read("memory.max")
 assert read("pids.max") == ["2048"], read("pids.max")
 try:
-    swap = read("memory.swap.max")
-except FileNotFoundError:  # this kernel cannot limit swap, so there must be none
-    [swap] = [line.split()[1:2] for line in open("/proc/meminfo") if line[:10] == "SwapTotal:"]
-assert swap == ["0"], swap
+    swap_limit = read("memory.swap.max")
+except FileNotFoundError:
+    swap_limit = None
+[swap_there_is] = [l.split()[1] for l in open("/proc/meminfo") if l.startswith("SwapTotal:")]
+# Docker leaves the limit out where the kernel cannot keep it. Then there must be no swap.
+assert swap_limit == ["0"] or swap_there_is == "0", (swap_limit, swap_there_is)
 """
     )
 
@@ -218,11 +224,19 @@ def test_output_ends_when_the_container_is_removed(build):
     build.start("import time; print('ready', flush=True); time.sleep(120)")
     output = build.runner.output(build.id, 1)
     assert next(output).startswith(b"ready")
-    reading = threading.Thread(target=lambda: list(output), daemon=True)
+    ended = []  # with the rest of the output, or with what was raised
+
+    def read():
+        try:
+            ended.append(list(output))
+        except Exception as error:
+            ended.append(error)
+
+    reading = threading.Thread(target=read, daemon=True)
     reading.start()
     build.runner.remove(build.id)
     reading.join(60)
-    assert not reading.is_alive()
+    assert ended == [[]]
     assert build.runner.find(build.id, 1) is None
 
 

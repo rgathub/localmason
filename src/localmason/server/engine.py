@@ -4,7 +4,8 @@ One lock guards what builds are going on, and every change of a build's state is
 Nothing that can take long, such as a call to Docker, is done while holding it. Each build has
 two threads: a worker, which runs it and is the only one to end it, and a guard, which watches
 its time and disk use and stops its containers. A cancel, timeout or disk limit only leaves its
-result in _Run.cause, where it wins over whatever the worker finds.
+result in _Run.cause, where it wins over whatever the worker finds. It is stored before anything
+is stopped, because the exit code of a stopped step says nothing about why it was stopped.
 """
 
 import asyncio
@@ -34,6 +35,7 @@ from localmason.server.workspace import (
 from localmason.source import Entry, SourceError, read_zip, unpack
 
 LOW_DISK = "low disk space on the server"
+UNKNOWN_DISK = "the server cannot read its free disk space"
 INTERRUPTED = "interrupted by a server restart"
 INTERNAL_ERROR = "the build server had an internal error, which is described in its own log"
 # How a container exits when it is stopped or killed, and what Docker gives one that it finds
@@ -58,6 +60,7 @@ class Timing:
     poll: float = 1  # between looks at the queue, which free disk space may have opened
     tick: float = 1  # between looks at a build's time, and between updates of its record
     disk: float = 5  # between measurements of a build's folders
+    cache: float = 30  # and of its project's cache, which can be large
     retry: float = 5  # before trying again what Docker or the disk refused
     sweep: float = 600  # between deletions of leftovers and old builds
     settle: float = 5  # for a shutdown of the whole machine to reach this server, too
@@ -74,6 +77,8 @@ class _Outcome:
 CANCELLED = _Outcome(State.CANCELLED)
 TIMED_OUT = _Outcome(State.TIMED_OUT)
 OVER_DISK_LIMIT = _Outcome(State.FAILED, reason="disk limit")
+# As they are stored. A cancel is stored as the request that it is.
+STORED_CAUSES = {"timeout": TIMED_OUT, "disk limit": OVER_DISK_LIMIT}
 
 
 class _Unusable(Exception):
@@ -99,13 +104,28 @@ class _Run:
     log: LogFile
     upload: Path | None = None
     deadline: datetime | None = None
-    # While it is not known whether a step from before a restart had ended in time.
+    # Once a step has ended, which is judged by when it did, and until the next one starts. Also
+    # while it is not known whether a step from before a restart has ended.
     clock_stopped: bool = False
     cause: _Outcome | None = None  # why it is to stop: the first one counts
+    cause_stored: bool = False
+    cancelled: bool = False  # a cancel was accepted, though it may not be the cause
+    done: bool = False  # the worker has a result, so only a cancel can still change it
     ended: bool = False  # its final state is stored
     progress: tuple[int, str] | None = None
     stored: dict = field(default_factory=dict)  # what the store was last told of the log
     wake: threading.Event = field(default_factory=threading.Event)  # for its guard
+
+
+def read_boot_time(stat: Path = Path("/proc/stat")) -> datetime | None:
+    """When this machine started, which a container is told of as well. None if unknown."""
+    try:
+        for line in stat.read_text().splitlines():
+            if line.startswith("btime "):
+                return datetime.fromtimestamp(int(line.split()[1]), UTC)
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 class Engine:
@@ -118,6 +138,7 @@ class Engine:
         free_disk: Callable[[], int],
         *,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
+        boot_time: Callable[[], datetime | None] = read_boot_time,
         timing: Timing = Timing(),  # noqa: B008 - it is immutable
     ):
         self._config = config
@@ -126,12 +147,15 @@ class Engine:
         self._github = github
         self._free_disk = free_disk
         self._now = now
+        self._boot_time = boot_time
         self._timing = timing
         self._folders = Folders(config.data_dir)
         self._hide_paths = path_hider(str(config.data_dir), config.host_data_dir)
 
         self._lock = threading.RLock()
         self._runs: dict[int, _Run] = {}
+        self._large_caches: set[str] = set()  # projects whose cache may be over its limit
+        self._told: dict[str, str] = {}  # trouble that is in the log and goes on
         self._containers_known = False  # until then, unknown ones may be using the share
         self._closed = threading.Event()
         self._wake = threading.Event()  # for the scheduler
@@ -224,6 +248,7 @@ class Engine:
                 return self._store.get(build_id)
             view = self._store.update(build_id, cancel_requested=True)
             if run := self._runs.get(build_id):
+                run.cancelled = True
                 self._stop(run, CANCELLED)
             return view
 
@@ -246,8 +271,16 @@ class Engine:
             thread.start()
             self._threads.append(thread)
 
+    def _tell(self, about: str, error: Exception, trace: bool = False) -> None:
+        """Log trouble that will be met again and again, but only once until it changes."""
+        said = f"{type(error).__name__}: {error}"
+        if self._told.get(about) != said and not self._closed.is_set():
+            self._told[about] = said
+            logger.warning("%s: %s", about, said, exc_info=error if trace else None)
+
     def _recover(self) -> None:
         with self._lock:
+            self._large_caches = {folder.name for folder in self._folders.caches.iterdir()}
             needed = set()
             for view in self._store.queued():
                 needed.add(self._folders.upload(self._store.request(view.id).request_id))
@@ -256,7 +289,11 @@ class Engine:
                 run = self._hold(view.id, view.project, row.cpus, row.memory)
                 run.deadline = view.started_at + timedelta(seconds=row.timeout)
                 run.clock_stopped = row.step_index > 0
-                run.cause = CANCELLED if row.cancel_requested else None
+                run.cancelled = row.cancel_requested
+                run.cause = STORED_CAUSES.get(row.stop_cause)
+                if run.cause is None and run.cancelled:
+                    run.cause = CANCELLED
+                run.cause_stored = run.cause is not None
                 needed.add(run.upload)
                 self._spawn(f"build {run.id}", self._work, run, row.step_index, row.step_log_offset)
             # Only now, as later the API may be receiving files here.
@@ -289,14 +326,21 @@ class Engine:
             self._wake.clear()
             try:
                 self._start_ready()
-            except Exception:
-                if not self._closed.is_set():
-                    logger.exception("could not go through the queue")
+                self._told.pop("the queue", None)
+            except Exception as error:
+                self._tell("the queue", error, trace=True)
             self._wake.wait(self._timing.poll)
 
     def _start_ready(self) -> None:
         """Start builds in the order received, up to the first that has to wait."""
-        low_disk = self._free_disk() < self._config.min_free_disk
+        no_disk = None
+        try:
+            if self._free_disk() < self._config.min_free_disk:
+                no_disk = LOW_DISK
+            self._told.pop("free disk space", None)
+        except Exception as error:
+            self._tell("free disk space", error)
+            no_disk = UNKNOWN_DISK
         with self._lock:
             if self._closed.is_set():
                 return
@@ -307,11 +351,11 @@ class Engine:
                 except _Unusable as error:
                     self._end_queued(view, _Outcome(State.ERROR, reason=str(error)))
                     continue
-                if not (waiting or low_disk) and self._fits(view.id, project):
+                if not (waiting or no_disk) and self._fits(view.id, project):
                     self._launch(view, project)
                     continue
                 waiting += 1
-                reason = LOW_DISK if low_disk else _waiting_for(waiting)
+                reason = no_disk or _waiting_for(waiting)
                 if view.waiting_reason != reason:
                     self._store.update(view.id, waiting_reason=reason)
 
@@ -387,8 +431,7 @@ class Engine:
     def _work(self, run: _Run, step: int, offset: int) -> None:
         """Run a build to its end and clean up. A step above 0 was started by an earlier server."""
         try:
-            self._end(run, self._result(run, step, offset))
-            self._release(run)
+            self._finish(run, self._result(run, step, offset))
         except _Closed:
             pass
         except Exception:
@@ -407,6 +450,7 @@ class Engine:
         except SourceError as error:
             reason = self._hide_paths(str(error), False)
         except RunnerError as error:
+            run.clock_stopped = True
             self._settle()
             logger.warning("build %s: %s", run.id, error)
             # Only what Docker itself said has a cause.
@@ -440,6 +484,8 @@ class Engine:
     def _fetch(self, run: _Run, view: BuildView, project: Project) -> None:
         """Put the source into a new workspace. After a restart this begins anew."""
         self._check(run)
+        if project.name in self._large_caches:
+            self._trim_cache(project.name, run)
         if not self._folders.clear(run.id):
             raise OSError(f"the old folders of build {run.id} are in the way")
         with self._lock:
@@ -476,6 +522,7 @@ class Engine:
         self, run: _Run, step: int, project: Project, command: Sequence[str], is_command: bool
     ) -> StepResult:
         with self._lock:
+            run.clock_stopped = False
             self._check(run)
             # Stored first, so that a server started after a crash knows what may be running.
             self._update(
@@ -488,9 +535,10 @@ class Engine:
         self._runner.start(run.id, step, project, command)
         # A stop during the start may have been too early to see the container.
         if self._interrupted(run):
-            self._check_open()
-            self._runner.stop(run.id)
-        return self._follow(run, step)
+            self._halt(run)
+        result = self._follow(run, step)
+        self._settle_if_killed(run, result)
+        return result
 
     def _follow(self, run: _Run, step: int) -> StepResult:
         """Copy the output of a step to the log until it ends, and return its result."""
@@ -499,10 +547,27 @@ class Engine:
                 self._write(run, data)
         self._write(run, None)
         result = self._runner.wait(run.id, step)
+        self._judge_time(run, result)
+        return result
+
+    def _judge_time(self, run: _Run, result: StepResult) -> None:
+        """Hold a step to the time limit by when it ended, and not by when that was noticed."""
+        with self._lock:
+            self._check_open()
+            run.clock_stopped = True
+            if (result.finished_at or self._now()) >= run.deadline:
+                self._stop(run, TIMED_OUT)
+            elif run.cause is TIMED_OUT:  # it was only noticed after the deadline
+                run.cause = CANCELLED if run.cancelled else None
+                run.cause_stored = run.cancelled
+                try:
+                    self._store.update(run.id, stop_cause=None)
+                except Exception as error:
+                    logger.warning("build %s: could not take back its timeout: %s", run.id, error)
+
+    def _settle_if_killed(self, run: _Run, result: StepResult) -> None:
         if result.exit_code in KILLED and not result.oom and not run.cause:
             self._settle()
-        self._check_open()
-        return result
 
     def _settle(self) -> None:
         """Wait a little, as a machine that shuts down ends the builds and this server together.
@@ -516,9 +581,12 @@ class Engine:
         """Add output to the log. None is the end of a step's."""
         with self._lock:
             self._check_open()
-            found = run.log.end() if data is None else run.log.write(data)
-            if found:
-                run.progress = found[-1]
+            self._note_progress(run, run.log.end() if data is None else run.log.write(data))
+
+    @staticmethod
+    def _note_progress(run: _Run, found: list[tuple[int, str]]) -> None:
+        if found:
+            run.progress = found[-1]
 
     def _resume(self, run: _Run, step: int, offset: int) -> StepResult:
         """Follow a step that was started before the server was, from its beginning."""
@@ -528,11 +596,20 @@ class Engine:
         run.clock_stopped = ended = found == "exited"
         with self._lock:
             self._check_open()
-            run.log.rewind(offset)
+            run.log.replay(offset)
         result = self._follow(run, step)
-        if ended and result.exit_code in KILLED and not result.oom:
-            raise _Unusable(INTERRUPTED)
-        run.clock_stopped = False
+        if not ended:
+            self._settle_if_killed(run, result)
+            return result
+        # Nobody watched the disk while no server was there.
+        if not run.cause and self._workspace_is_over(run):
+            self._stop(run, OVER_DISK_LIMIT)
+        if not run.cause and not (result.oom and result.exit_code != 0):
+            # A command that handles the stop signal may exit with 0 when the machine shuts down.
+            boot = self._boot_time()
+            shut_down = boot and result.finished_at and result.finished_at < boot
+            if shut_down or result.exit_code in KILLED:
+                raise _Unusable(INTERRUPTED)
         return result
 
     def _find(self, run: _Run, step: int) -> str | None:
@@ -550,46 +627,36 @@ class Engine:
             if self._store.update(run.id, **fields).state in FINAL:
                 raise RuntimeError("the build has a final state already")
 
-    def _end(self, run: _Run, outcome: _Outcome) -> None:
-        """Store the final state. This is the only place where a build that was started ends."""
-        try:
-            self._write(run, None)
-        except OSError:
-            logger.exception("build %s: could not finish the log", run.id)
-        while True:
+    def _finish(self, run: _Run, outcome: _Outcome | None) -> None:
+        """Store the result, remove the containers and files, and give back the share.
+
+        Each is tried until it works, whatever becomes of the others: a full disk can keep the
+        result from being stored until the workspace is gone. The share is held until the
+        containers are gone. Without an outcome there is nothing to store.
+        """
+        with self._lock:
+            run.done = True
+            run.wake.set()
+        if outcome:
             try:
                 with self._lock:
                     self._check_open()
-                    self._store_log_state(run)
-                    outcome = run.cause or outcome
-                    if not self._store.finish(
-                        run.id, outcome.state, exit_code=outcome.exit_code, reason=outcome.reason
-                    ):
-                        logger.error("build %s had already ended, before %s", run.id, outcome)
-                    run.ended = True
-                run.wake.set()
-                return
-            except _Closed:
-                raise
-            except Exception:
-                logger.exception("build %s: could not store its end, %s", run.id, outcome)
-            self._closed.wait(self._timing.retry)
-
-    def _release(self, run: _Run) -> None:
-        """Remove a build's containers, and only then give back its share and delete its files."""
-        told = False
+                    self._note_progress(run, run.log.end(whole=False))
+            except OSError:
+                logger.exception("build %s: could not finish the log", run.id)
+        stored, gone = outcome is None, False
         while True:
             self._check_open()
-            try:
-                self._runner.remove(run.id)
-                if run.id not in self._runner.labelled():
-                    break
-            except Exception as error:
-                if not told:
-                    logger.warning("build %s: cannot remove its containers yet: %s", run.id, error)
-                    told = True
+            stored = stored or self._store_end(run, outcome)
+            gone = gone or self._remove_containers(run)
+            if stored and gone:
+                break
+            if gone:
+                self._folders.clear(run.id)
             self._closed.wait(self._timing.retry)
         with self._lock:
+            if run.project:
+                self._large_caches.add(run.project)  # to be measured
             del self._runs[run.id]
         self._wake.set()
         self._folders.clear(run.id)
@@ -598,25 +665,110 @@ class Engine:
         if run.project:
             self._trim_cache(run.project)
 
-    def _trim_cache(self, project: str) -> None:
+    def _store_end(self, run: _Run, outcome: _Outcome) -> bool:
+        """Store the final state. This is the only place where a build that was started ends."""
+        about = f"storing the end of build {run.id}"
+        try:
+            with self._lock:
+                self._check_open()
+                self._store_log_state(run)
+                outcome = run.cause or outcome
+                if not self._store.finish(
+                    run.id, outcome.state, exit_code=outcome.exit_code, reason=outcome.reason
+                ):
+                    logger.error("build %s had already ended, before %s", run.id, outcome)
+                run.ended = True
+        except _Closed:
+            raise
+        except Exception as error:
+            self._tell(about, error, trace=True)
+            return False
+        self._told.pop(about, None)
+        return True
+
+    def _remove_containers(self, run: _Run) -> bool:
+        """Whether they are gone, which Docker may still be busy with after remove()."""
+        about = f"removing the containers of build {run.id}"
+        try:
+            self._runner.remove(run.id)
+            gone = run.id not in self._runner.labelled()
+        except Exception as error:
+            self._tell(about, error)
+            return False
+        self._told.pop(about, None)
+        return gone
+
+    def _trim_cache(self, project: str, starting: _Run | None = None) -> None:
+        """Clear a project's cache if it is over its limit and no build is using it.
+
+        A build that is only starting does not use it yet.
+        """
+
+        def in_use() -> bool:
+            with self._lock:
+                runs = self._runs.values()
+                return any(run.project == project and run is not starting for run in runs)
+
         cache = self._folders.cache(project)
-        if not over_limit([cache], self._config.cache_limit, self._closed.is_set):
-            return
-        with self._lock:
-            if self._closed.is_set() or any(r.project == project for r in self._runs.values()):
-                return
-            # Out of the way at once, so that the next build can start with a new one.
-            doomed = self._folders.trash / f"{project}-{time.time_ns()}"
-            cache.rename(doomed)
-        delete(doomed)
+        if in_use():
+            return  # the last of those builds will see to it
+        doomed = None
+        try:
+            over = over_limit([cache], self._config.cache_limit, self._closed.is_set)
+            with self._lock:
+                if self._closed.is_set() or in_use():
+                    return
+                if over and cache.exists():
+                    # Out of the way at once, so that a build can start with a new one.
+                    doomed = self._folders.trash / f"{project}-{time.time_ns()}"
+                    cache.rename(doomed)
+                self._large_caches.discard(project)
+        except OSError as error:
+            logger.warning("could not clear the cache of project %s yet: %s", project, error)
+        if doomed:
+            delete(doomed)
 
     # One build: its guard, and stopping it
 
     def _stop(self, run: _Run, cause: _Outcome) -> None:
+        """Give a build a cause to stop. Its guard, or its worker at the next step, does it."""
         with self._lock:
-            if run.cause is None and not run.ended:
-                run.cause = cause
-                run.wake.set()
+            if run.cause or run.ended or self._closed.is_set():
+                return
+            if run.done and cause is not CANCELLED:
+                return
+            run.cause = cause
+            self._store_cause(run)
+            run.wake.set()
+
+    def _store_cause(self, run: _Run) -> None:
+        if run.cause is CANCELLED:  # cancel() has stored that
+            run.cause_stored = True
+        if run.cause_stored:
+            return
+        [name] = [name for name, cause in STORED_CAUSES.items() if cause is run.cause]
+        try:
+            self._store.update(run.id, stop_cause=name)
+            run.cause_stored = True
+        except Exception as error:
+            logger.warning("build %s: could not store that it has to stop: %s", run.id, error)
+
+    def _halt(self, run: _Run) -> None:
+        """Stop the containers of a build that has a cause, and of no other.
+
+        That the engine is closing is no cause: the next one goes on with the build.
+        """
+        with self._lock:
+            if run.cause is None or self._closed.is_set():
+                return
+            self._store_cause(run)
+            stored = run.cause_stored
+        if stored:
+            self._runner.stop(run.id)
+        else:
+            # A stopped container may exit with 0. If this server then ended before the store
+            # worked again, the next one would take that for a pass. So it leaves no exit code.
+            self._runner.remove(run.id)
 
     def _interrupted(self, run: _Run) -> bool:
         """Whether the build should not go on. This is also where it times out."""
@@ -630,30 +782,47 @@ class Engine:
             raise _Stopped
 
     def _guard(self, run: _Run) -> None:
-        folders = [self._folders.workspace(run.id), self._folders.fetch(run.id)]
-        next_disk = 0.0
+        next_disk = next_cache = 0.0
         pause = self._timing.tick
+        about = f"storing the progress of build {run.id}"
         while True:
             run.wake.wait(pause)
             run.wake.clear()
             pause = self._timing.tick
-            try:
-                with self._lock:
-                    if run.ended or self._closed.is_set():
-                        return
+            with self._lock:
+                if run.done or self._closed.is_set():
+                    self._told.pop(about, None)
+                    return
+                try:
                     self._store_log_state(run)
+                    self._told.pop(about, None)
+                except Exception as error:  # the limits hold all the same
+                    self._tell(about, error)
+            try:
                 if self._interrupted(run):
                     pause = self._timing.retry
-                    self._runner.stop(run.id)
-                elif time.monotonic() >= next_disk:
-                    if over_limit(
-                        folders, self._config.workspace_limit, lambda: self._interrupted(run)
-                    ):
-                        self._stop(run, OVER_DISK_LIMIT)
+                    self._halt(run)
+                    continue
+                over = False
+                if time.monotonic() >= next_disk:
+                    over = self._workspace_is_over(run)
                     next_disk = time.monotonic() + self._timing.disk
+                if not over and time.monotonic() >= next_cache:
+                    over = over_limit(
+                        [self._folders.cache(run.project)],
+                        self._config.cache_limit,
+                        lambda: self._interrupted(run),
+                    )
+                    next_cache = time.monotonic() + self._timing.cache
+                if over:
+                    self._stop(run, OVER_DISK_LIMIT)
             except Exception as error:
                 if not self._closed.is_set():
                     logger.warning("build %s: trouble while watching it: %s", run.id, error)
+
+    def _workspace_is_over(self, run: _Run) -> bool:
+        folders = [self._folders.workspace(run.id), self._folders.fetch(run.id)]
+        return over_limit(folders, self._config.workspace_limit, lambda: self._interrupted(run))
 
     def _store_log_state(self, run: _Run) -> None:
         """Tell the store how far the log is. The lock keeps an older state from coming last."""
@@ -700,8 +869,14 @@ class Engine:
                     run.upload = None  # it is still to be used
                 self._spawn(f"build {build_id}", self._release_stray, run)
             self._containers_known = True
+            # Normally there are none. It takes a failure to start one and then to store that.
+            for view in self._store.active():
+                if view.id not in self._runs:
+                    self._end_queued(view, _Outcome(State.ERROR, reason=INTERNAL_ERROR))
         self._wake.set()
 
+        for project in list(self._large_caches):
+            self._trim_cache(project)
         folders = (self._folders.workspaces, self._folders.scratch)
         for path in [path for folder in folders for path in folder.iterdir()]:
             with self._lock:
@@ -727,7 +902,7 @@ class Engine:
     def _release_stray(self, run: _Run) -> None:
         logger.warning("build %s is over and still has containers: removing them", run.id)
         try:
-            self._release(run)
+            self._finish(run, None)
         except _Closed:
             pass
         except Exception:

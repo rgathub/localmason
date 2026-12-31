@@ -250,7 +250,19 @@ def test_replaying_gives_the_same_file_whatever_the_chunks(path):
         again += log.end()
         assert path.read_bytes() == first
         assert again == found
-        log.end()
+        # The same if a server got part of the way, and the next one is given all of it again.
+        log.rewind(start)
+        got = rng.randrange(len(data) + 1)
+        log.write(data[:got])
+        if got == len(data):
+            log.end()
+        log.close()
+        log = LogFile(path, cap)
+        log.replay(start)
+        again = log.write(data[:5]) + log.write(data[5:]) + log.end()
+        assert again == found
+        assert path.read_bytes() == first
+        log.close()
 
 
 def test_reading_while_writing(path):

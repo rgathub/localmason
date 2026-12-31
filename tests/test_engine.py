@@ -27,7 +27,10 @@ FILES = [Entry("run.py", "100755", b"print()\n"), Entry("docs/a.txt", "100644", 
 TREE = source.tree_id(FILES)
 LOW_DISK = "low disk space on the server"
 WAITING = "waiting for 1 build ahead or free CPU and memory"
-FAST = Timing(poll=0.02, tick=0.02, disk=0.02, retry=0.02, sweep=0.05, settle=0, close=5)
+FAST = Timing(
+    poll=0.02, tick=0.02, disk=0.02, cache=0.02, retry=0.02, sweep=0.05, settle=0, close=5
+)
+NEVER_AGAIN = 10 * PATIENCE  # an interval that lets something happen once
 
 
 def until(condition):
@@ -48,12 +51,18 @@ class Server:
         self.free = 100 * GIB
         self.now = datetime(2027, 1, 1, tzinfo=UTC)
         self.looks = 0  # at the clock
+        self.boot = None  # when the machine started
         self.timing = FAST
         self.config = replace(
             config(), data_dir=data, host_data_dir="/mnt/pool/localmason", projects={}
         )
         self.project()
         self.store = self.engine = None
+
+    def free_disk(self):
+        if isinstance(self.free, Exception):
+            raise self.free
+        return self.free
 
     def look(self):
         self.looks += 1
@@ -69,13 +78,15 @@ class Server:
 
     def start(self):
         self.store = Store(self.data / "localmason.db")
+        self.runner.clock = lambda: self.now
         self.engine = Engine(
             self.config,
             self.store,
             self.runner,
             self.github,
-            lambda: self.free,
+            self.free_disk,
             now=self.look,
+            boot_time=lambda: self.boot,
             timing=self.timing,
         )
         asyncio.run(self.engine.start())
@@ -664,7 +675,7 @@ def test_cancel_during_a_fetch(server):
 
 
 def test_cancel_during_a_start_that_no_stop_can_see(idle, monkeypatch):
-    idle.timing = replace(FAST, retry=10 * PATIENCE)  # so the guard stops it only once
+    idle.timing = replace(FAST, retry=NEVER_AGAIN)  # so the guard stops it only once
     server = idle.start()
     starting, may_start = threading.Event(), threading.Event()
     stopped_before = []
@@ -1223,6 +1234,7 @@ def test_a_workspace_that_cannot_be_deleted_is_tried_again(server, monkeypatch, 
 
 
 def test_a_large_cache_is_cleared_only_when_no_build_uses_it(idle):
+    idle.timing = replace(FAST, cache=NEVER_AGAIN)  # so the guards do not end the builds
     idle.limits(cache_limit=MIB)
     idle.runner.script(1, 1, block=True)
     idle.runner.script(2, 1, block=True)
@@ -1263,6 +1275,521 @@ def test_the_log_of_a_build_that_has_none(server):
     assert log.size == 0 and log.tail() == []
 
 
+# Limits and causes that must outlast a restart, a full disk or a slow look
+
+
+def until_idle_threads(engine):
+    until(lambda: not any(t.is_alive() for t in engine._threads))
+
+
+@pytest.mark.parametrize("code", [0, 143])
+@pytest.mark.parametrize("step", [1, 2])
+@pytest.mark.parametrize("limit", ["time", "disk"])
+def test_a_limit_that_stopped_a_step_is_kept_over_a_restart(idle, monkeypatch, limit, step, code):
+    idle.project(setup=(("install",),), timeout=60)
+    idle.limits(workspace_limit=MIB)
+    idle.runner.script(1, step, exit_code=code, block=True)
+    idle.start()
+    idle.submit()
+    idle.until_started(1, step)
+    began, large = idle.now, idle.data / "workspaces" / "1" / "large"
+    stopping, may_stop = threading.Event(), threading.Event()
+
+    def slow_stop(build_id):
+        stopping.set()
+        may_stop.wait(PATIENCE)
+        idle.runner.release(build_id, step)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(idle.runner, "stop", slow_stop)
+        if limit == "time":
+            idle.now += timedelta(seconds=60)
+        else:
+            large.write_bytes(os.urandom(MIB + 1))
+        assert stopping.wait(PATIENCE)
+        engine = idle.engine
+        idle.close()
+        # Only what was stored can tell now.
+        idle.now = began
+        large.unlink(missing_ok=True)
+        may_stop.set()
+        until_idle_threads(engine)
+    idle.start()
+    expected = {
+        "time": (State.TIMED_OUT, None, None),
+        "disk": (State.FAILED, None, "disk limit"),
+    }
+    assert idle.result(1) == expected[limit]
+    assert idle.started(1) == list(range(1, step + 1))
+
+
+def test_a_cause_that_cannot_be_stored_leaves_no_exit_code_to_misread(server, monkeypatch):
+    update, stopped = server.store.update, []
+
+    def fail(build_id, **fields):
+        if "stop_cause" in fields:
+            raise OSError("database trouble")
+        return update(build_id, **fields)
+
+    monkeypatch.setattr(server.store, "update", fail)
+    monkeypatch.setattr(server.runner, "stop", stopped.append)
+    server.runner.script(1, 1, block=True)
+    server.submit()
+    server.until_started(1)
+    server.now += timedelta(days=1)
+    assert server.result(1) == (State.TIMED_OUT, None, None)
+    assert stopped == []  # after a stop and a crash, the next server could find an exit with 0
+
+
+@pytest.mark.parametrize(
+    ("after", "state"), [(1799, State.PASSED), (1800, State.TIMED_OUT), (90000, State.TIMED_OUT)]
+)
+def test_a_step_that_ended_while_down_is_judged_by_when(idle, after, state):
+    idle.runner.script(1, 1, block=True)
+    idle.start()
+    idle.submit()
+    idle.until_started(1)
+    idle.close()
+    idle.now += timedelta(seconds=after)
+    idle.runner.leftover(1, 1)
+    idle.now += timedelta(days=1)
+    idle.start()
+    assert idle.finished(1).state == state
+
+
+def test_a_step_that_ended_late_before_anybody_looked(idle):
+    idle.timing = replace(FAST, tick=NEVER_AGAIN)
+    idle.start()
+    idle.runner.clock = lambda: idle.now + timedelta(seconds=1800)
+    assert idle.finished(idle.submit()).state == State.TIMED_OUT
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_a_step_that_ended_in_time_and_was_noticed_late(server, monkeypatch, cancel):
+    output, may_end = server.runner.output, threading.Event()
+
+    def slow_output(*args):
+        yield from output(*args)
+        may_end.wait(PATIENCE)
+
+    monkeypatch.setattr(server.runner, "output", slow_output)
+    server.runner.script(1, 1, block=True)
+    server.submit()
+    server.until_started(1)
+    server.now += timedelta(seconds=1799)
+    server.runner.release(1, 1)
+    server.now += timedelta(seconds=1)
+    until(lambda: server.engine._runs[1].cause)
+    if cancel:
+        server.engine.cancel(1)
+    may_end.set()
+    assert server.finished(1).state == (State.CANCELLED if cancel else State.PASSED)
+    assert server.store.internal(1).stop_cause is None
+
+
+@pytest.mark.parametrize("code", [137, 143, 255])
+def test_a_deadline_during_the_wait_after_a_kill(idle, monkeypatch, code):
+    idle.timing = replace(FAST, settle=0.3)
+    idle.runner.script(1, 1, exit_code=code)
+    wait = idle.runner.wait
+
+    def then_time_passes(*args):
+        result = wait(*args)
+        idle.now += timedelta(days=1)
+        return result
+
+    monkeypatch.setattr(idle.runner, "wait", then_time_passes)
+    idle.start()
+    assert idle.result(idle.submit()) == (State.FAILED, code, None)
+
+
+def test_a_time_limit_taken_back_does_not_hide_the_next_one(idle, monkeypatch):
+    """The first step ended in time and was noticed late. The second goes over the disk limit."""
+    idle.project(setup=(("install",),), timeout=60)
+    idle.limits(workspace_limit=MIB)
+    output, may_end = idle.runner.output, threading.Event()
+
+    def slow_output(build_id, step):
+        yield from output(build_id, step)
+        if step == 1:
+            may_end.wait(PATIENCE)
+
+    monkeypatch.setattr(idle.runner, "output", slow_output)
+    for step in (1, 2):
+        idle.runner.script(1, step, block=True)
+    idle.start()
+    idle.submit()
+    idle.until_started(1)
+    began = idle.now
+    idle.runner.release(1, 1)
+    idle.now += timedelta(seconds=60)
+    until(lambda: idle.store.internal(1).stop_cause == "timeout")
+    idle.now = began
+    may_end.set()
+    idle.until_started(1, 2)
+    monkeypatch.setattr(idle.runner, "stop", lambda build_id: None)
+    (idle.data / "workspaces" / "1" / "large").write_bytes(os.urandom(MIB + 1))
+    until(lambda: idle.store.internal(1).stop_cause == "disk limit")
+
+
+# Restarts of the whole machine
+
+
+INTERRUPTED = (State.ERROR, None, "interrupted by a server restart")
+
+
+@pytest.mark.parametrize("setup", [(), (("install",),)])
+@pytest.mark.parametrize("code", [0, 3, 143])
+def test_a_step_that_ended_before_the_machine_started(idle, code, setup):
+    """A command that handles the stop signal may exit with 0 when the machine shuts down."""
+    idle.project(setup=setup)
+    exited_while_down(idle, exit_code=code)
+    idle.now += timedelta(seconds=60)
+    idle.boot = idle.now
+    idle.start()
+    assert idle.result(1) == INTERRUPTED
+    assert idle.started(1) == [1]
+
+
+def test_a_step_that_ended_after_the_machine_started(idle):
+    idle.boot = idle.now - timedelta(seconds=1)
+    exited_while_down(idle)
+    idle.start()
+    assert idle.finished(1).state == State.PASSED
+
+
+def test_running_out_of_memory_comes_before_the_restart(idle):
+    exited_while_down(idle, exit_code=137, oom=True)
+    idle.boot = idle.now + timedelta(seconds=1)
+    idle.start()
+    assert idle.result(1) == (State.FAILED, 137, "out of memory")
+
+
+def test_the_time_limit_comes_before_the_restart(idle):
+    idle.runner.script(1, 1, block=True)
+    idle.start()
+    idle.submit()
+    idle.until_started(1)
+    idle.close()
+    idle.now += timedelta(seconds=1800)
+    idle.runner.leftover(1, 1)
+    idle.boot = idle.now + timedelta(seconds=1)
+    idle.start()
+    assert idle.finished(1).state == State.TIMED_OUT
+
+
+def test_the_disk_limit_covers_a_step_that_ended_while_down(idle):
+    idle.limits(workspace_limit=MIB)
+    exited_while_down(idle)
+    (idle.data / "workspaces" / "1" / "large").write_bytes(os.urandom(MIB + 1))
+    idle.boot = idle.now + timedelta(seconds=1)
+    idle.start()
+    assert idle.result(1) == (State.FAILED, None, "disk limit")
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("cpu 1 2\nbtime 1798761600\nprocesses 5\n", datetime(2027, 1, 1, tzinfo=UTC)),
+        ("cpu 1 2\n", None),
+        ("btime soon\n", None),
+        (None, None),
+    ],
+)
+def test_reading_when_the_machine_started(tmp_path, text, expected):
+    stat = tmp_path / "stat"
+    if text is not None:
+        stat.write_text(text)
+    assert engine_module.read_boot_time(stat) == expected
+
+
+# Closing
+
+
+def test_close_does_not_stop_a_healthy_build(idle):
+    """Also when it comes between the guard's looks at the engine and at the build."""
+    idle.runner.script(1, 1, block=True)
+    idle.start()
+    idle.submit()
+    idle.until_started(1)
+    engine, look, stopped = idle.engine, idle.look, []
+    idle.runner.stop = stopped.append
+
+    def close_meanwhile():
+        if threading.current_thread().name == "guard 1" and not engine._closed.is_set():
+            threading.Thread(target=engine._shut_down, daemon=True).start()
+            assert engine._closed.wait(PATIENCE)
+        return look()
+
+    engine._timing = replace(FAST, close=0.1)
+    engine._now = close_meanwhile
+    guard = next(t for t in engine._threads if t.name == "guard 1")
+    guard.join(PATIENCE)
+    assert engine._closed.is_set() and not guard.is_alive()
+    assert stopped == [] and idle.runner.find(1, 1) == "running"
+
+
+# A store that fails, as on a full disk
+
+
+def unless(broken, original):
+    def call(*args, **kwargs):
+        if broken.is_set():
+            raise OSError("database or disk is full")
+        return original(*args, **kwargs)
+
+    return call
+
+
+@pytest.fixture
+def breakable(server, monkeypatch):
+    """Changes to its store fail while `broken` is set."""
+    server.broken = threading.Event()
+    for name in ("update", "finish"):
+        monkeypatch.setattr(server.store, name, unless(server.broken, getattr(server.store, name)))
+    return server
+
+
+def until_freed(server, build_id):
+    until(
+        lambda: (
+            build_id not in server.runner.labelled()
+            and not (server.data / "workspaces" / str(build_id)).exists()
+        )
+    )
+
+
+def test_the_time_limit_holds_while_the_store_fails(breakable, caplog):
+    server = breakable
+    server.runner.script(1, 1, output=[b"x"], block=True)
+    server.submit()
+    server.until_started(1)
+    server.broken.set()
+    server.now += timedelta(days=1)
+    until_freed(server, 1)
+    assert server.view(1).state == State.RUNNING
+    server.submit()
+    until(lambda: "disk is full" in caplog.text)
+    server.broken.clear()
+    assert server.result(1) == (State.TIMED_OUT, None, None)
+    assert server.finished(2).state == State.PASSED
+
+
+def test_the_disk_limit_holds_while_the_store_fails(idle, monkeypatch):
+    idle.limits(workspace_limit=MIB)
+    server = idle.start()
+    broken = threading.Event()
+    monkeypatch.setattr(server.store, "update", unless(broken, server.store.update))
+    server.runner.script(1, 1, block=True)
+    server.submit()
+    server.until_started(1)
+    broken.set()
+    (server.data / "workspaces" / "1" / "large").write_bytes(os.urandom(MIB + 1))
+    until_freed(server, 1)
+    broken.clear()
+    assert server.result(1) == (State.FAILED, None, "disk limit")
+
+
+def test_a_full_disk_is_freed_before_the_end_is_stored(breakable, monkeypatch):
+    server = breakable
+
+    def fail(*args):
+        server.broken.set()
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(engine_module.LogFile, "write", fail)
+    server.runner.script(1, 1, output=[b"x"], block=True)
+    server.submit()
+    assert server.broken.wait(PATIENCE)
+    until_freed(server, 1)
+    server.now += timedelta(days=1)  # it had failed before
+    assert server.view(1).state == State.RUNNING and 1 in server.engine._runs
+    server.broken.clear()
+    state, _, reason = server.result(1)
+    assert state == State.ERROR and "internal error" in reason
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_the_right_end_is_stored_late(server, monkeypatch, cancel):
+    broken = threading.Event()
+    broken.set()
+    monkeypatch.setattr(server.store, "finish", unless(broken, server.store.finish))
+    server.runner.script(1, 1, exit_code=5)
+    server.submit()
+    server.until_started(1)
+    until_freed(server, 1)
+    server.now += timedelta(days=1)
+    # A measurement that began before the step ended may come in now.
+    server.engine._stop(server.engine._runs[1], engine_module.OVER_DISK_LIMIT)
+    if cancel:
+        server.engine.cancel(1)
+    broken.clear()
+    expected = (State.CANCELLED, None, None) if cancel else (State.FAILED, 5, None)
+    assert server.result(1) == expected
+
+
+def test_containers_that_stay_do_not_keep_the_end_from_being_stored(server):
+    server.runner.failing.add("remove")
+    server.submit()
+    server.until_state(1, State.PASSED)
+    assert 1 in server.engine._runs
+    server.runner.failing.clear()
+    server.finished(1)
+
+
+def test_a_build_that_nobody_runs_does_not_stay_active(server, monkeypatch):
+    spawn, finish, failures = server.engine._spawn, server.store.finish, ["spawn", "finish"]
+
+    def fail_once(name, original):
+        def call(*args, **kwargs):
+            if name in failures and args[0] in ("build 1", 1):
+                failures.remove(name)
+                raise RuntimeError("cannot do it")
+            return original(*args, **kwargs)
+
+        return call
+
+    monkeypatch.setattr(server.engine, "_spawn", fail_once("spawn", spawn))
+    monkeypatch.setattr(server.store, "finish", fail_once("finish", finish))
+    server.submit()
+    assert server.finished(1).state == State.ERROR
+    assert failures == []
+
+
+# Reading the free disk space
+
+
+def test_free_disk_space_that_cannot_be_read(server, caplog):
+    server.free = OSError("stale file handle")
+    server.submit()
+    server.until_waiting(1, "the server cannot read its free disk space")
+    calls, free_disk = [], server.engine._free_disk
+    server.engine._free_disk = lambda: calls.append(1) or free_disk()
+    until(lambda: len(calls) > 5)
+    assert caplog.text.count("stale file handle") == 1
+    server.free = PermissionError("not allowed")
+    until(lambda: "not allowed" in caplog.text)
+    server.free = 100 * GIB
+    assert server.finished(1).state == State.PASSED
+
+
+# The package cache
+
+
+def write_large(server, project="example"):
+    large = server.data / "cache" / project / "large"
+    large.parent.mkdir(exist_ok=True)
+    large.write_bytes(os.urandom(MIB + 1))
+    return large
+
+
+def test_a_cache_over_its_limit_ends_the_build(idle):
+    idle.limits(cache_limit=MIB)
+    idle.runner.script(1, 1, block=True)
+    idle.start()
+    idle.submit()
+    idle.until_started(1)
+    large = write_large(idle)
+    assert idle.result(1) == (State.FAILED, None, "disk limit")
+    assert not large.exists()
+    assert idle.finished(idle.submit()).state == State.PASSED
+
+
+def test_the_next_build_does_not_inherit_a_large_cache(idle):
+    """Also when it is waiting already, and so starts before the cache can be cleared."""
+    idle.timing = replace(FAST, cache=NEVER_AGAIN)
+    idle.limits(cache_limit=MIB, max_running=1)
+    idle.runner.script(1, 1, block=True)
+    idle.start()
+    idle.submit()
+    idle.submit()
+    idle.until_started(1)
+    large, found = write_large(idle), []
+    start = idle.runner.start
+    idle.runner.start = lambda *args: found.append(large.exists()) or start(*args)
+    idle.runner.release(1, 1)
+    assert idle.finished(2).state == State.PASSED
+    assert found == [False]
+
+
+def test_clearing_a_cache_is_tried_again(idle, monkeypatch):
+    idle.timing = replace(FAST, cache=NEVER_AGAIN)
+    idle.limits(cache_limit=MIB)
+    idle.runner.script(1, 1, block=True)
+    idle.start()
+    idle.submit()
+    idle.until_started(1)
+    large, path = write_large(idle), type(idle.data)
+    rename, failures = path.rename, [1, 1]
+
+    def fail_twice(self, target):
+        if failures:
+            failures.pop()
+            raise PermissionError("held by something")
+        return rename(self, target)
+
+    monkeypatch.setattr(path, "rename", fail_twice)
+    idle.runner.release(1, 1)
+    assert idle.finished(1).state == State.PASSED
+    until(lambda: not large.exists() and idle.files_left() == [])
+
+
+def test_a_large_cache_from_before_a_restart_is_cleared(idle):
+    idle.limits(cache_limit=MIB)
+    (idle.data / "cache" / "small").mkdir(parents=True)
+    large = write_large(idle)
+    idle.start()
+    until(lambda: not large.exists())
+    assert (idle.data / "cache" / "small").exists()
+
+
+# Output that Docker no longer has
+
+
+MISSING = (
+    "\n[localmason: some output is missing here, because the server restarted and Docker "
+    "keeps only the end of a long output. What follows may repeat some of the above.]\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("before", "kept", "text"),
+    [
+        (b"one\ntwo\n", b"three\n", "one\ntwo\n" + MISSING + "three\n"),
+        (b"one\ntwo\n", b"", "one\ntwo\n" + MISSING),
+        (b"one\ntwo\n", b"other\n", "one\ntwo\n" + MISSING + "other\n"),
+        (b".\n" * 9, b".\n" * 3, ".\n" * 9 + MISSING + ".\n" * 3),
+        (b"one\n", b"one\ntwo\n", "one\ntwo\n"),
+        (b"a\xff\xe2\x82", b"a\xff\xe2\x82", "a\ufffd\ufffd"),
+        (b"", b"three\n", "three\n"),
+    ],
+)
+def test_output_that_docker_dropped_is_said_to_be_missing(idle, before, kept, text):
+    idle.runner.script(1, 1, output=[bytes([byte]) for byte in before], block=True)
+    idle.start()
+    idle.submit()
+    idle.until_started(1)
+    until(lambda: idle.engine.log(1).size >= len(before.rstrip(b"\xe2\x82")))
+    idle.close()
+    idle.runner.leftover(1, 1, output=[bytes([byte]) for byte in kept])
+    idle.start()
+    assert idle.finished(1).state == State.PASSED
+    assert idle.text(1) == text
+
+
+def test_output_that_breaks_during_a_replay_is_not_said_to_be_missing(idle):
+    idle.runner.script(1, 1, output=[b"one\n", b"two\n"], block=True)
+    idle.start()
+    idle.submit()
+    until(lambda: idle.text(1) == "one\ntwo\n")
+    idle.close()
+    idle.runner.leftover(1, 1, output=[b"one\n"])
+    idle.runner._containers[1, 1].broken_output = True
+    idle.start()
+    assert idle.finished(1).state == State.ERROR
+    assert idle.text(1) == "one\ntwo\n"
+
+
 def test_the_intervals_of_a_real_server():
     timing = Timing()
-    assert timing.disk == 5 and timing.tick == 1
+    assert timing.disk == 5 and timing.tick == 1 and timing.cache == 30

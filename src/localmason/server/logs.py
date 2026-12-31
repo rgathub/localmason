@@ -11,6 +11,10 @@ LINE_LIMIT = 1000  # characters: a longer line is not a progress line
 TAIL_WINDOW = 256 * 1024  # how much of the end of a log tail() looks at
 MIN_READ = 4  # bytes: the longest character, so that a read always gets somewhere
 
+MISSING = (
+    b"\n[localmason: some output is missing here, because the server restarted and Docker "
+    b"keeps only the end of a long output. What follows may repeat some of the above.]\n"
+)
 PROGRESS = re.compile(r"##progress ([0-9]{1,3})(?: (.*))?")
 
 
@@ -33,6 +37,23 @@ def _whole(data: bytes) -> bytes:
     return data
 
 
+class _Replay:
+    """Compares output that is given again with what the log has of it."""
+
+    def __init__(self, path: Path, start: int, end: int):
+        self.start = start
+        self.at = start
+        self.end = end
+        self.file = path.open("rb")
+        self.file.seek(start)
+
+    def matches(self, data: bytes) -> bool:
+        """Whether this is what comes next. It must not go past the end."""
+        same = self.file.read(len(data)) == data
+        self.at += len(data) if same else 0
+        return same
+
+
 class LogFile:
     """The log of one build. Only one LogFile may write to it, and any number may read.
 
@@ -47,6 +68,7 @@ class LogFile:
         )
         self._lock = threading.Lock()
         self._file: io.BufferedWriter | None = None
+        self._replay: _Replay | None = None
         self._begin()
         self.cut = self._ends_cut()
 
@@ -74,10 +96,15 @@ class LogFile:
         with self._lock:
             return self._add(self._decoder.decode(data))
 
-    def end(self) -> list[tuple[int, str]]:
-        """Finish an incomplete character and line, as at the end of a step's output."""
+    def end(self, whole: bool = True) -> list[tuple[int, str]]:
+        """Finish an incomplete character and line, as at the end of a step's output.
+
+        The output is not whole if reading it broke off.
+        """
         with self._lock:
             found = self._add(self._decoder.decode(b"", final=True))
+            if self._replay and whole:  # it was shorter than what the log has
+                self._leave_replay()
             if progress := self._progress(self._line):
                 found.append(progress)
             self._begin()
@@ -90,6 +117,9 @@ class LogFile:
             self._close()
 
     def _close(self) -> None:
+        if self._replay:
+            self._replay.file.close()
+            self._replay = None
         if self._file:
             self._file.close()
             self._file = None
@@ -103,9 +133,30 @@ class LogFile:
                 os.truncate(self._path, max(0, offset))
             self.cut = self._ends_cut()
 
+    def replay(self, offset: int) -> None:
+        """Expect the output from this offset on once more, as after a server restart.
+
+        What the log has already is compared and not written again. If the two differ, Docker
+        has dropped the beginning, and a line in the log says so.
+        """
+        with self._lock:
+            self._close()
+            self._begin()
+            end = self.size - (len(self._notice) if self.cut else 0)
+            if offset < end:
+                self._replay = _Replay(self._path, offset, end)
+
+    def _leave_replay(self) -> None:
+        """Keep what the log has, say that output is missing, and add what was only compared."""
+        start, length = self._replay.start, self._replay.at - self._replay.start
+        self._replay.file.close()
+        self._replay = None
+        self._append(MISSING)
+        self._append(self._read(start, length))
+
     def _add(self, text: str) -> list[tuple[int, str]]:
-        if text and not self.cut:
-            self._append(text.encode())
+        if text:
+            self._append(self._new_part(text.encode()))
         found = []
         *complete, rest = text.split("\n")
         for part in complete:
@@ -124,7 +175,22 @@ class LogFile:
             return None
         return int(match[1]), match[2] or ""
 
+    def _new_part(self, data: bytes) -> bytes:
+        """What of this the log does not have yet, which is all of it except in a replay."""
+        if self._replay:
+            known = data[: self._replay.end - self._replay.at]
+            if not self._replay.matches(known):
+                self._leave_replay()
+                return data
+            data = data[len(known) :]
+            if self._replay.at == self._replay.end:
+                self._replay.file.close()
+                self._replay = None
+        return data
+
     def _append(self, data: bytes) -> None:
+        if self.cut or not data:
+            return
         if self._file is None:
             self._file = self._path.open("ab")
         room = self._cap - self._file.tell()

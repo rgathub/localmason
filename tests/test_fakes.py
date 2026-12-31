@@ -2,6 +2,7 @@
 
 import threading
 from dataclasses import replace
+from datetime import UTC, datetime
 
 import pytest
 from fakes import FakeRunner
@@ -95,6 +96,24 @@ def test_what_the_real_runner_refuses_is_refused(project, command):
     with pytest.raises(RunnerError):
         fake.start(7, 1, project, command)
     assert fake.started == [] and fake.labelled() == set()
+
+
+def test_the_result_tells_when_the_step_ended():
+    began, later = datetime(2027, 1, 1, tzinfo=UTC), datetime(2027, 1, 2, tzinfo=UTC)
+    now = [began]
+    fake = FakeRunner(clock=lambda: now[0])
+    for step in (1, 2, 3):
+        fake.script(7, step, block=step > 1)
+        fake.start(7, step, PROJECT, ["x"])
+    now[0] = later
+    fake.release(7, 2)
+    fake.stop(7)
+    fake.leftover(8, 1)
+    now[0] = datetime(2027, 1, 3, tzinfo=UTC)
+    fake.stop(7)  # everything ended before
+    assert fake.wait(7, 1).finished_at == began
+    for build_id, step in ((7, 2), (7, 3), (8, 1)):
+        assert fake.wait(build_id, step).finished_at == later
 
 
 def test_the_output_can_fail_part_way():

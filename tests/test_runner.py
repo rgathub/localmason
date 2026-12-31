@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 from dataclasses import replace
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -30,6 +31,7 @@ from localmason.server.runner import DockerRunner, RunnerError, StepResult, cont
 HOST = "/srv/localmason"
 IMAGE = "sha256:" + "a" * 64
 IMAGE_PATH = "/opt/tool/bin:/usr/local/bin:/usr/bin:/bin"
+NEVER = "0001-01-01T00:00:00Z"  # Docker's date for a container that has not finished
 SWAP_WARNING = "Your kernel does not support swap limit capabilities. Limited without swap."
 
 
@@ -163,6 +165,9 @@ def test_name_and_labels(instance, name):
 # A stand-in for the Docker daemon
 
 
+MARKED = "can not get logs from container which is dead or marked for removal"
+
+
 class Daemon:
     """The few calls that DockerRunner makes, answered as Docker does."""
 
@@ -173,16 +178,23 @@ class Daemon:
         self.errors = {}  # (status, message), by the last part of the path
         self.stop_errors = {}  # the same, by container ID
         self.image = {"Id": IMAGE, "Config": {"Env": [f"PATH={IMAGE_PATH}"], "Volumes": None}}
+        self.logs_refused = None  # a message
+        self.after_refusal = lambda: None
         self.logs = []  # what each successive request for the logs gets, as lists of chunks
         self.after_logs = lambda container: None
         self.drop_create_reply = False
         self.name_taken = lambda: None
         self._next = 0
 
-    def add(self, name, labels, status="exited", exit_code=0, oom=False):
+    def add(self, name, labels, status="exited", exit_code=0, oom=False, finished=NEVER):
         self._next += 1
         container_id = f"{self._next:064x}"
-        state = {"Status": status, "ExitCode": exit_code, "OOMKilled": oom}
+        state = {
+            "Status": status,
+            "ExitCode": exit_code,
+            "OOMKilled": oom,
+            "FinishedAt": finished,
+        }
         self.containers[container_id] = {
             "Id": container_id,
             "Name": "/" + name,
@@ -290,6 +302,11 @@ class Handler(BaseHTTPRequestHandler):
             if container["State"]["Status"] == "running":
                 container["State"]["Status"] = "exited"
             return self.reply(200, {"StatusCode": container["State"]["ExitCode"]})
+        if action == "logs" and (
+            daemon.logs_refused or container["State"]["Status"] in ("dead", "removing")
+        ):
+            daemon.after_refusal()
+            return self.reply(409, {"message": daemon.logs_refused or MARKED})
         if action == "logs":
             return self.send_logs(daemon, container)
         return self.reply(404, {"message": "unknown"})
@@ -562,6 +579,27 @@ def test_wait(daemon, code, oom):
     assert docker_runner().wait(7, 1) == StepResult(code, oom)
 
 
+@pytest.mark.parametrize(
+    ("said", "expected"),
+    [
+        ("2026-12-31T10:20:30.123456789Z", datetime(2026, 12, 31, 10, 20, 30, 123456, UTC)),
+        ("2026-12-31T10:20:30.5Z", datetime(2026, 12, 31, 10, 20, 30, 500000, UTC)),
+        ("2026-12-31T10:20:30Z", datetime(2026, 12, 31, 10, 20, 30, 0, UTC)),
+        ("2026-12-31T12:20:30.123456789+02:00", datetime(2026, 12, 31, 10, 20, 30, 123456, UTC)),
+        (NEVER, None),
+    ],
+)
+def test_wait_tells_when_the_container_finished(daemon, said, expected):
+    daemon.ours("", 7, 1, finished=said)
+    assert docker_runner().wait(7, 1).finished_at == expected
+
+
+def test_a_finish_time_that_makes_no_sense_is_an_error(daemon):
+    daemon.ours("", 7, 1, finished="yesterday")
+    with pytest.raises(RunnerError, match="yesterday"):
+        docker_runner().wait(7, 1)
+
+
 def test_wait_outlasts_the_clients_timeout(daemon, monkeypatch):
     monkeypatch.setattr(runner, "CLIENT_TIMEOUT", 1)
     daemon.ours("", 7, 1, status="running", exit_code=5)
@@ -630,6 +668,32 @@ def test_output_ends_if_the_container_is_removed(daemon):
     daemon.containers.clear()
     removed.set()
     assert list(output) == []
+
+
+@pytest.mark.parametrize("status", ["dead", "removing", "gone"])
+def test_output_ends_if_the_container_is_being_removed_as_it_reconnects(daemon, status):
+    daemon.ours("", 7, 1, status="running")
+    daemon.logs = [[b"one\n"]]
+
+    def remove(container):
+        # Docker still says running when asked, and refuses the logs right after.
+        daemon.logs_refused = MARKED
+        daemon.after_refusal = lambda: (
+            daemon.containers.clear()
+            if status == "gone"
+            else container["State"].update(Status=status)
+        )
+
+    daemon.after_logs = remove
+    assert list(docker_runner().output(7, 1)) == [b"one\n"]
+    assert len(daemon.calls("GET", "/logs")) == 2
+
+
+def test_another_conflict_over_the_output_is_an_error(daemon):
+    daemon.ours("", 7, 1, status="running")
+    daemon.logs_refused = "some other conflict"
+    with pytest.raises(RunnerError, match="some other conflict"):
+        list(docker_runner().output(7, 1))
 
 
 @pytest.mark.parametrize("ending", ["closed early", "read to the end"])
