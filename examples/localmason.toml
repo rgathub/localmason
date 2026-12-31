@@ -1,0 +1,41 @@
+# Example LocalMason server configuration. Copy it, edit the copy and keep the
+# copy out of version control. Sizes are bytes, or text such as "512m" or "15g".
+
+# Set this to run a second server beside the first, for example "dev".
+instance = ""
+# The data folder as the server sees it, and as the Docker host sees it.
+data_dir = "/data"
+host_data_dir = "/mnt/cache/appdata/localmason/data"
+# Docker network for build containers.
+network = "bridge"
+
+[limits]
+# The most the server container and all builds may use together.
+total_cpus = 14
+total_memory = "32g"
+# The server container's share. Builds get the rest.
+server_cpus = 1
+server_memory = "2g"
+
+max_running = 2
+min_free_disk = "50g"      # builds wait while less than this is free
+workspace_limit = "20g"    # per build
+cache_limit = "20g"        # package cache, per project
+log_cap = "200m"           # per build
+upload_limit = "500m"
+unpacked_limit = "2g"
+keep_days = 30             # build records and logs
+
+[projects.example]
+# The approved build image, pinned by ID: docker image inspect -f '{{.Id}}' <image>
+image = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+# Needed only to build commits from GitHub.
+github = "owner/name"
+# Commands run before the submitted one, each as a list of arguments.
+setup = [["python", "-m", "venv", "/work/venv"]]
+env = { CI = "true" }
+# Each build's limits, shown here with their defaults. timeout is in seconds.
+# Processes (2048) and shared memory (1 GB) are the same for every build.
+# cpus = 6.5
+# memory = "15g"
+# timeout = 1800

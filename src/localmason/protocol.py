@@ -1,0 +1,84 @@
+"""Models and constants shared by the client and the server.
+
+The client imports this, so it must not depend on anything in the server extra.
+"""
+
+from datetime import datetime
+from enum import StrEnum
+from typing import Literal
+from uuid import UUID
+
+from pydantic import BaseModel, Field
+
+
+class State(StrEnum):
+    QUEUED = "queued"
+    PREPARING = "preparing"
+    RUNNING = "running"
+    PASSED = "passed"
+    FAILED = "failed"
+    TIMED_OUT = "timed_out"
+    CANCELLED = "cancelled"
+    ERROR = "error"
+
+
+FINAL: frozenset[State] = frozenset(
+    {State.PASSED, State.FAILED, State.TIMED_OUT, State.CANCELLED, State.ERROR}
+)
+
+
+class GitHubSource(BaseModel):
+    kind: Literal["github"]
+    repo: str
+    ref: str
+
+
+class FilesSource(BaseModel):
+    kind: Literal["files"]
+    tree: str
+    head: str | None
+    dirty: bool
+
+
+class BuildRequest(BaseModel):
+    request_id: UUID
+    project: str
+    command: list[str]
+    source: GitHubSource | FilesSource = Field(discriminator="kind")
+
+
+class BuildView(BaseModel):
+    id: int
+    project: str
+    command: list[str]
+    state: State
+    source_kind: str
+    repo: str | None
+    commit: str | None
+    tree: str | None
+    dirty: bool
+    config_version: str
+    client: str
+    position: int | None
+    waiting_reason: str | None
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+    exit_code: int | None
+    reason: str | None
+    step: str | None
+    progress: int | None
+    progress_message: str | None
+    log_size: int
+    log_cut: bool
+
+
+class BuildDetail(BuildView):
+    tail: list[str]  # last 30 lines
+
+
+class LogChunk(BaseModel):
+    offset: int
+    next_offset: int
+    text: str
+    complete: bool

@@ -1,0 +1,44 @@
+[project]
+name = "localmason"
+version = "0.1.0"
+description = "A self-hosted build server and its command-line client"
+requires-python = ">=3.13"
+dependencies = [
+    "httpx",
+    "pydantic",
+    "websockets",
+]
+
+[project.optional-dependencies]
+server = [
+    "docker",
+    "fastapi",
+    "python-multipart",
+    "uvicorn",
+]
+
+[project.scripts]
+localmason = "localmason.client.cli:main"
+localmason-admin = "localmason.server.admin:main"
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "ruff",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not docker' --strict-markers"
+markers = ["docker: needs a Docker daemon (run on the build server)"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
