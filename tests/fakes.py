@@ -1,0 +1,156 @@
+"""Stand-ins for the parts of the server that need what tests do not have."""
+
+import threading
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field
+from typing import Literal
+
+from localmason.server.config import Project
+from localmason.server.runner import Runner, RunnerError, StepResult
+
+PATIENCE = 30  # seconds: a test that forgets to release a step fails and does not hang
+STOPPED = 143  # the exit code of a command ended by the stop signal
+
+
+@dataclass(frozen=True)
+class Started:
+    build_id: int
+    step: int
+    project: Project
+    command: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _Script:
+    output: tuple[bytes, ...] = ()
+    exit_code: int = 0
+    oom: bool = False
+    block: bool = False
+
+
+@dataclass
+class _Container:
+    output: tuple[bytes, ...]
+    exit_code: int
+    oom: bool
+    exited: threading.Event = field(default_factory=threading.Event)
+    removed: bool = False
+
+
+class FakeRunner(Runner):
+    """A Runner without Docker.
+
+    A step exits at once with no output and code 0 unless script() says otherwise. Its
+    containers stay until removed, so an engine made anew with the same FakeRunner finds them,
+    as after a server restart. Add the name of a method to `failing` to make it raise
+    RunnerError, or "healthy" to make it unhealthy.
+    """
+
+    def __init__(self):
+        self.started: list[Started] = []
+        self.failing: set[str] = set()
+        self._scripts: dict[tuple[int, int], _Script] = {}
+        self._containers: dict[tuple[int, int], _Container] = {}
+
+    def script(
+        self,
+        build_id: int,
+        step: int,
+        *,
+        output: Sequence[bytes] = (),
+        exit_code: int = 0,
+        oom: bool = False,
+        block: bool = False,
+    ) -> None:
+        """What a step does when started. A blocked step gives its output and then runs on
+        until released, stopped or removed."""
+        self._scripts[build_id, step] = _Script(tuple(output), exit_code, oom, block)
+
+    def leftover(
+        self,
+        build_id: int,
+        step: int,
+        *,
+        output: Sequence[bytes] = (),
+        exit_code: int = 0,
+        oom: bool = False,
+        running: bool = False,
+    ) -> None:
+        """A container that was started before the server restarted."""
+        container = _Container(tuple(output), exit_code, oom)
+        if not running:
+            container.exited.set()
+        self._containers[build_id, step] = container
+
+    def release(self, build_id: int, step: int) -> None:
+        """Let a blocked step exit, with the code of its script."""
+        self._containers[build_id, step].exited.set()
+
+    def _check(self, method: str) -> None:
+        if method in self.failing:
+            raise RunnerError(f"the fake was told to fail: {method}")
+
+    def _container(self, build_id: int, step: int) -> _Container:
+        try:
+            return self._containers[build_id, step]
+        except KeyError:
+            raise RunnerError(f"there is no container for build {build_id} step {step}") from None
+
+    def _of(self, build_id: int) -> list[tuple[int, int]]:
+        return [key for key in list(self._containers) if key[0] == build_id]
+
+    def _until_exit(self, container: _Container) -> None:
+        if not container.exited.wait(PATIENCE):
+            raise AssertionError("a blocked step was never released")
+
+    def start(self, build_id: int, step: int, project: Project, command: Sequence[str]) -> None:
+        self._check("start")
+        script = self._scripts.get((build_id, step), _Script())
+        container = _Container(script.output, script.exit_code, script.oom)
+        if not script.block:
+            container.exited.set()
+        self._containers[build_id, step] = container
+        self.started.append(Started(build_id, step, project, tuple(command)))
+
+    def find(self, build_id: int, step: int) -> Literal["running", "exited"] | None:
+        self._check("find")
+        container = self._containers.get((build_id, step))
+        if container is None:
+            return None
+        return "exited" if container.exited.is_set() else "running"
+
+    def output(self, build_id: int, step: int) -> Iterator[bytes]:
+        self._check("output")
+        container = self._container(build_id, step)
+        yield from container.output
+        self._until_exit(container)
+
+    def wait(self, build_id: int, step: int) -> StepResult:
+        self._check("wait")
+        container = self._container(build_id, step)
+        self._until_exit(container)
+        if container.removed:
+            raise RunnerError(f"the container of build {build_id} step {step} was removed")
+        return StepResult(container.exit_code, container.oom)
+
+    def stop(self, build_id: int) -> None:
+        self._check("stop")
+        for key in self._of(build_id):
+            container = self._containers[key]
+            if not container.exited.is_set():
+                container.exit_code = STOPPED
+                container.exited.set()
+
+    def remove(self, build_id: int) -> None:
+        self._check("remove")
+        for key in self._of(build_id):
+            container = self._containers.pop(key)
+            container.removed = True
+            container.exited.set()
+
+    def labelled(self) -> set[int]:
+        self._check("labelled")
+        return {build_id for build_id, _ in list(self._containers)}
+
+    def healthy(self) -> bool:
+        return "healthy" not in self.failing

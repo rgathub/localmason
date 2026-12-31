@@ -1,0 +1,316 @@
+"""The only code that talks to Docker.
+
+The socket is as powerful as root on the Docker host, where other containers run. So a build
+is given nothing beyond its limits, and only containers that carry this server's labels are
+read, stopped or removed.
+"""
+
+import struct
+import threading
+import time
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+from typing import Literal, Protocol
+
+import docker
+import requests
+import urllib3
+from docker.errors import APIError, DockerException, NotFound
+from docker.types import Mount
+
+from localmason.server.config import GIB, Config, Project
+
+USER = "64000:64000"  # not a user of Unraid, whose real users have IDs from 1000
+PIDS_LIMIT = 2048
+SHM_SIZE = GIB
+CPU_SHARES = 256  # a quarter of the default, so that other containers come first
+LOG_OPTIONS = {"max-size": "500m", "max-file": "1"}  # Docker's own copy of the output
+CLIENT_TIMEOUT = 5 * 60  # seconds: this Docker can be slow
+STOP_GRACE = 10  # seconds between asking a container to stop and killing it
+FOLLOW_PAUSE = 0.2  # seconds before following again a log that ended too early
+
+INSTANCE_LABEL = "localmason.instance"
+BUILD_LABEL = "localmason.build"
+STEP_LABEL = "localmason.step"
+
+DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+VENV_BIN = "/work/venv/bin"
+BUILD_ENV = {
+    "HOME": "/work/home",
+    "PATH": f"{VENV_BIN}:{DEFAULT_PATH}",
+    "PIP_CACHE_DIR": "/cache/pip",
+    "npm_config_cache": "/cache/npm",
+    "UV_CACHE_DIR": "/cache/uv",
+}
+# The SDK lets these through from its connection, besides its own exceptions.
+DOCKER_ERRORS = (
+    DockerException,
+    requests.RequestException,
+    urllib3.exceptions.HTTPError,
+    OSError,
+    struct.error,
+)
+
+
+class RunnerError(Exception):
+    """Docker could not do what was asked, or may not be asked to."""
+
+
+@dataclass(frozen=True)
+class StepResult:
+    exit_code: int
+    oom: bool
+
+
+class Runner(Protocol):
+    """Runs each step of a build in a container of its own."""
+
+    def start(self, build_id: int, step: int, project: Project, command: Sequence[str]) -> None: ...
+
+    def find(self, build_id: int, step: int) -> Literal["running", "exited"] | None: ...
+
+    def output(self, build_id: int, step: int) -> Iterator[bytes]:
+        """The output from the beginning, ending when the container exits or is removed.
+
+        These are the bytes of Docker's json-file log, which has U+FFFD in place of what was
+        not UTF-8.
+        """
+        ...
+
+    def wait(self, build_id: int, step: int) -> StepResult:
+        """Wait, without any time limit, for the container to exit."""
+        ...
+
+    def stop(self, build_id: int) -> None:
+        """Ask the build's containers to stop, and kill them after 10 seconds."""
+        ...
+
+    def remove(self, build_id: int) -> None: ...
+
+    def labelled(self) -> set[int]:
+        """The builds that have containers."""
+        ...
+
+    def healthy(self) -> bool: ...
+
+
+def container_options(
+    config: Config, project: Project, build_id: int, step: int, command: Sequence[str]
+) -> dict:
+    """The arguments to create the container of one step. All that it is allowed is here."""
+    nano_cpus = round(project.cpus * 1e9)
+    if nano_cpus <= 0 or project.memory <= 0:  # which Docker would read as no limit
+        raise RunnerError(f"project {project.name}: its CPU and memory limits must be above zero")
+    if not command or not command[0]:  # or the image's own entrypoint would apply
+        raise RunnerError("the command names no program to run")
+    for name in project.env:
+        # npm reads its variables in any case.
+        if name in BUILD_ENV or name.lower() == "npm_config_cache":
+            raise RunnerError(
+                f"project {project.name}: its env may not set {name}, which LocalMason sets"
+            )
+    name = f"localmason-build-{build_id}-{step}"
+    if config.instance:
+        name += f"-{config.instance}"
+    host = config.host_data_dir.rstrip("/\\")
+    return {
+        "image": project.image,
+        "name": name,
+        "labels": {
+            INSTANCE_LABEL: config.instance,
+            BUILD_LABEL: str(build_id),
+            STEP_LABEL: str(step),
+        },
+        "entrypoint": [command[0]],
+        "command": list(command[1:]),
+        "working_dir": "/work/src",
+        "environment": {**project.env, **BUILD_ENV},
+        "user": USER,
+        "nano_cpus": nano_cpus,
+        "cpu_shares": CPU_SHARES,
+        "mem_limit": project.memory,
+        "memswap_limit": project.memory,  # memory and swap together, so no swap
+        "pids_limit": PIDS_LIMIT,
+        "shm_size": SHM_SIZE,
+        "cap_drop": ["ALL"],
+        "security_opt": ["no-new-privileges"],
+        "read_only": True,
+        "init": True,
+        "tmpfs": {"/tmp": "size=2g,mode=1777,exec"},
+        # Unlike a volume binding, a mount fails if its source is missing.
+        "mounts": [
+            Mount("/work", f"{host}/workspaces/{build_id}", type="bind"),
+            Mount("/cache", f"{host}/cache/{project.name}", type="bind"),
+        ],
+        "network": config.network,
+        "healthcheck": {"test": ["NONE"]},
+        "log_config": {"type": "json-file", "config": dict(LOG_OPTIONS)},
+        "use_config_proxy": False,  # or the SDK would pass on proxy settings of the server's
+    }
+
+
+@contextmanager
+def _docker(doing: str) -> Iterator[None]:
+    try:
+        yield
+    except DOCKER_ERRORS as error:
+        raise RunnerError(f"Docker could not {doing}: {error}") from error
+
+
+class DockerRunner(Runner):
+    def __init__(self, config: Config):
+        self._config = config
+        self._connection: docker.DockerClient | None = None
+        self._connecting = threading.Lock()
+
+    def _client(self) -> docker.DockerClient:
+        """Connected on first use, so that the server can start while Docker is down."""
+        with self._connecting:
+            if self._connection is None:
+                self._connection = docker.from_env(timeout=CLIENT_TIMEOUT)
+            return self._connection
+
+    def start(self, build_id: int, step: int, project: Project, command: Sequence[str]) -> None:
+        options = container_options(self._config, project, build_id, step, command)
+        with _docker(f"start step {step} of build {build_id}"):
+            path = self._image_path(project)
+            options["environment"]["PATH"] = f"{VENV_BIN}:{path}"
+            client = self._client()
+            for old in self._containers(build_id, step):
+                self._delete(old["Id"])
+            try:
+                container = client.containers.create(**options)
+            except APIError as error:
+                if error.status_code != 409:
+                    raise
+                raise RunnerError(
+                    f"cannot create the container {options['name']}: one that is not this "
+                    f"build step's has that name, and is left alone ({error.explanation})"
+                ) from error
+            try:
+                client.api.start(container.id)
+            except DOCKER_ERRORS:
+                with suppress(*DOCKER_ERRORS):
+                    self._delete(container.id)
+                raise
+
+    def _image_path(self, project: Project) -> str:
+        """The PATH of the project's image, which must be here already and have no volumes."""
+        try:
+            image = self._client().api.inspect_image(project.image)
+        except NotFound as error:
+            raise RunnerError(
+                f"project {project.name}: its image {project.image} is not on this server. "
+                "LocalMason never pulls images: build or load it first."
+            ) from error
+        settings = image.get("Config") or {}
+        # Docker would give each a writable folder on its own disk, which nothing limits.
+        if volumes := settings.get("Volumes"):
+            raise RunnerError(
+                f"project {project.name}: its image declares volumes ({', '.join(volumes)}), "
+                "which would be outside the build's limits"
+            )
+        for variable in settings.get("Env") or []:
+            name, _, value = variable.partition("=")
+            if name == "PATH" and value:
+                return value
+        return DEFAULT_PATH
+
+    def _containers(self, build_id: int | None = None, step: int | None = None) -> list[dict]:
+        """This server's containers, of one build or one step of it if given."""
+        labels = [f"{INSTANCE_LABEL}={self._config.instance}"]  # "" matches only an empty label
+        for label, value in ((BUILD_LABEL, build_id), (STEP_LABEL, step)):
+            labels.append(label if value is None else f"{label}={value}")
+        return self._client().api.containers(all=True, filters={"label": labels})
+
+    def _container(self, build_id: int, step: int) -> str:
+        found = self._containers(build_id, step)
+        if not found:
+            raise RunnerError(f"there is no container for build {build_id} step {step}")
+        return found[0]["Id"]
+
+    def _state(self, container_id: str) -> dict:
+        return self._client().api.inspect_container(container_id)["State"]
+
+    def _delete(self, container_id: str) -> None:
+        try:
+            # v removes only the anonymous volumes of this container.
+            self._client().api.remove_container(container_id, force=True, v=True)
+        except NotFound:
+            pass
+        except APIError as error:
+            if error.status_code != 409:  # it is being removed already
+                raise
+
+    def find(self, build_id: int, step: int) -> Literal["running", "exited"] | None:
+        with _docker(f"look for build {build_id}"):
+            for container in self._containers(build_id, step):
+                match container["State"]:
+                    case "running" | "paused" | "restarting":
+                        return "running"
+                    case "exited" | "dead":
+                        return "exited"
+                    # Any other never ran or is going away, so it has no result.
+            return None
+
+    def output(self, build_id: int, step: int) -> Iterator[bytes]:
+        with _docker(f"read the output of build {build_id}"):
+            container_id = self._container(build_id, step)
+            sent = 0
+            try:
+                while True:
+                    received = 0
+                    stream = self._client().api.logs(container_id, stream=True, follow=True)
+                    try:
+                        for data in stream:
+                            received += len(data)
+                            if received > sent:
+                                yield data[sent - received :]
+                                sent = received
+                    finally:
+                        with suppress(*DOCKER_ERRORS, AttributeError):
+                            stream.close()
+                    # The SDK ends the stream quietly if the connection breaks, too.
+                    if self._state(container_id)["Status"] not in ("running", "paused"):
+                        return
+                    time.sleep(FOLLOW_PAUSE)
+            except NotFound:  # removed meanwhile
+                return
+
+    def wait(self, build_id: int, step: int) -> StepResult:
+        with _docker(f"wait for build {build_id}"):
+            container_id = self._container(build_id, step)
+            # Docker's wait would answer at once, and with exit code 0.
+            if self._state(container_id)["Status"] == "created":
+                raise RunnerError(f"the container of build {build_id} step {step} never started")
+            # None is no time limit: the client's own would otherwise apply.
+            result = self._client().api.wait(container_id, timeout=None)
+            if message := (result.get("Error") or {}).get("Message"):
+                raise RunnerError(f"Docker could not wait for build {build_id}: {message}")
+            oom = self._state(container_id)["OOMKilled"]
+            return StepResult(result["StatusCode"], oom)
+
+    def stop(self, build_id: int) -> None:
+        with _docker(f"stop build {build_id}"):
+            for container in self._containers(build_id):
+                # The SDK adds the grace period to the client's timeout.
+                with suppress(NotFound):
+                    self._client().api.stop(container["Id"], timeout=STOP_GRACE)
+
+    def remove(self, build_id: int) -> None:
+        with _docker(f"remove the containers of build {build_id}"):
+            for container in self._containers(build_id):
+                self._delete(container["Id"])
+
+    def labelled(self) -> set[int]:
+        with _docker("list the containers"):
+            builds = (container["Labels"][BUILD_LABEL] for container in self._containers())
+            return {int(build) for build in builds if build.isdecimal()}
+
+    def healthy(self) -> bool:
+        try:
+            with _docker("answer"):
+                return self._client().api.ping()
+        except RunnerError:
+            return False
