@@ -7,12 +7,13 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from test_source import git
 
 from localmason import gittree, source
-from localmason.client.snapshot import take_snapshot
+from localmason.client.snapshot import _untracked, take_snapshot
 from localmason.source import SourceError, read_zip, tree_id
 
 LFS_POINTER = (
@@ -293,6 +294,73 @@ def test_inherited_variables_do_not_point_git_elsewhere(repo, out, tmp_path, mon
     assert not Path(elsewhere).exists()
 
 
+def test_an_inherited_git_config_does_not_hide_the_lfs_filter(repo, out, monkeypatch):
+    git(repo, "config", "filter.lfs.clean", "echo ran >> .git/ran; exit 1")
+    git(repo, "config", "filter.lfs.required", "true")
+    write(repo, {".gitattributes": "*.bin filter=lfs\n", "big.bin": "payload"})
+    monkeypatch.setenv("GIT_CONFIG", os.devnull)  # "git config" would read only this
+    refused(repo, out, "Git LFS is not supported")
+    assert not (repo / ".git/ran").exists()
+
+
+def test_an_inherited_attribute_source_is_not_used(repo, out, monkeypatch):
+    write(repo, {".gitattributes": "* text=auto\n", "crlf.txt": b"x\r\n"})
+    monkeypatch.setenv("GIT_ATTR_SOURCE", "HEAD")  # which has no .gitattributes
+    assert contents(take_snapshot(repo, out))["crlf.txt"] == b"x\n"
+
+
+# Untracked files are added in batches
+
+
+def test_batches_give_the_tree_of_git_add_all(repo, out, monkeypatch):
+    """Line endings, executable bits and links, with the attributes in a later batch."""
+    monkeypatch.setattr("localmason.client.snapshot.ADD_BATCH", 2)
+    git(repo, "config", "core.autocrlf", "true")
+    write(repo, {f"many/{n}.txt": f"{n}\r\n" for n in range(5)})
+    write(repo, {"many/.gitattributes": "keep.txt -text\n", "many/keep.txt": b"k\r\n"})
+    write(repo, {"run.sh": "#!/bin/sh\n"})
+    (repo / "run.sh").chmod(0o755)
+    linked = os.name != "nt"
+    if linked:
+        os.symlink("run.sh", repo / "link")
+    sizes = []
+    real_run = subprocess.run
+
+    def counting(command, *args, **kwargs):
+        for arg in command:
+            if str(arg).startswith("--pathspec-from-file="):
+                sizes.append(Path(arg.split("=", 1)[1]).read_bytes().count(b"\0"))
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", counting)
+    snapshot = take_snapshot(repo, out)
+    monkeypatch.setattr(subprocess, "run", real_run)
+    assert len(sizes) > 1 and max(sizes) == 2 and sum(sizes) == len(snapshot.untracked)
+    assert contents(snapshot)["many/0.txt"] == b"0\n"
+    assert contents(snapshot)["many/keep.txt"] == b"k\r\n"
+    assert committed_tree(repo) == snapshot.tree
+
+
+# These two are why the files go to "git add" and not to the faster "git update-index --stdin".
+
+
+def test_a_folder_renamed_only_in_case_is_added_as_git_add_all_does(repo, out):
+    probe = ["git", "config", "--bool", "core.ignorecase"]
+    if subprocess.run(probe, cwd=repo, capture_output=True).stdout.strip() != b"true":
+        pytest.skip("this file system is case-sensitive")
+    (repo / "src").rename(repo / "Src")
+    write(repo, {"Src/new.txt": "x"})
+    snapshot = take_snapshot(repo, out)
+    assert "src/new.txt" in paths(snapshot)
+    assert committed_tree(repo) == snapshot.tree
+
+
+def test_an_untracked_file_outside_a_sparse_checkout_is_refused(repo, out):
+    git(repo, "sparse-checkout", "set", "--no-cone", "/a.txt")
+    write(repo, {"src/new.txt": "x"})
+    refused(repo, out, "sparse-checkout")
+
+
 # Which files are sent
 
 
@@ -333,6 +401,14 @@ UNTRACKED = ["build/x", "src/build/x", "src/data/x.csv", "src/data/sub/y.csv", "
 def test_exclude_patterns(repo, out, pattern, left):
     write(repo, dict.fromkeys(UNTRACKED, "x"))
     assert take_snapshot(repo, out, exclude=[pattern]).untracked == left
+
+
+@pytest.mark.parametrize("pattern", ["**", "**/x", "src/**", "a**b"])
+def test_a_double_star_is_refused_with_the_rules(repo, out, pattern):
+    message = refused(repo, out, "not supported", exclude=["build", pattern])
+    assert repr(pattern) in message
+    assert 'without "/" matches a name in any folder' in message
+    assert '"*" does not match "/"' in message
 
 
 SECRETS = [
@@ -558,6 +634,37 @@ def test_a_name_that_is_not_utf8(repo, out):
     with open(os.fsencode(repo) + b"/bad-\xff", "wb"):
         pass
     refused(repo, out, "not valid UTF-8")
+
+
+@pytest.mark.parametrize(
+    "exclude", [["bad-*"], ["junk"], ["junk/"]], ids=["by name", "by folder", "folder only"]
+)
+def test_excluding_a_name_that_is_not_utf8(exclude):
+    """Without the file system, as some take only UTF-8 names."""
+    folder = b"" if exclude == ["bad-*"] else b"junk/"
+    listed = folder + b"bad-\xff\0" + folder + b"bad-\xfe/\0kept\0"
+    listing = SimpleNamespace(output=lambda *args: listed)
+    assert _untracked(listing, exclude) == (["kept"], [])
+
+
+def test_a_name_that_is_not_utf8_and_not_excluded_is_refused():
+    listing = SimpleNamespace(output=lambda *args: b"bad-\xff\0")
+    with pytest.raises(SourceError, match="not valid UTF-8"):
+        _untracked(listing, ["other"])
+
+
+@pytest.mark.skipif(
+    sys.platform in ("win32", "darwin"), reason="the file system takes only UTF-8 names"
+)
+def test_excluding_a_real_file_whose_name_is_not_utf8(repo, out):
+    with open(os.fsencode(repo) + b"/bad-\xff", "wb"):
+        pass
+    assert take_snapshot(repo, out, exclude=["bad-*"]).untracked == []
+
+
+def test_a_sha256_repository(tmp_path, out):
+    git(tmp_path, "init", "--quiet", "--object-format=sha256", "new")
+    refused(tmp_path / "new", out, "SHA-256 object IDs")
 
 
 def test_a_listed_name_that_is_not_utf8():

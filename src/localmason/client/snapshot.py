@@ -32,6 +32,11 @@ SECRET_NAMES = (
     "id_ed25519*",
     "credentials.json",
 )
+# Each untracked file is a pathspec to "git add", which matches every file against every one of
+# them, so they are added this many at a time. "git update-index --stdin" would not have that
+# cost, but it differs from "git add -A": it records a folder renamed only in case under its new
+# name, and adds files outside a sparse checkout.
+ADD_BATCH = 1000
 # Git LFS's filter writes to the repository: a copy of each file it cleans, and a setting. With no
 # command and still required, Git fails for a file that needs the filter instead of running it.
 # These go over the user's filter only where there is one, as the commit has none otherwise.
@@ -42,7 +47,9 @@ NOT_SECRET = (".env.example", ".env.sample", ".env.template")
 # another repository, index or objects, or change what a path means.
 INHERITED = {
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_ATTR_SOURCE",
     "GIT_COMMON_DIR",
+    "GIT_CONFIG",
     "GIT_DIR",
     "GIT_GLOB_PATHSPECS",
     "GIT_GRAFT_FILE",
@@ -81,7 +88,8 @@ def take_snapshot(
 ) -> Snapshot:
     """Write the files of the repository around folder to the zip at out.
 
-    Raises SourceError for what cannot be sent. After any failure there is no file at out.
+    out must be a new path that the caller owns, because whatever is there is removed on
+    failure. Raises SourceError for what cannot be sent.
     """
     try:
         # Python removes the read-only object files too, which Windows would otherwise keep.
@@ -103,6 +111,14 @@ def _take(
     exclude: Sequence[str],
     allow_secret: Sequence[str],
 ) -> Snapshot:
+    for pattern in exclude:
+        if "**" in pattern:
+            raise SourceError(
+                f'the exclude pattern {pattern!r} has "**", which is not supported. A pattern '
+                'without "/" matches a name in any folder, one with "/" a path from the root. '
+                'A matched folder covers everything below it, "*" does not match "/", and a '
+                'pattern ending in "/" matches only folders.'
+            )
     git = _open(folder, temp)
 
     unmerged = git.output("ls-files", "-u", "-z")  # before "add -u", which would settle them
@@ -116,9 +132,10 @@ def _take(
     if not tracked_only:
         untracked, skipped = _untracked(git, exclude)
         _check_secrets(untracked, allow_secret)
-        if untracked:
-            chosen = temp / "chosen"
-            chosen.write_bytes(b"".join(path.encode() + b"\0" for path in untracked))
+        chosen = temp / "chosen"
+        for start in range(0, len(untracked), ADD_BATCH):
+            batch = untracked[start : start + ADD_BATCH]
+            chosen.write_bytes(b"".join(path.encode() + b"\0" for path in batch))
             git.output(
                 "--literal-pathspecs",
                 "add",
@@ -154,6 +171,11 @@ def _open(folder: Path, temp: Path) -> "_Git":
         raise SourceError(f"{folder} is a bare repository, which has no files to send")
     if inside != "true":
         raise SourceError(f"{folder} is not inside a working folder of its repository")
+    if git.output("rev-parse", "--show-object-format").strip() == b"sha256":
+        raise SourceError(
+            f"{folder} is a repository with SHA-256 object IDs, which LocalMason does not "
+            "support: it needs SHA-1"
+        )
     git.cwd = Path(os.fsdecode(git.output("rev-parse", "--show-toplevel").rstrip(b"\r\n")))
 
     # From Git, as a linked worktree keeps them elsewhere than in .git.
@@ -257,14 +279,20 @@ def _untracked(git: _Git, exclude: Sequence[str]) -> tuple[list[str], list[str]]
     patterns = [_slashes(pattern) for pattern in exclude]
     files, skipped = [], []
     for name in listed.split(b"\0")[:-1]:
+        # A name that is not UTF-8 is refused only if it is to be sent or reported.
+        path = name.decode(errors="surrogateescape")
+        nested = path.endswith("/")
+        path = path.removesuffix("/")
+        excluded = _excluded(path, patterns, folder=nested)
+        if excluded and not nested:
+            continue
         try:
-            path = name.decode()
-        except UnicodeDecodeError:
+            path.encode()
+        except UnicodeEncodeError:
+            if excluded:
+                continue
             raise SourceError(f"{name!r}: the name is not valid UTF-8") from None
-        if path.endswith("/"):
-            skipped.append(path.rstrip("/"))
-        elif not _excluded(path, patterns):
-            files.append(path)
+        (skipped if nested else files).append(path)
     return files, skipped
 
 
@@ -272,7 +300,7 @@ def _slashes(path: str) -> str:
     return path.replace("\\", "/") if os.name == "nt" else path
 
 
-def _excluded(path: str, patterns: Sequence[str]) -> bool:
+def _excluded(path: str, patterns: Sequence[str], *, folder: bool) -> bool:
     """A pattern without "/" matches a name in any folder, one with "/" a path from the root.
 
     Either way, a pattern that matches a folder covers everything below it. "*" does not
@@ -285,9 +313,8 @@ def _excluded(path: str, patterns: Sequence[str]) -> bool:
                 return True
             continue
         wanted = pattern.strip("/").split("/")
-        if len(parts) >= len(wanted) + pattern.endswith("/") and all(
-            map(fnmatchcase, parts, wanted)
-        ):
+        needed = len(wanted) + (pattern.endswith("/") and not folder)
+        if len(parts) >= needed and all(map(fnmatchcase, parts, wanted)):
             return True
     return False
 
