@@ -1506,6 +1506,34 @@ def test_a_time_limit_taken_back_does_not_hide_the_next_one(idle, monkeypatch):
     until(lambda: idle.store.internal(1).stop_cause == "disk limit")
 
 
+def test_a_time_limit_taken_back_does_not_hide_a_full_cache(idle, monkeypatch):
+    """The cache is found to be over its limit while the build is held to have timed out."""
+    idle.project(setup=(("install",),), timeout=60)
+    idle.limits(cache_limit=MIB)
+    output, may_end = idle.runner.output, threading.Event()
+
+    def slow_output(build_id, step):
+        yield from output(build_id, step)
+        if step == 1:
+            may_end.wait(PATIENCE)
+
+    monkeypatch.setattr(idle.runner, "output", slow_output)
+    for step in (1, 2):
+        idle.runner.script(1, step, block=True)
+    idle.start()
+    idle.submit()
+    idle.until_started(1)
+    began = idle.now
+    idle.runner.release(1, 1)
+    idle.now += timedelta(seconds=60)
+    until(lambda: idle.store.internal(1).stop_cause == "timeout")
+    write_large(idle)
+    until(lambda: (hold := idle.engine._cache_holds.get("example")) and hold.over)
+    idle.now = began
+    may_end.set()
+    assert idle.result(1) == (State.FAILED, None, "disk limit")
+
+
 # Restarts of the whole machine
 
 
@@ -1988,6 +2016,57 @@ def test_a_large_cache_from_before_a_restart_is_cleared(idle):
     idle.start()
     until(lambda: not large.exists())
     assert (idle.data / "cache" / "small").exists()
+
+
+def test_the_cache_that_holds_up_the_queue_is_measured_first(idle, monkeypatch):
+    """Then those that a later build may wait for, and only then those in use."""
+    names = [f"p{n}" for n in range(8)]
+    for name in names:
+        idle.project(name)
+        (idle.data / "cache" / name).mkdir(parents=True)
+    idle.free = 0
+    idle.start()
+    until(lambda: not idle.engine._cache_holds)
+    order, measure = [], engine_module.over_limit
+
+    def noted(folders, *args):
+        folders = list(folders)
+        if folders[0].parent.name == "cache":
+            order.append(folders[0].name)
+        return measure(folders, *args)
+
+    with idle.engine._lock:  # so that no measurement ends before all are waiting
+        monkeypatch.setattr(engine_module, "over_limit", noted)
+        for name in ("p6", "p3"):
+            idle.submit(name)
+        idle.engine._cache_holds = {n: engine_module._CacheHold() for n in ("p1", "p3", "p6")}
+    until(lambda: {"p6", "p3", "p1"} <= set(order))
+    assert order[:3] == ["p6", "p3", "p1"]
+
+
+def test_trouble_with_a_cache_that_comes_back_is_logged_again(idle, monkeypatch, caplog):
+    measure, broken = engine_module.over_limit, threading.Event()
+
+    def sometimes(folders, *args):
+        if broken.is_set():
+            raise PermissionError("no access")
+        return measure(folders, *args)
+
+    monkeypatch.setattr(engine_module, "over_limit", sometimes)
+    (idle.data / "cache" / "example").mkdir(parents=True)
+
+    def times():
+        return caplog.text.count("the cache of project example: PermissionError: no access")
+
+    broken.set()
+    idle.start()
+    for count in (1, 2):
+        until(lambda count=count: times() == count)
+        broken.clear()
+        until(lambda: not idle.engine._cache_holds)
+        broken.set()
+        with idle.engine._lock:
+            idle.engine._cache_holds["example"] = engine_module._CacheHold()
 
 
 # Output that Docker no longer has

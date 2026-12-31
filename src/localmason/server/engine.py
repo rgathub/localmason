@@ -851,23 +851,36 @@ class Engine:
         measured: dict[str, float] = {}  # when
         while not self._closed.is_set():
             self._cache_wake.clear()
-            with self._lock:
-                projects = {run.project for run in self._runs.values() if run.project}
-                projects |= self._cache_holds.keys()
-            for project in projects:
+            for project in self._caches_by_urgency():
                 try:
                     hold = self._cache_holds.get(project)
                     due = measured.get(project, -self._timing.cache) + self._timing.cache
                     if (hold and not hold.over) or (not hold and time.monotonic() >= due):
                         self._measure_cache(project, hold)
                         measured[project] = time.monotonic()
+                        self._told.pop(f"the cache of project {project}", None)
                     self._clear_cache(project)
                 except Exception as error:
                     self._tell(f"the cache of project {project}", error)
             self._cache_wake.wait(min(self._timing.retry, self._timing.cache))
 
+    def _caches_by_urgency(self) -> list[str]:
+        """The projects whose cache may need something, those that hold up the queue first."""
+        about = "reading the queue, to look after the caches"
+        try:
+            queued = [view.project for view in self._store.queued()]
+            self._told.pop(about, None)
+        except Exception as error:  # the caches are seen to all the same
+            self._tell(about, error)
+            queued = []
+        with self._lock:
+            projects = [project for project in queued if project in self._cache_holds]
+            projects += self._cache_holds
+            projects += [run.project for run in self._runs.values() if run.project]
+        return list(dict.fromkeys(projects))
+
     def _measure_cache(self, project: str, hold: _CacheHold | None) -> None:
-        """Stop the builds that use a cache which is over its limit, or let the next one start."""
+        """Hold back the project's next build if its cache is over the limit, or let it start."""
         cache = self._folders.cache(project)
         over = over_limit([cache], self._config.cache_limit, self._closed.is_set)
         with self._lock:
@@ -875,16 +888,13 @@ class Engine:
                 return
             if over:
                 self._cache_holds[project] = _CacheHold(CLEARING, over=True)
-                for run in self._runs.values():
-                    if run.project == project:
-                        self._stop(run, OVER_DISK_LIMIT)
             elif hold and self._cache_holds.get(project) is hold:
                 # Else a build ended meanwhile, which may have written more.
                 del self._cache_holds[project]
         self._wake.set()
 
     def _clear_cache(self, project: str) -> None:
-        """Clear a cache that is over its limit, once no build uses it."""
+        """Stop the builds that use a cache which is over its limit, and clear it after them."""
         cache = self._folders.cache(project)
         # Out of the way at once, so that the next build can start with a new one.
         doomed = self._folders.trash / f"{project}-{time.time_ns()}"
@@ -892,7 +902,9 @@ class Engine:
             hold = self._cache_holds.get(project)
             if self._closed.is_set() or not (hold and hold.over):
                 return
-            if any(run.project == project for run in self._runs.values()):
+            if users := [run for run in self._runs.values() if run.project == project]:
+                for run in users:  # each time, as a timeout may have been taken back
+                    self._stop(run, OVER_DISK_LIMIT)
                 return
             try:
                 cache.rename(doomed)
