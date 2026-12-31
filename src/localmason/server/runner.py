@@ -17,7 +17,7 @@ import docker
 import requests
 import urllib3
 from docker.errors import APIError, DockerException, NotFound
-from docker.types import Mount
+from docker.types import CancellableStream, Mount
 
 from localmason.server.config import GIB, Config, Project
 
@@ -158,6 +158,17 @@ def _docker(doing: str) -> Iterator[None]:
         raise RunnerError(f"Docker could not {doing}: {error}") from error
 
 
+def _close(stream: CancellableStream) -> None:
+    """Close a stream of the SDK's and the reply under it, without reading what is left."""
+    # The SDK's close() only shuts the socket, and fails after the last of the reply.
+    with suppress(*DOCKER_ERRORS, AttributeError):
+        stream.close()
+    # The SDK ties the reply into a reference cycle. Left open, it is closed by the garbage
+    # collector, which may close its reader first and then fail to close the reply.
+    with suppress(*DOCKER_ERRORS):
+        stream._response.close()
+
+
 class DockerRunner(Runner):
     def __init__(self, config: Config):
         self._config = config
@@ -269,8 +280,7 @@ class DockerRunner(Runner):
                                 yield data[sent - received :]
                                 sent = received
                     finally:
-                        with suppress(*DOCKER_ERRORS, AttributeError):
-                            stream.close()
+                        _close(stream)
                     # The SDK ends the stream quietly if the connection breaks, too.
                     if self._state(container_id)["Status"] not in ("running", "paused"):
                         return

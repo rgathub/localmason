@@ -6,6 +6,9 @@ LOCALMASON_TEST_IMAGE      the ID of an image with Python 3.13 and a shell
 LOCALMASON_TEST_DATA       a data folder, as these tests see it
 LOCALMASON_TEST_HOST_DATA  the same folder, as Docker sees it
 
+To run several of these at once, give each its own LOCALMASON_TEST_FIRST_ID, the ID of its first
+build (900001 if not set), far enough apart that no two use the same one.
+
 It is instance "dev", so every container it makes has a name ending in "-dev".
 """
 
@@ -31,7 +34,7 @@ pytestmark = [
     pytest.mark.skipif(bool(MISSING), reason=f"not set: {', '.join(MISSING)}"),
 ]
 
-BUILD_IDS = itertools.count(900001)
+BUILD_IDS = itertools.count(int(os.environ.get("LOCALMASON_TEST_FIRST_ID") or 900001))
 USER_ID = 64000
 MEMORY = 512 * MIB
 
@@ -199,7 +202,9 @@ def test_stop_ends_a_process_that_ignores_the_signal(build):
     began = time.monotonic()
     build.runner.stop(build.id)
     result = build.runner.wait(build.id, 1)
-    assert time.monotonic() - began < 15
+    # The program sleeps for 120 seconds, so this still shows that it was killed. The bound is
+    # wide because a slow disk can add 10 to 15 seconds to the exit of a container.
+    assert time.monotonic() - began < 60
     assert result == StepResult(137, False)
     assert list(output) == []
 

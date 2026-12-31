@@ -4,8 +4,10 @@ No test here reaches a Docker daemon: DOCKER_HOST always points at the stand-in 
 closed port. What only a real daemon can show is in tests/docker/.
 """
 
+import gc
 import json
 import re
+import runpy
 import socket
 import struct
 import subprocess
@@ -17,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+import docker
 import pytest
 
 from localmason.server import runner
@@ -532,6 +535,43 @@ def test_output_ends_if_the_container_is_removed(daemon):
     assert list(output) == []
 
 
+@pytest.mark.parametrize("ending", ["closed early", "read to the end"])
+def test_output_leaves_nothing_to_fail_when_collected(daemon, monkeypatch, ending):
+    """The SDK ties each reply into a reference cycle, so a reply left open is closed by the
+    garbage collector. If that closes the reader first, closing the reply then raises "I/O
+    operation on closed file". The order varies, so the test closes the reader first itself."""
+    readers = []
+    take_socket = docker.APIClient._get_raw_response_socket
+
+    def keeping_the_reader(client, response):
+        readers.append(response.raw._fp.fp)
+        return take_socket(client, response)
+
+    monkeypatch.setattr(docker.APIClient, "_get_raw_response_socket", keeping_the_reader)
+    ignored = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda u: ignored.append(repr(u.exc_value)))
+    daemon.ours("", 7, 1, status="running" if ending == "closed early" else "exited")
+    daemon.logs = [[b"one\n"]]
+    released = threading.Event()
+    if ending == "closed early":
+        daemon.after_logs = lambda container: released.wait(10)  # it is still running
+    output = docker_runner().output(7, 1)
+    assert next(output) == b"one\n"
+    began = time.monotonic()
+    if ending == "closed early":
+        output.close()
+    else:
+        assert list(output) == []
+    assert time.monotonic() - began < 5
+    released.set()
+    [reader] = readers
+    reader.close()
+    readers.clear()
+    del output, reader  # the reader too would keep the cycle from being collected
+    gc.collect()
+    assert ignored == []
+
+
 # Trouble with Docker
 
 
@@ -582,6 +622,17 @@ def test_not_healthy_without_docker():
 
 def test_the_client_waits_at_least_five_minutes():
     assert runner.CLIENT_TIMEOUT >= 300
+
+
+@pytest.mark.parametrize(("set_to", "first"), [(None, 900001), ("", 900001), ("910000", 910000)])
+def test_the_docker_tests_can_be_given_their_first_build_id(monkeypatch, set_to, first):
+    """So that several runs of them at once do not use the same build."""
+    if set_to is None:
+        monkeypatch.delenv("LOCALMASON_TEST_FIRST_ID", raising=False)
+    else:
+        monkeypatch.setenv("LOCALMASON_TEST_FIRST_ID", set_to)
+    tests = runpy.run_path(str(Path(__file__).parent / "docker" / "test_runner_docker.py"))
+    assert next(tests["BUILD_IDS"]) == first
 
 
 def test_importing_and_making_a_runner_do_not_connect(daemon):
