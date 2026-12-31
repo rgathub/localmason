@@ -22,7 +22,7 @@ from urllib.parse import quote
 
 import httpx
 
-from localmason import source
+from localmason import gittree, source
 from localmason.server.config import REPO_PATTERN
 from localmason.source import Entry, SourceError
 
@@ -30,7 +30,6 @@ API_TIMEOUT = 30  # seconds
 FETCH_TIMEOUT = 10 * 60
 LOG_WINDOW = 64 * 1024  # how much of the end of Git's error log is read
 LOG_SHOWN = 2000  # how much of that goes into a message
-SUBMODULE = "160000"
 COMMIT_ID = "[0-9a-fA-F]{40}"
 
 NOT_FOUND = (
@@ -145,53 +144,21 @@ class GitHub:
         """(path, mode, object ID) of every file, refusing submodules."""
         log = git_dir.parent / "git.log"
         args = [f"--git-dir={git_dir}", "ls-tree", "-rz", "--full-tree", commit]
-        files = []
         with self._git(args, log, stdout=subprocess.PIPE) as process:
-            # Counted as it arrives: a small repository can list an enormous number of files.
-            rest = b""
-            while chunk := process.stdout.read(65536):
-                *records, rest = (rest + chunk).split(b"\0")
-                for record in records:
-                    about, name = record.split(b"\t", 1)
-                    mode, _, object_id = about.decode().split()
-                    try:
-                        path = name.decode()
-                    except UnicodeDecodeError:
-                        raise SourceError(f"{name!r}: the name is not valid UTF-8") from None
-                    if mode == SUBMODULE:
-                        raise SourceError(f"{path!r} is a submodule, which is not supported")
-                    files.append((path, mode, object_id))
-                if len(files) > source.MAX_ENTRIES:
-                    raise SourceError(f"there are more than {source.MAX_ENTRIES} files")
+            files = gittree.read_listing(process.stdout)
             self._finish(process, log, commit)
         return files
 
     def _read(self, files: list[tuple[str, str, str]], git_dir: Path) -> Iterator[Entry]:
         log = git_dir.parent / "git.log"
-        # Git reads its requests from a file, so neither side can block the other by waiting.
         requests = git_dir.parent / "requests"
-        requests.write_text("".join(f"{object_id}\n" for _, _, object_id in files), "ascii")
+        gittree.write_requests(files, requests)
         args = [f"--git-dir={git_dir}", "cat-file", "--batch"]
-        total = 0
         with (
             requests.open("rb") as stdin,
             self._git(args, log, stdin=stdin, stdout=subprocess.PIPE) as process,
         ):
-            for path, mode, _ in files:
-                header = process.stdout.readline().split()
-                if len(header) != 3 or header[1] != b"blob":
-                    raise SourceError(f"Git could not read {path!r}")
-                size = int(header[2])
-                if size > self._max_file:
-                    raise SourceError(f"{path!r} is larger than {self._max_file} bytes")
-                total += size
-                if total > self._max_unpacked:
-                    raise SourceError(f"the files unpack to more than {self._max_unpacked} bytes")
-                data = process.stdout.read(size)
-                if len(data) != size or process.stdout.read(1) != b"\n":
-                    raise SourceError(f"Git could not read {path!r}")
-                yield Entry(path, mode, data)
-                del data  # not to hold one file while reading the next
+            yield from gittree.read_blobs(process.stdout, files, self._max_file, self._max_unpacked)
 
     def _environment(self, authorize: bool) -> dict[str, str]:
         """For a Git that takes no settings from the caller, the user or the system."""
