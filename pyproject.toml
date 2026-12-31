@@ -19,6 +19,7 @@ server = [
 
 [project.scripts]
 localmason = "localmason.client.cli:main"
+lmason = "localmason.client.cli:main"
 localmason-admin = "localmason.server.admin:main"
 
 [dependency-groups]

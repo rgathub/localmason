@@ -13,7 +13,7 @@ import pytest
 from test_source import git
 
 from localmason import gittree, source
-from localmason.client.snapshot import _untracked, take_snapshot
+from localmason.client.snapshot import _Git, _untracked, take_snapshot
 from localmason.source import SourceError, read_zip, tree_id
 
 LFS_POINTER = (
@@ -324,17 +324,16 @@ def test_batches_give_the_tree_of_git_add_all(repo, out, monkeypatch):
     if linked:
         os.symlink("run.sh", repo / "link")
     sizes = []
-    real_run = subprocess.run
+    real_run = _Git.run
 
-    def counting(command, *args, **kwargs):
-        for arg in command:
-            if str(arg).startswith("--pathspec-from-file="):
+    def counting(self, *args, **kwargs):
+        for arg in args:
+            if arg.startswith("--pathspec-from-file="):
                 sizes.append(Path(arg.split("=", 1)[1]).read_bytes().count(b"\0"))
-        return real_run(command, *args, **kwargs)
+        return real_run(self, *args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", counting)
+    monkeypatch.setattr(_Git, "run", counting)
     snapshot = take_snapshot(repo, out)
-    monkeypatch.setattr(subprocess, "run", real_run)
     assert len(sizes) > 1 and max(sizes) == 2 and sum(sizes) == len(snapshot.untracked)
     assert contents(snapshot)["many/0.txt"] == b"0\n"
     assert contents(snapshot)["many/keep.txt"] == b"k\r\n"

@@ -154,12 +154,35 @@ def _take(
     return Snapshot(out, tree, head, dirty, files, size, untracked, skipped)
 
 
+def tree_of(folder: Path, commit: str) -> str:
+    """The tree ID of a commit, branch or tag of the repository around folder."""
+    unknown = SourceError(f"{commit!r} is not a commit in the Git repository around {folder}")
+    if not commit or commit.startswith("-"):  # no name can, and Git would take it for an option
+        raise unknown
+    git = _Git(folder, _environment(), folder)
+    if git.run("rev-parse", "--git-dir", check=False).returncode != 0:
+        raise SourceError(f"{folder} is not a Git repository that Git can use")
+    try:
+        found = git.run(
+            "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}^{{tree}}", check=False
+        )
+    except ValueError:  # it has a character that no argument can have
+        raise unknown from None
+    if found.returncode != 0:
+        raise unknown
+    return found.stdout.decode().strip()
+
+
+def _environment() -> dict[str, str]:
+    env = {name: value for name, value in os.environ.items() if name.upper() not in INHERITED}
+    return env | {"GIT_OPTIONAL_LOCKS": "0"}
+
+
 def _open(folder: Path, temp: Path) -> "_Git":
     """Git at the root of the repository, set to leave the repository as it is."""
     if not folder.is_dir():
         raise SourceError(f"{folder} is not a folder")
-    env = {name: value for name, value in os.environ.items() if name.upper() not in INHERITED}
-    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env = _environment()
     git = _Git(folder, env, temp)
 
     found = git.run("rev-parse", "--is-bare-repository", "--is-inside-work-tree", check=False)
@@ -225,16 +248,25 @@ class _Git:
 
     def run(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
         with self._starting():
-            done = subprocess.run(
+            process = subprocess.Popen(
                 [*self._command, *args],
                 cwd=self.cwd,
                 env=self._env,
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
             )
-        if check and done.returncode != 0:
-            raise _failed(args, done.stderr)
-        return done
+        try:
+            stdout, stderr = process.communicate()
+        except BaseException:
+            # Its pipes stay open, as subprocess.run would not leave them: closing one waits for
+            # a filter that Git has started, which may go on in spite of Ctrl+C.
+            process.kill()
+            process.wait()
+            raise
+        if check and process.returncode != 0:
+            raise _failed(args, stderr)
+        return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
 
     def output(self, *args: str) -> bytes:
         return self.run(*args).stdout
