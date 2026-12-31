@@ -110,7 +110,7 @@ States: `queued`, `preparing`, `running`, then one of `passed`, `failed`, `timed
 - Each setup command and the submitted command runs in its own container, one after another, on the build's workspace. This shows exactly which step failed. Only the workspace and package cache carry over between steps **(my call)**.
 - The build runs as a non-root user with all Linux capabilities dropped and privilege gain disabled.
 - The only mounts are that build's workspace and a per-project cache for downloaded packages. No Docker socket, Unraid shares or server data.
-- The command is passed as a list of arguments, not joined into a shell string. Someone who wants shell features runs `sh -c`.
+- The command is passed as a list of arguments, not joined into a shell string. Someone who wants shell features runs `sh -c`. It may have at most 1,024 arguments and 128 KB (131,072 bytes) in all.
 - Workspaces live on the cache disk, not in Docker's own storage, which is often small on Unraid. They are deleted when the build ends.
 - The container's own filesystem is read-only, so builds cannot fill Docker's storage. Setup installs into the workspace, and `/tmp` is a 2 GB memory-backed folder that counts towards the build's memory limit.
 - Workspace use is limited to 20 GB per build and the package cache to 20 GB per project **(my call)**. The server checks every few seconds and stops a build that goes over; it ends as `failed` with the reason "disk limit". A build can overshoot briefly between checks. A cache over its limit is cleared when no build is using it. Until then the project's next build waits at the head of the queue, with the reason shown.

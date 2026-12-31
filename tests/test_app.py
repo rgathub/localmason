@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -135,6 +136,24 @@ class Web:
             proxy=None,
             **options,
         )
+
+    def follow_unread(self, build_id, buffer):
+        """A connection that follows a build, of which nothing is read, not even the handshake."""
+        sock = socket.socket()
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, buffer)
+        sock.settimeout(PATIENCE)
+        sock.connect(("127.0.0.1", self.port))
+        lines = [
+            f"GET {BUILDS}/{build_id}/events HTTP/1.1",
+            "Host: server",
+            f"Authorization: Bearer {self.server.key}",
+            "Connection: Upgrade",
+            "Upgrade: websocket",
+            "Sec-WebSocket-Version: 13",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        ]
+        sock.sendall("\r\n".join([*lines, "", ""]).encode())
+        return sock
 
 
 @contextmanager
@@ -468,7 +487,125 @@ def test_a_form_that_is_not_right(server, boundary, body):
     assert uploads(server) == [] and server.store.list() == []
 
 
+@pytest.fixture
+def broken_store(server, monkeypatch):
+    def fail(*args):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(server.store, "by_request_id", fail)
+
+
+def test_an_upload_is_deleted_if_the_store_fails(server, tmp_path, broken_store):
+    error_of(ask(server, "POST", BUILDS, **form(files_request(), zipped(tmp_path))), 500)
+    assert uploads(server) == []
+
+
+def test_an_upload_is_deleted_if_no_thread_can_take_it_over(server, tmp_path, monkeypatch):
+    read_request = uploads_module._read_request
+
+    def refuse(thread):
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as patch:
+
+        def read_and_refuse(data):  # the last step before the hand-over
+            assert len(uploads(server)) == 1
+            patch.setattr(threading.Thread, "start", refuse)
+            return read_request(data)
+
+        patch.setattr(uploads_module, "_read_request", read_and_refuse)
+        answer = ask(server, "POST", BUILDS, **form(files_request(), zipped(tmp_path)))
+    error_of(answer, 500)
+    assert uploads(server) == []
+
+
+def upload_form(tmp_path):
+    made = uploads_module.UploadForm(
+        "multipart/form-data; boundary=x", tmp_path / "incoming", 1000, 1000
+    )
+    made.feed(REQUEST + SOURCE + b"--x--\r\n")
+    made.finish()
+    return made
+
+
+def test_an_upload_has_one_owner(tmp_path):
+    """Of the engine's thread and a request that is given up, only the first gets the file."""
+    path = tmp_path / "incoming"
+    made = upload_form(tmp_path)
+    assert made.hand_over() == path
+    made.discard()
+    assert path.exists()
+    path.unlink()
+    made = upload_form(tmp_path)
+    made.discard()
+    assert not path.exists()
+    with pytest.raises(uploads_module.GivenUp):
+        made.hand_over()
+
+
+def test_a_write_that_comes_too_late_makes_no_new_file(tmp_path):
+    made = uploads_module.UploadForm(
+        "multipart/form-data; boundary=x", tmp_path / "incoming", 1000, 1000
+    )
+    made.discard()
+    with pytest.raises(uploads_module.GivenUp):
+        made.feed(REQUEST + SOURCE)
+    assert not (tmp_path / "incoming").exists()
+
+
+def test_a_repeat_is_no_new_build_while_the_first_waits_for_github(server, web, monkeypatch):
+    both, resolve = threading.Barrier(2), server.github.resolve
+
+    def together(*args):
+        both.wait(PATIENCE)
+        return resolve(*args)
+
+    monkeypatch.setattr(server.github, "resolve", together)
+    answers = []
+    sending = [
+        threading.Thread(target=lambda: answers.append(web.http.post(BUILDS, json=GITHUB)))
+        for _ in range(2)
+    ]
+    for thread in sending:
+        thread.start()
+    for thread in sending:
+        thread.join()
+    assert sorted(answer.status_code for answer in answers) == [200, 201]
+    assert len({answer.json()["id"] for answer in answers}) == 1
+
+
 # Limits
+
+
+@pytest.mark.parametrize(
+    ("command", "status"),
+    [
+        (["x"] * 1024, 201),
+        (["x"] * 1025, 422),
+        (["x", "€" * 43690 + "xx"], 422),
+        (["€" * 43690 + "xx"], 201),  # 131,072 bytes
+        ([1] * 500_000, 422),
+    ],
+)
+def test_the_size_of_a_command(server, command, status):
+    response = ask(server, "POST", BUILDS, json=GITHUB | {"command": command})
+    assert response.status_code == status
+    if status == 422:
+        error = error_of(response, 422)
+        assert error.startswith("command") and len(error) < 200
+
+
+def test_a_question_for_a_pass_that_is_too_long(web):
+    """Past 64 KB of address and headers it never gets to the API: uvicorn refuses it itself."""
+    path = f"/api/v1/passes?project=example&tree={TREE}&command="
+    assert web.raw("GET", path + "x" * 60_000, bearer(web.server.key))[0] == 404
+    status, body, _ = web.raw("GET", path + "&command=".join("x" * 1025), bearer(web.server.key))
+    assert status == 422 and b"command" in body
+    with socket.create_connection(("127.0.0.1", web.port), PATIENCE) as sock:
+        sock.sendall(f"GET {path}".encode().ljust(app_module.HEADER_LIMIT + 1, b"x"))
+        answer = b"".join(iter(lambda: sock.recv(65536), b""))
+    assert answer.startswith(b"HTTP/1.1 400 ")
+    assert answer.endswith(b"\r\n\r\nInvalid HTTP request received.")
 
 
 def test_a_zip_of_the_largest_size_is_taken_and_no_larger(server, web):
@@ -1039,19 +1176,7 @@ def slow_reader(server, web, monkeypatch):
         return text, after
 
     monkeypatch.setattr(LogFile, "read", noted)
-    with socket.socket() as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-        sock.connect(("127.0.0.1", web.port))
-        lines = [
-            f"GET {BUILDS}/1/events HTTP/1.1",
-            "Host: server",
-            f"Authorization: Bearer {server.key}",
-            "Connection: Upgrade",
-            "Upgrade: websocket",
-            "Sec-WebSocket-Version: 13",
-            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
-        ]
-        sock.sendall("\r\n".join([*lines, "", ""]).encode())
+    with web.follow_unread(1, 4096):
         until(lambda: 0 in furthest)
         yield furthest
 
@@ -1069,6 +1194,96 @@ def test_a_revoked_key_ends_a_slow_reader(server, web, slow_reader):
     follower = until(lambda: [t for t in web.web.server_state.tasks])
     server.store.revoke_key("laptop")
     until(lambda: all(task.done() for task in follower))
+
+
+@pytest.fixture
+def at_its_end(server, monkeypatch):
+    """A client that has asked for a finished build and was sent all but the close, which cannot
+    go out until the client reads. The time for other closes is over by then."""
+    monkeypatch.setattr(app_module, "CLOSE_PATIENCE", 0.05)
+    finished_build(server, b"x" * 8 * MIB)
+
+    async def started():
+        pass
+
+    monkeypatch.setattr(server.engine, "start", started)
+    server.engine._timing = replace(FAST, close=0.5)
+    config = web_config(make_app(server, event_chunk=8 * MIB))
+    with running(server, WebServer(config, server.engine)) as web:
+        read, was_read = LogFile.read, threading.Event()
+
+        def noted(self, *args):
+            found = read(self, *args)
+            was_read.set()
+            return found
+
+        monkeypatch.setattr(LogFile, "read", noted)
+        # Windows would take all of it at once from the server, for a client that reads nothing.
+        web.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 0)
+        with web.follow_unread(1, 65536) as sock:
+            assert was_read.wait(PATIENCE)
+            time.sleep(0.5)  # nothing shows that the server waits, so give it time to give up
+            [web.follower] = web.web.server_state.tasks
+            web.client = sock
+            yield web
+
+
+def closing_frame(code):
+    return b"\x88\x02" + code.to_bytes(2)
+
+
+def last_bytes(sock, pause=0):
+    """Read until the server's close frame, or until the connection ends without one."""
+    last = b""
+    while data := sock.recv(65536):
+        time.sleep(pause)
+        last = (last + data)[-4:]
+        if last[:2] == b"\x88\x02":
+            break
+    return last
+
+
+def test_a_slow_client_is_told_that_the_build_is_finished(at_its_end):
+    assert last_bytes(at_its_end.client, pause=0.01) == closing_frame(CLOSE_FINISHED)
+
+
+@pytest.mark.parametrize("why", ["revoked", "gone", "stopping"])
+def test_waiting_for_a_slow_client_at_the_end_can_be_cut_short(server, at_its_end, why):
+    web = at_its_end
+    assert not web.follower.done()
+    if why == "revoked":
+        server.store.revoke_key("laptop")
+    elif why == "gone":
+        web.client.close()
+    else:
+        web.web.handle_exit(15, None)
+    until(web.follower.done)
+    assert app_module.FINISH_CLOSE_PATIENCE > PATIENCE  # so that is not why
+
+
+def test_a_revoked_client_that_is_slow_gets_the_reason(server, web, monkeypatch):
+    server.runner.script(1, 1, block=True)
+    server.submit()
+    server.until_started(1)
+    monkeypatch.setattr(app_module, "CLOSE_PATIENCE", PATIENCE)
+    (server.data / "logs" / "1.log").write_bytes(b"x" * 8 * MIB)
+    key_name, found = server.store.key_name, []
+
+    def noted(key):
+        found.append(key_name(key))
+        return found[-1]
+
+    monkeypatch.setattr(server.store, "key_name", noted)
+    with web.follow_unread(1, 65536) as sock:
+        until(lambda: len(found) > 1)  # once before the connection is accepted, and once after
+        server.store.revoke_key("laptop")
+        until(lambda: found[-1] is None)
+        assert last_bytes(sock) == closing_frame(CLOSE_BAD_KEY)
+
+
+def test_the_time_for_a_close():
+    """More than a moment of a weak network, and less than uvicorn gives it when stopping."""
+    assert 2 < app_module.CLOSE_PATIENCE < app_module.FINISH_PATIENCE
 
 
 # Stopping
@@ -1318,13 +1533,26 @@ def test_a_second_server_on_the_same_folder_does_not_start(program):
         ({"LOCALMASON_HOST": "192.0.2.1"}, "192.0.2.1"),
         ({"LOCALMASON_CONFIG": "missing.toml"}, "missing.toml"),
         ({"LOCALMASON_GITHUB_TOKEN": "a\nb-secret"}, "token"),
-        ({"TEST_LIMITS": "1"}, "cgroup"),
     ],
 )
 def test_the_program_says_plainly_why_it_does_not_start(program, environment, message):
     code, output = program(**environment).ended()
     assert code == 1
     assert message in output and "Traceback" not in output and "secret" not in output
+
+
+def test_the_program_checks_its_limits_before_anything_else(program, tmp_path):
+    """The other settings are wrong as well, and what it would make later is not there."""
+    (tmp_path / "cpu.max").write_text("max 100000")
+    (tmp_path / "memory.max").write_text("max")
+    started = program(
+        TEST_CGROUP=str(tmp_path), LOCALMASON_PORT="http", LOCALMASON_GITHUB_TOKEN="a b"
+    )
+    code, output = started.ended()
+    assert code == 1
+    [line] = output.splitlines()
+    assert line.endswith("cannot start: the server container must be limited to 1 CPUs (--cpus)")
+    assert list(started.data.iterdir()) == []
 
 
 def test_a_missing_data_folder(program):

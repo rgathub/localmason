@@ -16,7 +16,6 @@ from localmason.protocol import BuildRequest, BuildView
 from localmason.server.config import Config
 from localmason.server.engine import Engine
 from localmason.server.http import Limits, Threads, explain, is_form, unavailable
-from localmason.server.store import Store
 from localmason.server.workspace import delete
 
 FRAMING = 64 * 1024  # bytes that a form may have around its two parts
@@ -24,10 +23,15 @@ FRAMING = 64 * 1024  # bytes that a form may have around its two parts
 logger = logging.getLogger(__name__)
 
 
+class GivenUp(Exception):
+    """The request that sent an upload has ended, and its file is deleted."""
+
+
 class UploadForm:
     """Takes the multipart form of a submission apart, and writes the zip in it to a file.
 
-    Its methods block. The lock is for discard(), which may come while a write goes on.
+    Its methods block, and may come from different threads at once: if a request is given up, its
+    last write or the hand-over may still go on while discard() is called, or only begin after it.
     """
 
     def __init__(self, content_type: str, path: Path, zip_limit: int, request_limit: int):
@@ -40,6 +44,7 @@ class UploadForm:
         self._request = bytearray()
         self._file = None
         self._ended = False
+        self._discarded = self._handed_over = False
         self._lock = threading.Lock()
         boundary = parse_options_header(content_type)[1].get(b"boundary")
         if not boundary:
@@ -95,6 +100,8 @@ class UploadForm:
 
     def feed(self, data: bytes) -> None:
         with self._lock:
+            if self._discarded:
+                raise GivenUp
             try:
                 self._parser.write(data)
             except FormParserError:
@@ -110,8 +117,20 @@ class UploadForm:
             self._file.close()
             return bytes(self._request)
 
-    def discard(self) -> None:
+    def hand_over(self) -> Path:
+        """The file, which the caller has to delete from here on."""
         with self._lock:
+            if self._discarded:
+                raise GivenUp
+            self._handed_over = True
+            return self._path
+
+    def discard(self) -> None:
+        """Delete the file, unless it was handed over."""
+        with self._lock:
+            if self._handed_over:
+                return
+            self._discarded = True
             if self._file:
                 with suppress(OSError):  # it may still have something to write to a full disk
                     self._file.close()
@@ -122,17 +141,16 @@ def _read_request(data: bytes) -> BuildRequest:
     try:
         return BuildRequest.model_validate_json(data)
     except ValidationError as error:
-        problems = explain(error.errors(include_url=False, include_context=False))
+        problems = explain(
+            error.errors(include_url=False, include_context=False, include_input=False)
+        )
         raise HTTPException(422, problems) from None
 
 
 class Submissions:
-    def __init__(
-        self, config: Config, store: Store, engine: Engine, threads: Threads, limits: Limits
-    ):
+    def __init__(self, config: Config, engine: Engine, threads: Threads, limits: Limits):
         self._folder = config.data_dir / "uploads"
         self._zip_limit = config.upload_limit
-        self._store = store
         self._engine = engine
         self._threads = threads
         self._limits = limits
@@ -151,33 +169,25 @@ class Submissions:
                 422, "send application/json, or multipart/form-data to upload files"
             )
         wanted = _read_request(await request.body())
-        return await self._submitting.run(self._submit, wanted, client, None)
-
-    def _submit(
-        self, wanted: BuildRequest, client: str, upload: Path | None
-    ) -> tuple[BuildView, bool]:
-        # Of two that come at the very same time, both are called new. There is still one build.
-        is_new = self._store.by_request_id(wanted.request_id) is None
-        return self._engine.submit(wanted, client, upload), is_new
+        return await self._submitting.run(self._engine.submit, wanted, client, None)
 
     async def _take_form(self, request: Request, client: str) -> tuple[BuildView, bool]:
         await self._check_disk()
         # Not a name of the engine's, which would take it for a build's and delete it.
         path = self._folder / f"incoming-{uuid4().hex}"
         form = UploadForm(request.headers["content-type"], path, self._zip_limit, self._limits.body)
-        handed_over = False
 
         def submit(wanted: BuildRequest) -> tuple[BuildView, bool]:
-            nonlocal handed_over
-            handed_over = True  # from here on the engine deletes it
-            return self._submit(wanted, client, path)
+            return self._engine.submit(wanted, client, form.hand_over())
 
         try:
             wanted = _read_request(await self._receive(request, form))
             return await self._submitting.run(submit, wanted)
         finally:
-            if not handed_over:
+            try:
                 await self._threads.run(form.discard)
+            except RuntimeError:  # there is no thread to be had
+                form.discard()
 
     async def _check_disk(self) -> None:
         try:

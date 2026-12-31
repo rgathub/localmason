@@ -116,10 +116,10 @@ class Server:
 
     def submit(self, project="example", command=("test",), tree=TREE, upload=None):
         request = files_request(project=project, command=command, tree=tree)
-        return self.engine.submit(request, "laptop", upload or self.zip()).id
+        return self.engine.submit(request, "laptop", upload or self.zip())[0].id
 
     def submit_github(self, **fields):
-        return self.engine.submit(github_request(**fields), "laptop", None).id
+        return self.engine.submit(github_request(**fields), "laptop", None)[0].id
 
     def view(self, build_id):
         return self.store.get(build_id)
@@ -403,7 +403,8 @@ def test_a_submitted_build(server):
     upload = server.zip()
     server.free = 0
     request = files_request(command=("a", "b c"))
-    view = server.engine.submit(request, "laptop", upload)
+    view, is_new = server.engine.submit(request, "laptop", upload)
+    assert is_new
     assert (view.id, view.state, view.position) == (1, State.QUEUED, 1)
     assert (view.command, view.client, view.tree) == (["a", "b c"], "laptop", TREE)
     assert view.config_version == "v"
@@ -429,14 +430,15 @@ def test_a_github_ref_is_resolved_once_at_submission(server):
 
 def test_the_same_request_twice_is_one_build(server):
     request, github = files_request(), github_request()
-    first = server.engine.submit(request, "laptop", server.zip())
-    by_ref = server.engine.submit(github, "laptop", None)
+    first, _ = server.engine.submit(request, "laptop", server.zip())
+    by_ref, _ = server.engine.submit(github, "laptop", None)
     server.finished(1)
     again = server.zip()
-    assert server.engine.submit(request, "laptop", again).id == first.id
+    view, is_new = server.engine.submit(request, "laptop", again)
+    assert (view.id, is_new) == (first.id, False)
     assert not again.exists()
     server.github.failure = "GitHub could not be reached"  # it is not asked again
-    assert server.engine.submit(github, "laptop", None).id == by_ref.id
+    assert server.engine.submit(github, "laptop", None)[0].id == by_ref.id
     assert len(server.store.list()) == 2
 
 
@@ -474,14 +476,15 @@ def test_the_same_request_at_once_is_one_build(server):
 
     def submit(upload):
         barrier.wait(PATIENCE)
-        ids.append(server.engine.submit(request, "laptop", upload).id)
+        view, is_new = server.engine.submit(request, "laptop", upload)
+        ids.append((view.id, is_new))
 
     threads = [threading.Thread(target=submit, args=(upload,)) for upload in uploads]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
-    assert ids == [1] * 4
+    assert sorted(ids) == [(1, False)] * 3 + [(1, True)]
     assert len(server.files_left()) == 1
     server.free = 100 * GIB
     assert server.finished(1).state == State.PASSED

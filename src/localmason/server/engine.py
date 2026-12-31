@@ -189,8 +189,12 @@ class Engine:
         """Leave the builds as they are, with their containers running, for the next start()."""
         await asyncio.to_thread(self._shut_down)
 
-    def submit(self, request: BuildRequest, client: str, upload: Path | None) -> BuildView:
-        """Queue a build. A repeated request returns the build it made the first time.
+    def submit(
+        self, request: BuildRequest, client: str, upload: Path | None
+    ) -> tuple[BuildView, bool]:
+        """Queue a build. Returns it, and whether it is new.
+
+        A repeated request returns the build it made the first time.
 
         This may wait for GitHub. The upload, which must be on the data disk, belongs to the
         engine from here on, also if this raises RequestError or ConflictError.
@@ -198,7 +202,7 @@ class Engine:
         kept = False
         try:
             if earlier := self._earlier(request):
-                return earlier
+                return earlier, False
             project = self._check_request(request, upload)
             commit = tree = None
             if request.source.kind == "github":
@@ -211,12 +215,12 @@ class Engine:
             with self._lock:
                 # The same request may have come in twice at once.
                 if earlier := self._earlier(request):
-                    return earlier
+                    return earlier, False
                 if upload:
                     stored = self._folders.upload(request.request_id)
                     os.replace(upload, stored)
                     upload = stored
-                view, _ = self._store.add(
+                view, is_new = self._store.add(
                     request, client=client, config_version=project.version, commit=commit, tree=tree
                 )
                 kept = True
@@ -224,7 +228,7 @@ class Engine:
             if upload and not kept:
                 delete(upload)
         self._wake.set()
-        return view
+        return view, is_new
 
     def _earlier(self, request: BuildRequest) -> BuildView | None:
         view = self._store.by_request_id(request.request_id)

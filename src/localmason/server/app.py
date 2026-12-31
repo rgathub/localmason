@@ -23,7 +23,7 @@ from fastapi import FastAPI, Query, Request, Response, WebSocket
 from fastapi import Path as InPath
 from fastapi.exceptions import RequestValidationError, WebSocketRequestValidationError
 from starlette.exceptions import HTTPException
-from starlette.websockets import WebSocketDisconnect
+from starlette.websockets import WebSocketDisconnect, WebSocketState
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
 from localmason.protocol import (
@@ -32,6 +32,7 @@ from localmason.protocol import (
     CLOSE_FINISHED,
     CLOSE_NO_BUILD,
     CLOSE_STOPPING,
+    COMMAND_ARGUMENTS,
     FINAL,
     BuildDetail,
     BuildView,
@@ -59,7 +60,8 @@ from localmason.server.uploads import FRAMING, Submissions
 CONNECTIONS = 500  # at once, so that they cannot use up the server's memory and open files
 IDLE_PATIENCE = 60  # seconds for a connection to send a request, or to take the last answer
 HEADER_LIMIT = 64 * 1024  # bytes: a long command is part of the address of /passes
-CLOSE_PATIENCE = 1  # seconds for a WebSocket's last message to go out
+CLOSE_PATIENCE = 3  # seconds for a WebSocket's last message to go out before it is closed
+FINISH_CLOSE_PATIENCE = 60  # the same after the whole log, which a slow client is still reading
 FINISH_PATIENCE = 4  # seconds for open requests to finish when the server stops
 
 BuildId = Annotated[int, InPath(ge=0, le=2**63 - 1)]
@@ -195,20 +197,28 @@ class Follower:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-        if code is not None:
-            with suppress(TimeoutError, WebSocketDisconnect):
-                async with asyncio.timeout(CLOSE_PATIENCE):
-                    await self._websocket.close(code)
+        # A close can be sent only once, even if the client never took the first one.
+        if code is not None and self._websocket.application_state is WebSocketState.CONNECTED:
+            await self._close(code, CLOSE_PATIENCE)
 
-    async def _send_changes(self) -> int:
-        """The state first, then what changes, then the final state and the rest of the log."""
+    async def _close(self, code: int, patience: float) -> None:
+        with suppress(TimeoutError, WebSocketDisconnect):
+            async with asyncio.timeout(patience):
+                await self._websocket.close(code)
+
+    async def _send_changes(self) -> None:
+        """The state first, then what changes, then the final state and the rest of the log.
+
+        Closes the connection itself, so that the long wait for a slow client still ends when
+        the key is revoked, the client is gone or the server stops.
+        """
         sent = None
         while True:
             found = await self._threads.run(
                 self._reader.look, self._build_id, self._offset, self._limits.event_chunk
             )
             if found is None:
-                return CLOSE_NO_BUILD
+                return await self._close(CLOSE_NO_BUILD, FINISH_CLOSE_PATIENCE)
             view, chunk = found
             if view != sent:
                 await self._send({"type": "state", "build": view.model_dump(mode="json")})
@@ -217,7 +227,7 @@ class Follower:
                 await self._send({"type": "log", "chunk": chunk.model_dump(mode="json")})
             self._offset = chunk.next_offset
             if chunk.complete:
-                return CLOSE_FINISHED
+                return await self._close(CLOSE_FINISHED, FINISH_CLOSE_PATIENCE)
             if not chunk.text:
                 await asyncio.sleep(self._limits.poll)
 
@@ -255,7 +265,7 @@ def create_app(
     # Without the interactive pages and the description they are made from.
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, redirect_slashes=False)
     threads = Threads(40)
-    submissions = Submissions(config, store, engine, threads, limits)
+    submissions = Submissions(config, engine, threads, limits)
     reader = Reader(config, store, engine)
     docker = DockerHealth(engine, limits)
     app.add_middleware(
@@ -347,7 +357,7 @@ def create_app(
     @app.get(API + "/passes")
     async def get_pass(
         project: str,
-        command: Annotated[list[str], Query(min_length=1)],
+        command: Annotated[list[str], Query(min_length=1, max_length=COMMAND_ARGUMENTS)],
         tree: ObjectId = None,
         commit: ObjectId = None,
     ) -> BuildView:
