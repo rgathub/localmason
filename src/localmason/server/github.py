@@ -5,6 +5,7 @@ API in a header, and to Git in environment variables of the one command that fet
 """
 
 import base64
+import logging
 import os
 import re
 import shutil
@@ -27,6 +28,8 @@ from localmason.source import Entry, SourceError
 
 API_TIMEOUT = 30  # seconds
 FETCH_TIMEOUT = 10 * 60
+LOG_WINDOW = 64 * 1024  # how much of the end of Git's error log is read
+LOG_SHOWN = 2000  # how much of that goes into a message
 SUBMODULE = "160000"
 COMMIT_ID = "[0-9a-fA-F]{40}"
 
@@ -40,6 +43,8 @@ REFUSED = (
 )
 RATE_LIMITED = "the GitHub rate limit has been reached: try again later"
 UNREACHABLE = "GitHub could not be reached"
+
+logger = logging.getLogger(__name__)
 
 
 class GitHub:
@@ -100,7 +105,8 @@ class GitHub:
         """Yield the files of a commit, as Git stores them.
 
         The commit is fetched into a new folder inside scratch, which is removed when the
-        iterator finishes, fails or is closed.
+        iterator finishes, fails or is closed. A caller that may stop early must close it, with
+        contextlib.closing, or the folder and Git stay until the iterator is collected.
         """
         _check_repo(repo)
         if not re.fullmatch(COMMIT_ID, commit):
@@ -254,19 +260,47 @@ class GitHub:
             status = process.wait(timeout)
         except subprocess.TimeoutExpired:
             _kill(process)
-            raise SourceError(f"{UNREACHABLE}: no answer within {timeout:g} seconds") from None
+            raise SourceError(
+                f"fetching {what} did not finish within the time limit of {timeout:g} seconds"
+            ) from None
         if status == 0:
             return
-        said = log.read_bytes()[-2000:].decode(errors="replace").strip()
+        said = self._said(log)
+        raise SourceError(f"{_git_problem(said, what)}\n{said}")
+
+    def _said(self, log: Path) -> str:
+        """The end of what Git wrote, as one line without secrets or the server's paths."""
+        with log.open("rb") as file:
+            start = max(0, file.seek(0, os.SEEK_END) - LOG_WINDOW)
+            file.seek(start)
+            text = file.read().decode(errors="replace")
+        # Control characters go first, as removing them could put a secret together.
+        text = " ".join(text.splitlines()).replace("\t", " ")
+        text = "".join(c for c in text if unicodedata.category(c)[0] != "C")
+        hidden = dict.fromkeys(_spellings(log.parent), "<scratch>")
         if self._token:
             alone = base64.b64encode(self._token.encode()).decode()
-            for secret in (self._token, _basic(self._token), alone):
-                said = said.replace(secret, "***")
-        raise SourceError(f"{_git_problem(said, what)}\n{said}")
+            hidden |= dict.fromkeys((self._token, _basic(self._token), alone), "***")
+        for old in sorted(hidden, key=len, reverse=True):
+            text = text.replace(old, hidden[old])
+        if start:  # reading may have begun inside one of them, which then matched nothing
+            text = text[max(map(len, hidden)) :]
+        # Cut only now: a cut through a secret would leave a part that nothing matches.
+        return text[-LOG_SHOWN:].strip()
 
 
 def _basic(token: str) -> str:
     return base64.b64encode(f"x-access-token:{token}".encode()).decode()
+
+
+def _spellings(work: Path) -> set[str]:
+    """The ways Git may write the work folder and the scratch folder around it."""
+    found = {str(work), work.as_posix()}
+    for folder in (work, work.parent):
+        for full in (os.path.abspath(folder), os.path.realpath(folder)):
+            if os.path.dirname(full) != full:  # a bare root is part of every path
+                found |= {full, Path(full).as_posix()}
+    return found
 
 
 def _check_repo(repo: str) -> None:
@@ -334,9 +368,13 @@ def _kill(process: subprocess.Popen) -> None:
 
 
 def _remove(folder: Path) -> None:
+    """Remove a scratch folder. A failure is logged, so that it hides no other error."""
+
     def writable_first(function, path, error):
+        if function is os.open:  # it takes more than a path: leave it to the next attempt
+            raise error
         # Git makes its object files read-only, and Windows does not delete those.
-        os.chmod(path, stat.S_IWRITE)
+        os.chmod(path, os.stat(path).st_mode | stat.S_IWRITE)
         function(path)
 
     for _ in range(20):
@@ -345,6 +383,7 @@ def _remove(folder: Path) -> None:
             return
         except FileNotFoundError:
             return
-        except OSError:
+        except OSError as error:
+            failure = error
             time.sleep(0.1)  # Windows holds a killed process's files for a moment
-    shutil.rmtree(folder, onexc=writable_first)
+    logger.warning("could not remove the scratch folder %s: %s", folder, failure)

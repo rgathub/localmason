@@ -1,6 +1,10 @@
 """Nothing here reaches GitHub: the API is faked, and Git fetches from this computer."""
 
 import base64
+import logging
+import os
+import shutil
+import stat
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,6 +14,7 @@ import pytest
 from test_source import git
 
 from localmason import source
+from localmason.server import github as github_module
 from localmason.server.github import GitHub
 from localmason.source import Entry, SourceError, tree_id
 
@@ -527,8 +532,132 @@ def test_a_slow_fetch_is_stopped_with_all_its_processes(serve, scratch, processe
     github = http_client(serve(answer))
     assert github._fetch_timeout == 600
     github._fetch_timeout = 3
-    with pytest.raises(SourceError, match="could not be reached.*3 seconds"):
+    with pytest.raises(SourceError, match="did not finish within the time limit of 3 seconds"):
         list(github.entries("owner/name", SHA, scratch))
     # The connection belongs to a child of the git that was started.
     assert hung_up.wait(10)
     assert_cleaned_up(scratch, processes)
+
+
+# Git's error text
+
+
+class Failed:
+    """A Git that has ended with an error."""
+
+    def wait(self, timeout=None):
+        return 128
+
+
+def git_error(tmp_path, said, token=TOKEN):
+    """The message made of this error log."""
+    work = tmp_path / "scratch" / "fetch-abc"
+    work.mkdir(parents=True)
+    (work / "git.log").write_bytes(said.encode())
+    with pytest.raises(SourceError) as raised:
+        GitHub(token)._finish(Failed(), work / "git.log", "owner/name")
+    return str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "secret", [TOKEN, BASIC, f"Authorization: Basic {BASIC}"], ids=["token", "base64", "header"]
+)
+def test_a_secret_across_the_cut_is_removed_whole(tmp_path, secret):
+    # The last 2000 characters of the log, as written, begin with the secret's last 12. Few
+    # enough that no shorter form of the token is left whole to be found.
+    said = "x " * 100 + secret + "z" * (2000 - 12)
+    message = git_error(tmp_path, said)
+    assert secret[-8:] not in message
+    assert "***" in message
+
+
+def test_a_secret_across_the_start_of_what_is_read_is_dropped(tmp_path):
+    # Long, so that what is left once they are hidden reaches back to where reading began.
+    token = "t" + "q" * 199
+    said = token * 400
+    assert (len(said) - github_module.LOG_WINDOW) % len(token), "the start must split a token"
+    detail = git_error(tmp_path, said, token).split("\n", 1)[1]
+    assert detail and set(detail) == {"*"}
+
+
+def test_only_the_end_of_a_long_error_is_shown(tmp_path):
+    message = git_error(tmp_path, "start " + "filler " * 20_000 + "the end")
+    assert message.endswith("the end")
+    assert "start" not in message
+    assert len(message.split("\n", 1)[1]) <= 2000
+
+
+def test_control_characters_are_removed_and_lines_joined(tmp_path):
+    said = "one\r\ntwo\nthree\rfour\tfive \x1b[31mred\x00\x07\x7f\x9b \u202eback\n"
+    detail = git_error(tmp_path, said).split("\n", 1)[1]
+    assert detail == "one two three four five [31mred back"
+
+
+def test_a_token_split_by_control_characters_is_not_put_together(tmp_path):
+    message = git_error(tmp_path, f"{TOKEN[:5]}\x00{TOKEN[5:]}")
+    assert TOKEN not in message
+    assert "***" in message
+
+
+def test_the_servers_own_paths_are_replaced(tmp_path):
+    scratch = tmp_path / "scratch"
+    work = scratch / "fetch-abc"
+    said = f"a {work}{os.sep}repo b {work.as_posix()}/repo c {scratch} d {scratch.as_posix()}/x"
+    message = git_error(tmp_path, said)
+    assert str(tmp_path) not in message and tmp_path.as_posix() not in message
+    assert "a <scratch>" in message and "c <scratch> d <scratch>/x" in message
+
+
+# removing the scratch folder
+
+
+def failing_rmtree(monkeypatch, function, path):
+    """Make every removal report this one failure to its handler, as rmtree would."""
+
+    def rmtree(folder, onexc):
+        onexc(function, str(path), PermissionError("denied"))
+
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+
+
+def test_making_a_file_writable_keeps_its_other_permissions(tmp_path, monkeypatch):
+    path = tmp_path / "object"
+    path.write_bytes(b"")
+    path.chmod(0o444)
+    modes = []
+    chmod = os.chmod
+
+    def recording_chmod(target, mode):
+        modes.append(mode)
+        chmod(target, mode)
+
+    monkeypatch.setattr(os, "chmod", recording_chmod)
+    failing_rmtree(monkeypatch, os.unlink, path)
+    github_module._remove(tmp_path)
+    assert stat.S_IMODE(modes[0]) == 0o644
+    assert not path.exists()
+
+
+def test_a_folder_that_cannot_be_opened_is_logged_not_raised(tmp_path, monkeypatch, caplog):
+    failing_rmtree(monkeypatch, os.open, tmp_path)
+    monkeypatch.setattr(github_module.time, "sleep", lambda seconds: None)
+    github_module._remove(tmp_path)
+    assert "could not remove" in caplog.text and "denied" in caplog.text
+
+
+@pytest.mark.parametrize("found", [True, False], ids=["success", "failure"])
+def test_a_failed_cleanup_hides_nothing(remote, commit, scratch, monkeypatch, caplog, found):
+    def rmtree(folder, onexc):
+        raise OSError("the disk is unwell")
+
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+    monkeypatch.setattr(github_module.time, "sleep", lambda seconds: None)
+    entries = remote.client().entries("owner/name", commit if found else SHA, scratch)
+    with caplog.at_level(logging.WARNING):
+        if found:
+            assert list(entries) == FILES
+        else:
+            with pytest.raises(SourceError, match=NOT_FOUND):
+                list(entries)
+    assert "the disk is unwell" in caplog.text
+    assert not any(secret in caplog.text for secret in SECRETS)
