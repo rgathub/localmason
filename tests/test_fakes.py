@@ -1,6 +1,7 @@
 """FakeRunner must behave like DockerRunner in what the engine relies on."""
 
 import threading
+from dataclasses import replace
 
 import pytest
 from fakes import FakeRunner
@@ -69,6 +70,42 @@ def test_removing_ends_the_output_of_a_running_step():
     reading = in_background(lambda: list(fake.output(7, 1)))
     fake.remove(7)
     assert finished(*reading) == []
+
+
+def test_starting_a_step_again_ends_the_readers_of_its_old_container():
+    fake = FakeRunner()
+    fake.script(7, 1, output=[b"old\n"], block=True)
+    fake.start(7, 1, PROJECT, ["sleep"])
+    reading = in_background(lambda: list(fake.output(7, 1)))
+    fake.start(7, 1, PROJECT, ["sleep"])
+    assert finished(*reading) == [b"old\n"]
+    assert fake.find(7, 1) == "running"
+
+
+@pytest.mark.parametrize(
+    ("project", "command"),
+    [
+        (PROJECT, []),
+        (replace(PROJECT, cpus=0), ["x"]),
+        (replace(PROJECT, env={"PATH": "/x"}), ["x"]),
+    ],
+)
+def test_what_the_real_runner_refuses_is_refused(project, command):
+    fake = FakeRunner()
+    with pytest.raises(RunnerError):
+        fake.start(7, 1, project, command)
+    assert fake.started == [] and fake.labelled() == set()
+
+
+def test_the_output_can_fail_part_way():
+    fake = FakeRunner()
+    fake.script(7, 1, output=[b"one\n"], broken_output=True)
+    fake.start(7, 1, PROJECT, ["x"])
+    output = fake.output(7, 1)
+    assert next(output) == b"one\n"
+    with pytest.raises(RunnerError):
+        next(output)
+    assert fake.wait(7, 1) == StepResult(0, False)
 
 
 def test_containers_left_from_before_a_restart():

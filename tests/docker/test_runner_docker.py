@@ -168,6 +168,11 @@ quota, period = read("cpu.max")
 assert int(quota) == int(period), (quota, period)
 assert read("memory.max") == ["{MEMORY}"], read("memory.max")
 assert read("pids.max") == ["2048"], read("pids.max")
+try:
+    swap = read("memory.swap.max")
+except FileNotFoundError:  # this kernel cannot limit swap, so there must be none
+    [swap] = [line.split()[1:2] for line in open("/proc/meminfo") if line[:10] == "SwapTotal:"]
+assert swap == ["0"], swap
 """
     )
 

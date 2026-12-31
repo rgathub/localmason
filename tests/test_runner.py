@@ -6,6 +6,7 @@ closed port. What only a real daemon can show is in tests/docker/.
 
 import gc
 import json
+import logging
 import re
 import runpy
 import socket
@@ -89,7 +90,7 @@ def test_limits_and_isolation():
     assert all(m["Type"] == "bind" for m in o["mounts"])  # which Docker does not create
     assert o["entrypoint"] == ["python"] and o["command"] == ["-V"]
     assert not o.get("privileged") and "restart_policy" not in o
-    assert o["image"] == IMAGE and o["network"] == "builds" and o["working_dir"] == "/work/src"
+    assert o["image"] == IMAGE and o["network_mode"] == "builds" and o["working_dir"] == "/work/src"
     assert o["healthcheck"] == {"test": ["NONE"]}
     assert o["log_config"] == {"type": "json-file", "config": {"max-size": "500m", "max-file": "1"}}
     assert o["use_config_proxy"] is False  # or the SDK adds variables of the server's own
@@ -100,7 +101,7 @@ def test_nothing_else_is_asked_of_docker():
         "image", "name", "labels", "entrypoint", "command", "working_dir", "environment",
         "user", "nano_cpus", "cpu_shares", "mem_limit", "memswap_limit", "pids_limit",
         "shm_size", "cap_drop", "security_opt", "read_only", "init", "tmpfs", "mounts",
-        "network", "healthcheck", "log_config", "use_config_proxy",
+        "network_mode", "healthcheck", "log_config", "use_config_proxy",
     }  # fmt: skip
 
 
@@ -127,11 +128,17 @@ def test_a_project_may_not_replace_what_the_runner_sets(name):
 
 
 @pytest.mark.parametrize(
-    "change", [{"cpus": 0}, {"cpus": 1e-10}, {"cpus": -1}, {"memory": 0}, {"memory": -1}]
-)
+    "change",
+    [{"cpus": 0}, {"cpus": 0.0099}, {"cpus": -1}, {"cpus": float("nan")}, {"memory": 0},
+     {"memory": -1}],
+)  # fmt: skip
 def test_a_limit_that_docker_would_read_as_none_is_refused(change):
-    with pytest.raises(RunnerError, match="above zero"):
+    with pytest.raises(RunnerError, match="project example: .*at least 0.01 CPUs and some memory"):
         options(project=replace(PROJECT, **change))
+
+
+def test_the_smallest_cpu_limit():
+    assert options(project=replace(PROJECT, cpus=0.01))["nano_cpus"] == 10_000_000
 
 
 @pytest.mark.parametrize("command", [[], [""]])
@@ -164,9 +171,12 @@ class Daemon:
         self.requests = []  # (method, path, query, body)
         self.delay = {}  # seconds, by the last part of the path
         self.errors = {}  # (status, message), by the last part of the path
+        self.stop_errors = {}  # the same, by container ID
         self.image = {"Id": IMAGE, "Config": {"Env": [f"PATH={IMAGE_PATH}"], "Volumes": None}}
         self.logs = []  # what each successive request for the logs gets, as lists of chunks
         self.after_logs = lambda container: None
+        self.drop_create_reply = False
+        self.name_taken = lambda: None
         self._next = 0
 
     def add(self, name, labels, status="exited", exit_code=0, oom=False):
@@ -241,8 +251,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/containers/create":
             names = {c["Name"] for c in daemon.containers.values()}
             if "/" + query["name"] in names:
+                daemon.name_taken()
                 return self.reply(409, {"message": "Conflict. The name is already in use"})
             container_id = daemon.add(query["name"], body["Labels"], status="created")
+            if daemon.drop_create_reply:
+                self.close_connection = True
+                return None
             return self.reply(201, {"Id": container_id, "Warnings": [SWAP_WARNING]})
         if path == "/containers/json":
             found = daemon.matching(json.loads(query.get("filters", "{}")))
@@ -266,6 +280,9 @@ class Handler(BaseHTTPRequestHandler):
         if action == "start":
             container["State"]["Status"] = "running"
             return self.reply(204)
+        if action == "stop" and container_id in daemon.stop_errors:
+            status, message = daemon.stop_errors[container_id]
+            return self.reply(status, {"message": message})
         if action == "stop":
             container["State"].update(Status="exited", ExitCode=143)
             return self.reply(204)
@@ -335,8 +352,26 @@ def test_start_creates_and_starts_the_container(daemon):
     assert host["PidsLimit"] == 2048 and host["ShmSize"] == GIB and host["Init"]
     assert host["NetworkMode"] == "builds" and host["ReadonlyRootfs"]
     assert host["CapDrop"] == ["ALL"] and not host.get("Privileged")
+    assert [(m["Type"], m["Source"], m["Target"]) for m in host["Mounts"]] == [
+        ("bind", f"{HOST}/workspaces/7", "/work"),
+        ("bind", f"{HOST}/cache/example", "/cache"),
+    ]
+    assert not host.get("Binds")
+    assert host["SecurityOpt"] == ["no-new-privileges"]
+    assert host["Tmpfs"] == {"/tmp": "size=2g,mode=1777,exec"}
+    assert host["LogConfig"] == {
+        "Type": "json-file",
+        "Config": {"max-size": "500m", "max-file": "1"},
+    }
     [container] = daemon.containers.values()
-    assert container["State"]["Status"] == "running"  # the swap warning is not an error
+    assert container["State"]["Status"] == "running"
+
+
+def test_a_warning_from_docker_is_logged_and_not_an_error(daemon, caplog):
+    with caplog.at_level(logging.WARNING, logger=runner.__name__):
+        docker_runner().start(7, 1, PROJECT, ["python"])
+    [record] = caplog.records
+    assert SWAP_WARNING in record.getMessage() and "build 7" in record.getMessage()
 
 
 def test_a_missing_image_is_an_error_and_is_not_pulled(daemon):
@@ -390,6 +425,42 @@ def test_a_container_that_does_not_start_is_removed(daemon):
     with pytest.raises(RunnerError, match="no such network"):
         docker_runner().start(7, 1, PROJECT, ["python"])
     assert not daemon.containers
+
+
+def test_a_container_is_removed_if_the_reply_about_it_is_lost(daemon):
+    daemon.drop_create_reply = True
+    with pytest.raises(RunnerError, match="start step 1 of build 7"):
+        docker_runner().start(7, 1, PROJECT, ["python"])
+    assert not daemon.containers
+
+
+@pytest.fixture
+def removing(daemon):
+    """An old container of the same step that Docker is still removing."""
+    old = daemon.ours("dev", 7, 1, status="removing")
+    daemon.errors[old] = (409, "removal of container is already in progress")
+    return old
+
+
+def test_the_name_of_an_old_container_is_waited_for(daemon, removing):
+    refused = []
+
+    def gone_after_two():
+        refused.append(1)
+        if len(refused) == 2:
+            del daemon.containers[removing]
+
+    daemon.name_taken = gone_after_two
+    docker_runner("dev").start(7, 1, PROJECT, ["python"])
+    [container] = daemon.containers.values()
+    assert container["Id"] != removing and container["State"]["Status"] == "running"
+
+
+def test_an_old_container_that_stays_is_named_as_such(daemon, removing, monkeypatch):
+    monkeypatch.setattr(runner, "NAME_WAIT", 0.3)
+    with pytest.raises(RunnerError, match="localmason-build-7-1-dev.* still being removed"):
+        docker_runner("dev").start(7, 1, PROJECT, ["python"])
+    assert list(daemon.containers) == [removing]
 
 
 # Finding, stopping and removing only its own
@@ -467,6 +538,21 @@ def test_a_container_that_is_already_gone_is_not_an_error(daemon, call, path):
     getattr(docker_runner(), call)(7)
 
 
+@pytest.mark.parametrize("call", ["stop", "remove"])
+def test_one_container_that_fails_does_not_keep_the_others(daemon, call):
+    ids = [daemon.ours("", 7, step, status="running") for step in (1, 2, 3)]
+    fail = daemon.errors if call == "remove" else daemon.stop_errors
+    fail[ids[0]] = (500, "first trouble")
+    fail[ids[1]] = (500, "second trouble")
+    with pytest.raises(RunnerError, match="first trouble"):
+        getattr(docker_runner(), call)(7)
+    if call == "remove":
+        assert list(daemon.containers) == ids[:2]
+    else:
+        states = [daemon.containers[i]["State"]["Status"] for i in ids]
+        assert states == ["running", "running", "exited"]
+
+
 # Results
 
 
@@ -509,9 +595,20 @@ def test_output_is_the_bytes_as_they_are(daemon):
     assert query["stdout"] == query["stderr"] == "1"
 
 
+@pytest.mark.parametrize("before_exit", [[b"one\n"], [b"one\n", b"two\nthree\n"]])
+def test_output_is_complete_if_the_container_exits_as_the_stream_ends(daemon, before_exit):
+    """The end of the stream does not say whether the connection broke before the exit."""
+    daemon.ours("", 7, 1, status="running")
+    daemon.logs = [before_exit, [b"one\n", b"two\nthree\n"]]
+    daemon.after_logs = lambda container: container["State"].update(Status="exited")
+    assert b"".join(docker_runner().output(7, 1)) == b"one\ntwo\nthree\n"
+    assert len(daemon.calls("GET", "/logs")) == 2
+
+
 def test_output_goes_on_if_the_stream_ends_before_the_container(daemon):
     daemon.ours("", 7, 1, status="running")
-    daemon.logs = [[b"one\n", b"tw"], [b"one\n", b"two\n", b"three\n"]]
+    full = [b"one\n", b"two\n", b"three\n"]
+    daemon.logs = [[b"one\n", b"tw"], full, full]
     seen = []
 
     def exit_on_second(container):

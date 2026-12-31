@@ -3,13 +3,15 @@
 import threading
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Literal
 
 from localmason.server.config import Project
-from localmason.server.runner import Runner, RunnerError, StepResult
+from localmason.server.runner import Runner, RunnerError, StepResult, container_options
 
 PATIENCE = 30  # seconds: a test that forgets to release a step fails and does not hang
 STOPPED = 143  # the exit code of a command ended by the stop signal
+CONFIG = SimpleNamespace(instance="", host_data_dir="/data", network="bridge")
 
 
 @dataclass(frozen=True)
@@ -26,6 +28,7 @@ class _Script:
     exit_code: int = 0
     oom: bool = False
     block: bool = False
+    broken_output: bool = False
 
 
 @dataclass
@@ -33,8 +36,13 @@ class _Container:
     output: tuple[bytes, ...]
     exit_code: int
     oom: bool
+    broken_output: bool = False
     exited: threading.Event = field(default_factory=threading.Event)
     removed: bool = False
+
+    def end(self) -> None:
+        self.removed = True
+        self.exited.set()
 
 
 class FakeRunner(Runner):
@@ -61,10 +69,11 @@ class FakeRunner(Runner):
         exit_code: int = 0,
         oom: bool = False,
         block: bool = False,
+        broken_output: bool = False,
     ) -> None:
         """What a step does when started. A blocked step gives its output and then runs on
-        until released, stopped or removed."""
-        self._scripts[build_id, step] = _Script(tuple(output), exit_code, oom, block)
+        until released, stopped or removed. Broken output raises RunnerError at its end."""
+        self._scripts[build_id, step] = _Script(tuple(output), exit_code, oom, block, broken_output)
 
     def leftover(
         self,
@@ -105,10 +114,13 @@ class FakeRunner(Runner):
 
     def start(self, build_id: int, step: int, project: Project, command: Sequence[str]) -> None:
         self._check("start")
+        container_options(CONFIG, project, build_id, step, command)  # for what it refuses
         script = self._scripts.get((build_id, step), _Script())
-        container = _Container(script.output, script.exit_code, script.oom)
+        container = _Container(script.output, script.exit_code, script.oom, script.broken_output)
         if not script.block:
             container.exited.set()
+        if old := self._containers.get((build_id, step)):
+            old.end()
         self._containers[build_id, step] = container
         self.started.append(Started(build_id, step, project, tuple(command)))
 
@@ -123,6 +135,8 @@ class FakeRunner(Runner):
         self._check("output")
         container = self._container(build_id, step)
         yield from container.output
+        if container.broken_output:
+            raise RunnerError("the fake was told to break the output")
         self._until_exit(container)
 
     def wait(self, build_id: int, step: int) -> StepResult:
@@ -144,9 +158,7 @@ class FakeRunner(Runner):
     def remove(self, build_id: int) -> None:
         self._check("remove")
         for key in self._of(build_id):
-            container = self._containers.pop(key)
-            container.removed = True
-            container.exited.set()
+            self._containers.pop(key).end()
 
     def labelled(self) -> set[int]:
         self._check("labelled")

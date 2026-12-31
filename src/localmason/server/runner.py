@@ -5,10 +5,11 @@ is given nothing beyond its limits, and only containers that carry this server's
 read, stopped or removed.
 """
 
+import logging
 import struct
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from typing import Literal, Protocol
@@ -28,7 +29,9 @@ CPU_SHARES = 256  # a quarter of the default, so that other containers come firs
 LOG_OPTIONS = {"max-size": "500m", "max-file": "1"}  # Docker's own copy of the output
 CLIENT_TIMEOUT = 5 * 60  # seconds: this Docker can be slow
 STOP_GRACE = 10  # seconds between asking a container to stop and killing it
-FOLLOW_PAUSE = 0.2  # seconds before following again a log that ended too early
+FOLLOW_PAUSE = 0.2  # seconds before following again a log that may have ended too early
+NAME_WAIT = 30  # seconds for an old container of the same step to go: Docker's disk can be slow
+MIN_CPUS = 0.01
 
 INSTANCE_LABEL = "localmason.instance"
 BUILD_LABEL = "localmason.build"
@@ -51,6 +54,15 @@ DOCKER_ERRORS = (
     OSError,
     struct.error,
 )
+# The options that are the container's own. The others limit it, as Docker's HostConfig.
+OWN_OPTIONS = frozenset(
+    (
+        "image name labels entrypoint command working_dir environment user healthcheck "
+        "use_config_proxy"
+    ).split()
+)
+
+logger = logging.getLogger(__name__)
 
 
 class RunnerError(Exception):
@@ -86,7 +98,10 @@ class Runner(Protocol):
         """Ask the build's containers to stop, and kill them after 10 seconds."""
         ...
 
-    def remove(self, build_id: int) -> None: ...
+    def remove(self, build_id: int) -> None:
+        """Remove the build's containers. Docker may still be busy with it on return: they are
+        gone once labelled() leaves the build out."""
+        ...
 
     def labelled(self) -> set[int]:
         """The builds that have containers."""
@@ -99,9 +114,11 @@ def container_options(
     config: Config, project: Project, build_id: int, step: int, command: Sequence[str]
 ) -> dict:
     """The arguments to create the container of one step. All that it is allowed is here."""
-    nano_cpus = round(project.cpus * 1e9)
-    if nano_cpus <= 0 or project.memory <= 0:  # which Docker would read as no limit
-        raise RunnerError(f"project {project.name}: its CPU and memory limits must be above zero")
+    # Docker reads a zero as no limit. The first test is written to refuse NaN, too.
+    if not project.cpus >= MIN_CPUS or project.memory <= 0:
+        raise RunnerError(
+            f"project {project.name}: it needs at least {MIN_CPUS} CPUs and some memory"
+        )
     if not command or not command[0]:  # or the image's own entrypoint would apply
         raise RunnerError("the command names no program to run")
     for name in project.env:
@@ -127,7 +144,7 @@ def container_options(
         "working_dir": "/work/src",
         "environment": {**project.env, **BUILD_ENV},
         "user": USER,
-        "nano_cpus": nano_cpus,
+        "nano_cpus": round(project.cpus * 1e9),
         "cpu_shares": CPU_SHARES,
         "mem_limit": project.memory,
         "memswap_limit": project.memory,  # memory and swap together, so no swap
@@ -143,7 +160,7 @@ def container_options(
             Mount("/work", f"{host}/workspaces/{build_id}", type="bind"),
             Mount("/cache", f"{host}/cache/{project.name}", type="bind"),
         ],
-        "network": config.network,
+        "network_mode": config.network,
         "healthcheck": {"test": ["NONE"]},
         "log_config": {"type": "json-file", "config": dict(LOG_OPTIONS)},
         "use_config_proxy": False,  # or the SDK would pass on proxy settings of the server's
@@ -187,24 +204,48 @@ class DockerRunner(Runner):
         with _docker(f"start step {step} of build {build_id}"):
             path = self._image_path(project)
             options["environment"]["PATH"] = f"{VENV_BIN}:{path}"
-            client = self._client()
-            for old in self._containers(build_id, step):
-                self._delete(old["Id"])
+            old = self._containers(build_id, step)
+            for container in old:
+                self._delete(container["Id"])
             try:
-                container = client.containers.create(**options)
+                container_id = self._create(options, build_id, step, replacing=bool(old))
+                self._client().api.start(container_id)
+            except (RunnerError, *DOCKER_ERRORS):
+                # By label, as Docker may have made it although its reply was lost.
+                with suppress(*DOCKER_ERRORS):
+                    for container in self._containers(build_id, step):
+                        self._delete(container["Id"])
+                raise
+
+    def _create(self, options: dict, build_id: int, step: int, replacing: bool) -> str:
+        """Create the container, waiting for its name if the step's old one still has it."""
+        api = self._client().api
+        own = {name: value for name, value in options.items() if name in OWN_OPTIONS}
+        limits = {name: value for name, value in options.items() if name not in OWN_OPTIONS}
+        deadline = time.monotonic() + NAME_WAIT
+        while True:
+            try:
+                created = api.create_container(**own, host_config=api.create_host_config(**limits))
+                break
             except APIError as error:
                 if error.status_code != 409:
                     raise
-                raise RunnerError(
-                    f"cannot create the container {options['name']}: one that is not this "
-                    f"build step's has that name, and is left alone ({error.explanation})"
-                ) from error
-            try:
-                client.api.start(container.id)
-            except DOCKER_ERRORS:
-                with suppress(*DOCKER_ERRORS):
-                    self._delete(container.id)
-                raise
+                # The old one may go between the refusal and this look: then try once more.
+                was_there, replacing = replacing, bool(self._containers(build_id, step))
+                if not (was_there or replacing):
+                    raise RunnerError(
+                        f"cannot create the container {options['name']}: one that is not this "
+                        f"build step's has that name, and is left alone ({error.explanation})"
+                    ) from error
+                if time.monotonic() > deadline:
+                    raise RunnerError(
+                        f"cannot create the container {options['name']}: "
+                        "the old one of that name is still being removed"
+                    ) from error
+            time.sleep(FOLLOW_PAUSE)
+        for warning in created.get("Warnings") or []:
+            logger.warning("Docker, on creating step %s of build %s: %s", step, build_id, warning)
+        return created["Id"]
 
     def _image_path(self, project: Project) -> str:
         """The PATH of the project's image, which must be here already and have no volumes."""
@@ -271,6 +312,9 @@ class DockerRunner(Runner):
             sent = 0
             try:
                 while True:
+                    # The SDK ends the stream quietly if the connection breaks, too. So only a
+                    # stream that was opened after the exit is known to hold everything.
+                    exited = self._state(container_id)["Status"] not in ("running", "paused")
                     received = 0
                     stream = self._client().api.logs(container_id, stream=True, follow=True)
                     try:
@@ -281,8 +325,7 @@ class DockerRunner(Runner):
                                 sent = received
                     finally:
                         _close(stream)
-                    # The SDK ends the stream quietly if the connection breaks, too.
-                    if self._state(container_id)["Status"] not in ("running", "paused"):
+                    if exited:
                         return
                     time.sleep(FOLLOW_PAUSE)
             except NotFound:  # removed meanwhile
@@ -301,17 +344,27 @@ class DockerRunner(Runner):
             oom = self._state(container_id)["OOMKilled"]
             return StepResult(result["StatusCode"], oom)
 
+    def _each(self, build_id: int, action: Callable[[str], None]) -> None:
+        """Do it to every container of the build, and only then raise the first error."""
+        failure = None
+        for container in self._containers(build_id):
+            try:
+                action(container["Id"])
+            except NotFound:
+                pass
+            except DOCKER_ERRORS as error:
+                failure = failure or error
+        if failure:
+            raise failure
+
     def stop(self, build_id: int) -> None:
         with _docker(f"stop build {build_id}"):
-            for container in self._containers(build_id):
-                # The SDK adds the grace period to the client's timeout.
-                with suppress(NotFound):
-                    self._client().api.stop(container["Id"], timeout=STOP_GRACE)
+            # The SDK adds the grace period to the client's timeout.
+            self._each(build_id, lambda c: self._client().api.stop(c, timeout=STOP_GRACE))
 
     def remove(self, build_id: int) -> None:
         with _docker(f"remove the containers of build {build_id}"):
-            for container in self._containers(build_id):
-                self._delete(container["Id"])
+            self._each(build_id, self._delete)
 
     def labelled(self) -> set[int]:
         with _docker("list the containers"):
