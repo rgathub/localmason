@@ -420,12 +420,16 @@ WAYS = ["read_zip", "unpack", "tree_id", "write_zip"]
 
 
 @pytest.mark.parametrize("way", WAYS)
-def test_a_path_has_at_most_100_parts(tmp_path, way):
+def test_a_path_has_at_most_100_parts(tmp_path, monkeypatch, way):
     assert source.MAX_DEPTH == 100
-    every_way_in(tmp_path, [Entry("/".join("d" * 100), FILE, b"")])[way]()
+    limit = 100
+    if way == "unpack":  # it writes the folders, and Windows stops short of 100 without long paths
+        limit = 10
+        monkeypatch.setattr(source, "MAX_DEPTH", limit)
+    every_way_in(tmp_path, [Entry("/".join("d" * limit), FILE, b"")])[way]()
     (tmp_path / "over").mkdir()
-    deeper = every_way_in(tmp_path / "over", [Entry("/".join("d" * 101), FILE, b"")])
-    with pytest.raises(SourceError, match="more than 100 parts"):
+    deeper = every_way_in(tmp_path / "over", [Entry("/".join("d" * (limit + 1)), FILE, b"")])
+    with pytest.raises(SourceError, match=f"more than {limit} parts"):
         deeper[way]()
 
 
