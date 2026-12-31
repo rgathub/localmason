@@ -10,6 +10,7 @@ import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import UUID
 
 from localmason.protocol import FINAL, BuildRequest, BuildView, State
 from localmason.server.config import NAME_PATTERN
@@ -21,6 +22,7 @@ DATABASE_NAME = "localmason.db"  # in the data folder
 _COLUMNS = {
     "id": "INTEGER PRIMARY KEY AUTOINCREMENT",
     "request_id": "TEXT NOT NULL UNIQUE",
+    "request": "TEXT NOT NULL",  # JSON: all that the client sent
     "project": "TEXT NOT NULL",
     "command": "TEXT NOT NULL",  # JSON
     "state": "TEXT NOT NULL",
@@ -45,12 +47,15 @@ _COLUMNS = {
     "step_index": "INTEGER NOT NULL DEFAULT 0",
     "step_log_offset": "INTEGER NOT NULL DEFAULT 0",
     "cancel_requested": "INTEGER NOT NULL DEFAULT 0",
+    "cpus": "REAL",
+    "memory": "INTEGER",
+    "timeout": "INTEGER",
 }
 # What may change while a build goes on. Its request is fixed, and only finish() records the end.
 _UPDATABLE = frozenset(
     (
         "state tree started_at step step_index step_log_offset cancel_requested "
-        "waiting_reason progress progress_message log_size log_cut"
+        "waiting_reason progress progress_message log_size log_cut cpus memory timeout"
     ).split()
 )
 _FINAL_SQL = ", ".join(f"'{state}'" for state in sorted(FINAL))
@@ -69,6 +74,10 @@ class InternalRow:
     step_index: int
     step_log_offset: int
     cancel_requested: bool
+    # The project's limits when the build left the queue. Its containers keep them.
+    cpus: float | None = None
+    memory: int | None = None
+    timeout: int | None = None
 
 
 def _utc(value: datetime) -> str:
@@ -131,6 +140,7 @@ class Store:
         source = request.source
         values = {
             "request_id": str(request.request_id),
+            "request": request.model_dump_json(),
             "project": request.project,
             "command": json.dumps(request.command),
             "state": State.QUEUED,
@@ -158,6 +168,17 @@ class Store:
         views = self._views("WHERE id = ?", (build_id,))
         return views[0] if views else None
 
+    def by_request_id(self, request_id: UUID) -> BuildView | None:
+        views = self._views("WHERE request_id = ?", (str(request_id),))
+        return views[0] if views else None
+
+    def request(self, build_id: int) -> BuildRequest:
+        """What the client sent to submit the build."""
+        rows = self._rows("SELECT request FROM builds WHERE id = ?", (build_id,))
+        if not rows:
+            raise KeyError(build_id)
+        return BuildRequest.model_validate_json(rows[0]["request"])
+
     def list(
         self, project: str | None = None, state: State | None = None, limit: int = 20
     ) -> builtins.list[BuildView]:
@@ -180,13 +201,14 @@ class Store:
 
     def internal(self, build_id: int) -> InternalRow:
         rows = self._rows(
-            "SELECT step_index, step_log_offset, cancel_requested FROM builds WHERE id = ?",
+            "SELECT step_index, step_log_offset, cancel_requested, cpus, memory, timeout "
+            "FROM builds WHERE id = ?",
             (build_id,),
         )
         if not rows:
             raise KeyError(build_id)
-        step_index, step_log_offset, cancel_requested = rows[0]
-        return InternalRow(step_index, step_log_offset, bool(cancel_requested))
+        step_index, step_log_offset, cancel_requested, *limits = rows[0]
+        return InternalRow(step_index, step_log_offset, bool(cancel_requested), *limits)
 
     def update(self, build_id: int, **fields) -> BuildView:
         """Change columns of a build and return it as it is afterwards.

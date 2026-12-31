@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import time
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote
@@ -28,6 +28,7 @@ from localmason.source import Entry, SourceError
 
 API_TIMEOUT = 30  # seconds
 FETCH_TIMEOUT = 10 * 60
+STOP_POLL = 0.2  # seconds between looks at whether a fetch should stop
 LOG_WINDOW = 64 * 1024  # how much of the end of Git's error log is read
 LOG_SHOWN = 2000  # how much of that goes into a message
 COMMIT_ID = "[0-9a-fA-F]{40}"
@@ -100,12 +101,21 @@ class GitHub:
             raise SourceError(f"GitHub's reply for {repo}@{ref} holds no commit ID")
         return commit.lower()
 
-    def entries(self, repo: str, commit: str, scratch: Path) -> Iterator[Entry]:
+    def entries(
+        self,
+        repo: str,
+        commit: str,
+        scratch: Path,
+        should_stop: Callable[[], bool] = lambda: False,
+    ) -> Iterator[Entry]:
         """Yield the files of a commit, as Git stores them.
 
         The commit is fetched into a new folder inside scratch, which is removed when the
         iterator finishes, fails or is closed. A caller that may stop early must close it, with
         contextlib.closing, or the folder and Git stay until the iterator is collected.
+
+        While fetching, should_stop is asked several times a second, and ends the fetch with a
+        SourceError once it is true.
         """
         _check_repo(repo)
         if not re.fullmatch(COMMIT_ID, commit):
@@ -117,13 +127,15 @@ class GitHub:
             raise SourceError(f"cannot fetch into {scratch}: {error}") from error
         try:
             git_dir = work / "repo"
-            self._fetch(repo, commit, git_dir)
+            self._fetch(repo, commit, git_dir, should_stop)
             files = self._list(commit, git_dir)
             yield from self._read(files, git_dir)
         finally:
             _remove(work)
 
-    def _fetch(self, repo: str, commit: str, git_dir: Path) -> None:
+    def _fetch(
+        self, repo: str, commit: str, git_dir: Path, should_stop: Callable[[], bool]
+    ) -> None:
         what = f"{repo}@{commit}"
         log = git_dir.parent / "git.log"
         with self._git(["init", "--quiet", "--bare", "--template=", str(git_dir)], log) as process:
@@ -138,7 +150,8 @@ class GitHub:
             commit,
         ]
         with self._git(args, log, authorize=True) as process:
-            self._finish(process, log, what, timeout=self._fetch_timeout)
+            self._until_fetched(process, what, should_stop)
+            self._finish(process, log, what)
 
     def _list(self, commit: str, git_dir: Path) -> list[tuple[str, str, str]]:
         """(path, mode, object ID) of every file, refusing submodules."""
@@ -219,17 +232,28 @@ class GitHub:
             if process.stdout:
                 process.stdout.close()
 
-    def _finish(
-        self, process: subprocess.Popen, log: Path, what: str, timeout: float | None = None
+    def _until_fetched(
+        self, process: subprocess.Popen, what: str, should_stop: Callable[[], bool]
     ) -> None:
+        """Wait for the fetch to end, however it does. Leaving _git() kills one that has not."""
+        deadline = time.monotonic() + self._fetch_timeout
+        while True:
+            try:
+                process.wait(STOP_POLL)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+            if should_stop():
+                raise SourceError(f"fetching {what} was stopped")
+            if time.monotonic() >= deadline:
+                raise SourceError(
+                    f"fetching {what} did not finish within the time limit of "
+                    f"{self._fetch_timeout:g} seconds"
+                )
+
+    def _finish(self, process: subprocess.Popen, log: Path, what: str) -> None:
         """Wait for Git to succeed, or raise SourceError."""
-        try:
-            status = process.wait(timeout)
-        except subprocess.TimeoutExpired:
-            _kill(process)
-            raise SourceError(
-                f"fetching {what} did not finish within the time limit of {timeout:g} seconds"
-            ) from None
+        status = process.wait()
         if status == 0:
             return
         said = self._said(log)

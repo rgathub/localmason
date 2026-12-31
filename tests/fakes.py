@@ -1,13 +1,15 @@
 """Stand-ins for the parts of the server that need what tests do not have."""
 
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal
 
 from localmason.server.config import Project
 from localmason.server.runner import Runner, RunnerError, StepResult, container_options
+from localmason.source import Entry, SourceError
 
 PATIENCE = 30  # seconds: a test that forgets to release a step fails and does not hang
 STOPPED = 143  # the exit code of a command ended by the stop signal
@@ -166,3 +168,44 @@ class FakeRunner(Runner):
 
     def healthy(self) -> bool:
         return "healthy" not in self.failing
+
+
+class FakeGitHub:
+    """A GitHub without a network. Set `block` to make fetches last until they are stopped."""
+
+    def __init__(self, files: Sequence[Entry] = (), commit: str = "c" * 40):
+        self.files = list(files)
+        self.commit = commit
+        self.block = False
+        self.failure: str | None = None  # the message of a SourceError
+        self.resolved: list[tuple[str, str]] = []
+        self.fetching = threading.Event()
+
+    def resolve(self, repo: str, ref: str) -> str:
+        self.resolved.append((repo, ref))
+        if self.failure:
+            raise SourceError(self.failure)
+        return self.commit
+
+    def entries(
+        self,
+        repo: str,
+        commit: str,
+        scratch: Path,
+        should_stop: Callable[[], bool] = lambda: False,
+    ) -> Iterator[Entry]:
+        work = scratch / "fetch-fake"
+        work.mkdir(parents=True)
+        (work / "pack").write_bytes(b"x" * 1000)
+        try:
+            self.fetching.set()
+            while self.block:
+                if should_stop():
+                    raise SourceError("the fetch was stopped")
+                threading.Event().wait(0.005)
+            if self.failure:
+                raise SourceError(self.failure)
+            yield from self.files
+        finally:
+            (work / "pack").unlink()
+            work.rmdir()

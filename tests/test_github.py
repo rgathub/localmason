@@ -539,6 +539,27 @@ def test_a_slow_fetch_is_stopped_with_all_its_processes(serve, scratch, processe
     assert_cleaned_up(scratch, processes)
 
 
+def test_a_fetch_can_be_stopped(serve, scratch, processes):
+    fetching, hung_up = threading.Event(), threading.Event()
+
+    def answer(handler):
+        fetching.set()
+        handler.connection.settimeout(30)
+        try:
+            handler.connection.recv(1)
+        except ConnectionError:
+            pass
+        except TimeoutError:
+            return
+        hung_up.set()
+
+    entries = http_client(serve(answer)).entries("owner/name", SHA, scratch, fetching.is_set)
+    with pytest.raises(SourceError, match="was stopped"):
+        list(entries)
+    assert hung_up.wait(10)
+    assert_cleaned_up(scratch, processes)
+
+
 # Git's error text
 
 

@@ -116,6 +116,23 @@ def test_same_request_id_at_once(path):
         store.close()
 
 
+def test_the_whole_request_is_kept(store):
+    source = {"kind": "github", "repo": "owner/name", "ref": "main"}
+    sent = request(command=["sh", "-c", "é"], source=source)
+    view, _ = store.add(sent, client="laptop", config_version="v1", commit="c1", tree=None)
+    assert store.by_request_id(sent.request_id) == view
+    assert store.request(view.id) == sent
+    assert store.by_request_id(uuid4()) is None
+    with pytest.raises(KeyError):
+        store.request(99)
+
+
+def test_the_limits_a_build_was_started_with(store):
+    build_id = add(store).id
+    store.update(build_id, state=State.PREPARING, cpus=6.5, memory=2**40, timeout=1800)
+    assert store.internal(build_id) == InternalRow(0, 0, False, 6.5, 2**40, 1800)
+
+
 def test_queue_positions(store):
     ids = [add(store).id for _ in range(3)]
     assert [(b.id, b.position) for b in store.queued()] == list(zip(ids, [1, 2, 3], strict=True))
