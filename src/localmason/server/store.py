@@ -46,7 +46,13 @@ _COLUMNS = {
     "step_log_offset": "INTEGER NOT NULL DEFAULT 0",
     "cancel_requested": "INTEGER NOT NULL DEFAULT 0",
 }
-_UPDATABLE = _COLUMNS.keys() - {"id", "request_id"}
+# What may change while a build goes on. Its request is fixed, and only finish() records the end.
+_UPDATABLE = frozenset(
+    (
+        "state tree started_at step step_index step_log_offset cancel_requested "
+        "waiting_reason progress progress_message log_size log_cut"
+    ).split()
+)
 _FINAL_SQL = ", ".join(f"'{state}'" for state in sorted(FINAL))
 # position counts the queue from 1, the next build to run.
 _SELECT = """
@@ -185,10 +191,13 @@ class Store:
     def update(self, build_id: int, **fields) -> BuildView:
         """Change columns of a build and return it as it is afterwards.
 
-        A change of state to a finished build is refused: nothing in that call is applied.
+        A final state is refused, as only finish() may set one. A finished build keeps its
+        state: a call that tries to change it applies nothing.
         """
         if unknown := fields.keys() - _UPDATABLE:
             raise ValueError(f"cannot update {', '.join(sorted(unknown))}")
+        if "state" in fields and State(fields["state"]) in FINAL:
+            raise ValueError("only finish() can put a build in a final state")
         if fields:
             changes = ", ".join(f'"{name}" = ?' for name in fields)
             unless_final = f"AND state NOT IN ({_FINAL_SQL})" if "state" in fields else ""

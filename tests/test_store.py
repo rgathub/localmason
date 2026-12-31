@@ -183,7 +183,12 @@ def test_update(store):
 
 
 @pytest.mark.parametrize(
-    "column", ["position", "nonsense", "id", "request_id", "state = 'x', step"]
+    "column",
+    (
+        "position nonsense id request_id project command source_kind repo commit dirty "
+        "config_version client created_at finished_at exit_code reason"
+    ).split()
+    + ["state = 'x', step"],
 )
 def test_update_refuses_other_columns(store, column):
     view = add(store)
@@ -200,7 +205,24 @@ def test_naive_times_are_refused(store):
         store.delete_older_than(datetime(2030, 1, 1))
 
 
-@pytest.mark.parametrize("state", [State.QUEUED, State.RUNNING, State.PASSED])
+@pytest.mark.parametrize("state", sorted(FINAL) + ["passed"])
+def test_update_cannot_finish_a_build(store, state):
+    view = add(store)
+    with pytest.raises(ValueError, match="finish"):
+        store.update(view.id, state=state, step="x")
+    assert store.get(view.id) == view
+
+
+@pytest.mark.parametrize("state", ["done", "RUNNING", "", None])
+def test_update_refuses_an_unknown_state(store, state):
+    view = add(store)
+    with pytest.raises(ValueError, match="State"):
+        store.update(view.id, state=state, step="x")
+    # Still readable, so nothing was written.
+    assert store.get(view.id) == view
+
+
+@pytest.mark.parametrize("state", [State.QUEUED, State.RUNNING])
 def test_update_cannot_leave_a_final_state(store, state):
     build_id = add(store).id
     store.finish(build_id, State.CANCELLED)
@@ -289,12 +311,21 @@ def test_find_pass_ignores_builds_that_did_not_pass(store, state):
     assert store.find_pass("example", "t1", ["pytest"], "v1") is None
 
 
-def test_delete_older_than(store):
+def set_finished_at(path, build_id, when):
+    """Age a build, which the store itself offers no way to do."""
+    db = sqlite3.connect(path)
+    with db:
+        text = when.isoformat(timespec="microseconds")
+        db.execute("UPDATE builds SET finished_at = ? WHERE id = ?", (text, build_id))
+    db.close()
+
+
+def test_delete_older_than(store, path):
     old, recent, unfinished = add(store), add(store), add(store)
     now = datetime.now(UTC)
     store.finish(old.id, State.PASSED)
     store.finish(recent.id, State.FAILED)
-    store.update(old.id, finished_at=now - timedelta(days=31))
+    set_finished_at(path, old.id, now - timedelta(days=31))
     store.update(unfinished.id, state=State.RUNNING, started_at=now - timedelta(days=40))
     cutoff = (now - timedelta(days=30)).astimezone(timezone(timedelta(hours=-5)))
     assert store.delete_older_than(cutoff) == [old.id]
