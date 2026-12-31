@@ -135,9 +135,13 @@ def test_the_limits_a_build_was_started_with(store):
 
 def test_why_a_build_is_being_stopped(store):
     build_id = add(store).id
-    assert store.internal(build_id).stop_cause is None
+    row = store.internal(build_id)
+    assert row.stop_cause is None and row.stopping is False
     store.update(build_id, stop_cause="timeout")
-    assert store.internal(build_id).stop_cause == "timeout"
+    assert not store.internal(build_id).stopping
+    store.update(build_id, stop_cause="timeout", stopping=True)
+    row = store.internal(build_id)
+    assert row.stop_cause == "timeout" and row.stopping is True
 
 
 def test_queue_positions(store):

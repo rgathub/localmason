@@ -121,8 +121,8 @@ class LogFile:
             self._replay.file.close()
             self._replay = None
         if self._file:
-            self._file.close()
-            self._file = None
+            file, self._file = self._file, None
+            file.close()  # which may fail on a full disk, and is closed then all the same
 
     def rewind(self, offset: int) -> None:
         """Drop everything after the offset, for output that will be written again."""

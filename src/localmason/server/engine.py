@@ -6,6 +6,10 @@ two threads: a worker, which runs it and is the only one to end it, and a guard,
 its time and disk use and stops its containers. A cancel, timeout or disk limit only leaves its
 result in _Run.cause, where it wins over whatever the worker finds. It is stored before anything
 is stopped, because the exit code of a stopped step says nothing about why it was stopped.
+
+One more thread looks after the package caches, so that nothing else waits for that. While it
+has not measured a cache since a build used it, or has to clear it, the project's next build
+stays in the queue.
 """
 
 import asyncio
@@ -36,6 +40,9 @@ from localmason.source import Entry, SourceError, read_zip, unpack
 
 LOW_DISK = "low disk space on the server"
 UNKNOWN_DISK = "the server cannot read its free disk space"
+MEASURING = "waiting until the project's package cache is measured"
+CLEARING = "waiting until the project's package cache is cleared, as it is over its limit"
+STUCK = "the server cannot clear the project's package cache, which is over its limit"
 INTERRUPTED = "interrupted by a server restart"
 INTERNAL_ERROR = "the build server had an internal error, which is described in its own log"
 # How a container exits when it is stopped or killed, and what Docker gives one that it finds
@@ -60,7 +67,7 @@ class Timing:
     poll: float = 1  # between looks at the queue, which free disk space may have opened
     tick: float = 1  # between looks at a build's time, and between updates of its record
     disk: float = 5  # between measurements of a build's folders
-    cache: float = 30  # and of its project's cache, which can be large
+    cache: float = 30  # and of a project's cache, which can be large
     retry: float = 5  # before trying again what Docker or the disk refused
     sweep: float = 600  # between deletions of leftovers and old builds
     settle: float = 5  # for a shutdown of the whole machine to reach this server, too
@@ -107,14 +114,24 @@ class _Run:
     # Once a step has ended, which is judged by when it did, and until the next one starts. Also
     # while it is not known whether a step from before a restart has ended.
     clock_stopped: bool = False
+    step: int = 0  # the last one started
     cause: _Outcome | None = None  # why it is to stop: the first one counts
     cause_stored: bool = False
+    stopping: bool = False  # a step was about to be stopped, so the cause is there to stay
     cancelled: bool = False  # a cancel was accepted, though it may not be the cause
     done: bool = False  # the worker has a result, so only a cancel can still change it
     ended: bool = False  # its final state is stored
     progress: tuple[int, str] | None = None
     stored: dict = field(default_factory=dict)  # what the store was last told of the log
     wake: threading.Event = field(default_factory=threading.Event)  # for its guard
+
+
+@dataclass(eq=False)
+class _CacheHold:
+    """Why the next build of a project has to wait for its package cache."""
+
+    reason: str = MEASURING
+    over: bool = False  # its limit, so it has to be cleared
 
 
 def read_boot_time(stat: Path = Path("/proc/stat")) -> datetime | None:
@@ -154,11 +171,12 @@ class Engine:
 
         self._lock = threading.RLock()
         self._runs: dict[int, _Run] = {}
-        self._large_caches: set[str] = set()  # projects whose cache may be over its limit
+        self._cache_holds: dict[str, _CacheHold] = {}  # by project
         self._told: dict[str, str] = {}  # trouble that is in the log and goes on
         self._containers_known = False  # until then, unknown ones may be using the share
         self._closed = threading.Event()
         self._wake = threading.Event()  # for the scheduler
+        self._cache_wake = threading.Event()  # for the thread that looks after the caches
         self._threads: list[threading.Thread] = []
 
     # For the API
@@ -280,7 +298,9 @@ class Engine:
 
     def _recover(self) -> None:
         with self._lock:
-            self._large_caches = {folder.name for folder in self._folders.caches.iterdir()}
+            self._cache_holds = {
+                folder.name: _CacheHold() for folder in self._folders.caches.iterdir()
+            }
             needed = set()
             for view in self._store.queued():
                 needed.add(self._folders.upload(self._store.request(view.id).request_id))
@@ -289,11 +309,13 @@ class Engine:
                 run = self._hold(view.id, view.project, row.cpus, row.memory)
                 run.deadline = view.started_at + timedelta(seconds=row.timeout)
                 run.clock_stopped = row.step_index > 0
+                run.step = row.step_index
                 run.cancelled = row.cancel_requested
                 run.cause = STORED_CAUSES.get(row.stop_cause)
                 if run.cause is None and run.cancelled:
                     run.cause = CANCELLED
                 run.cause_stored = run.cause is not None
+                run.stopping = row.stopping
                 needed.add(run.upload)
                 self._spawn(f"build {run.id}", self._work, run, row.step_index, row.step_log_offset)
             # Only now, as later the API may be receiving files here.
@@ -301,16 +323,21 @@ class Engine:
                 if path not in needed:
                     delete(path)
         self._spawn("scheduler", self._schedule)
+        self._spawn("caches", self._look_after_caches)
         self._spawn("sweeper", self._sweep_regularly)
 
     def _shut_down(self) -> None:
         with self._lock:  # so that nothing is written once this is set
             self._closed.set()
             for run in self._runs.values():
-                run.log.close()
                 run.wake.set()
+                try:
+                    run.log.close()
+                except Exception as error:  # as on a full disk
+                    logger.warning("build %s: could not close its log: %s", run.id, error)
             threads = list(self._threads)
         self._wake.set()
+        self._cache_wake.set()
         deadline = time.monotonic() + self._timing.close
         for thread in threads:
             thread.join(max(0, deadline - time.monotonic()))
@@ -351,11 +378,14 @@ class Engine:
                 except _Unusable as error:
                     self._end_queued(view, _Outcome(State.ERROR, reason=str(error)))
                     continue
-                if not (waiting or no_disk) and self._fits(view.id, project):
+                hold = self._cache_holds.get(project.name)
+                if not (waiting or no_disk or hold) and self._fits(view.id, project):
                     self._launch(view, project)
                     continue
                 waiting += 1
                 reason = no_disk or _waiting_for(waiting)
+                if hold and waiting == 1 and not no_disk:
+                    reason = hold.reason
                 if view.waiting_reason != reason:
                     self._store.update(view.id, waiting_reason=reason)
 
@@ -484,8 +514,6 @@ class Engine:
     def _fetch(self, run: _Run, view: BuildView, project: Project) -> None:
         """Put the source into a new workspace. After a restart this begins anew."""
         self._check(run)
-        if project.name in self._large_caches:
-            self._trim_cache(project.name, run)
         if not self._folders.clear(run.id):
             raise OSError(f"the old folders of build {run.id} are in the way")
         with self._lock:
@@ -523,6 +551,7 @@ class Engine:
     ) -> StepResult:
         with self._lock:
             run.clock_stopped = False
+            run.step = step
             self._check(run)
             # Stored first, so that a server started after a crash knows what may be running.
             self._update(
@@ -551,13 +580,17 @@ class Engine:
         return result
 
     def _judge_time(self, run: _Run, result: StepResult) -> None:
-        """Hold a step to the time limit by when it ended, and not by when that was noticed."""
+        """Hold a step to the time limit by when it ended, and not by when that was noticed.
+
+        A timeout is taken back only if the step is known to have ended in time by itself. The
+        clock may have been set back while it was being stopped.
+        """
         with self._lock:
             self._check_open()
             run.clock_stopped = True
             if (result.finished_at or self._now()) >= run.deadline:
                 self._stop(run, TIMED_OUT)
-            elif run.cause is TIMED_OUT:  # it was only noticed after the deadline
+            elif run.cause is TIMED_OUT and result.finished_at and not run.stopping:
                 run.cause = CANCELLED if run.cancelled else None
                 run.cause_stored = run.cancelled
                 try:
@@ -655,15 +688,15 @@ class Engine:
                 self._folders.clear(run.id)
             self._closed.wait(self._timing.retry)
         with self._lock:
-            if run.project:
-                self._large_caches.add(run.project)  # to be measured
+            hold = self._cache_holds.get(run.project)
+            if run.project and not (hold and hold.over):
+                self._cache_holds[run.project] = _CacheHold()  # also if it is being measured
             del self._runs[run.id]
         self._wake.set()
+        self._cache_wake.set()
         self._folders.clear(run.id)
         if run.upload:
             delete(run.upload)
-        if run.project:
-            self._trim_cache(run.project)
 
     def _store_end(self, run: _Run, outcome: _Outcome) -> bool:
         """Store the final state. This is the only place where a build that was started ends."""
@@ -698,36 +731,6 @@ class Engine:
         self._told.pop(about, None)
         return gone
 
-    def _trim_cache(self, project: str, starting: _Run | None = None) -> None:
-        """Clear a project's cache if it is over its limit and no build is using it.
-
-        A build that is only starting does not use it yet.
-        """
-
-        def in_use() -> bool:
-            with self._lock:
-                runs = self._runs.values()
-                return any(run.project == project and run is not starting for run in runs)
-
-        cache = self._folders.cache(project)
-        if in_use():
-            return  # the last of those builds will see to it
-        doomed = None
-        try:
-            over = over_limit([cache], self._config.cache_limit, self._closed.is_set)
-            with self._lock:
-                if self._closed.is_set() or in_use():
-                    return
-                if over and cache.exists():
-                    # Out of the way at once, so that a build can start with a new one.
-                    doomed = self._folders.trash / f"{project}-{time.time_ns()}"
-                    cache.rename(doomed)
-                self._large_caches.discard(project)
-        except OSError as error:
-            logger.warning("could not clear the cache of project %s yet: %s", project, error)
-        if doomed:
-            delete(doomed)
-
     # One build: its guard, and stopping it
 
     def _stop(self, run: _Run, cause: _Outcome) -> None:
@@ -748,7 +751,7 @@ class Engine:
             return
         [name] = [name for name, cause in STORED_CAUSES.items() if cause is run.cause]
         try:
-            self._store.update(run.id, stop_cause=name)
+            self._store.update(run.id, stop_cause=name, stopping=run.stopping)
             run.cause_stored = True
         except Exception as error:
             logger.warning("build %s: could not store that it has to stop: %s", run.id, error)
@@ -761,6 +764,15 @@ class Engine:
         with self._lock:
             if run.cause is None or self._closed.is_set():
                 return
+            step = run.step if run.cause is TIMED_OUT else 0
+        if step and self._has_exited(run, step):
+            return  # nothing is running, and its worker looks at when it ended
+        with self._lock:
+            if run.cause is None or self._closed.is_set():
+                return
+            if not run.stopping:
+                run.stopping = True
+                run.cause_stored = False  # not with this
             self._store_cause(run)
             stored = run.cause_stored
         if stored:
@@ -770,10 +782,19 @@ class Engine:
             # worked again, the next one would take that for a pass. So it leaves no exit code.
             self._runner.remove(run.id)
 
+    def _has_exited(self, run: _Run, step: int) -> bool:
+        try:
+            return self._runner.find(run.id, step) == "exited"
+        except RunnerError as error:
+            logger.warning("build %s: could not see whether it still runs: %s", run.id, error)
+            return False
+
     def _interrupted(self, run: _Run) -> bool:
         """Whether the build should not go on. This is also where it times out."""
         if not run.clock_stopped and self._now() >= run.deadline:
-            self._stop(run, TIMED_OUT)
+            with self._lock:
+                if not run.clock_stopped:  # the step may have been found to be in time just now
+                    self._stop(run, TIMED_OUT)
         return run.cause is not None or self._closed.is_set()
 
     def _check(self, run: _Run) -> None:
@@ -782,7 +803,7 @@ class Engine:
             raise _Stopped
 
     def _guard(self, run: _Run) -> None:
-        next_disk = next_cache = 0.0
+        next_disk = 0.0
         pause = self._timing.tick
         about = f"storing the progress of build {run.id}"
         while True:
@@ -803,19 +824,10 @@ class Engine:
                     pause = self._timing.retry
                     self._halt(run)
                     continue
-                over = False
                 if time.monotonic() >= next_disk:
-                    over = self._workspace_is_over(run)
+                    if self._workspace_is_over(run):
+                        self._stop(run, OVER_DISK_LIMIT)
                     next_disk = time.monotonic() + self._timing.disk
-                if not over and time.monotonic() >= next_cache:
-                    over = over_limit(
-                        [self._folders.cache(run.project)],
-                        self._config.cache_limit,
-                        lambda: self._interrupted(run),
-                    )
-                    next_cache = time.monotonic() + self._timing.cache
-                if over:
-                    self._stop(run, OVER_DISK_LIMIT)
             except Exception as error:
                 if not self._closed.is_set():
                     logger.warning("build %s: trouble while watching it: %s", run.id, error)
@@ -832,6 +844,66 @@ class Engine:
         if fields != run.stored:
             self._store.update(run.id, **fields)
             run.stored = fields
+
+    # The package caches
+
+    def _look_after_caches(self) -> None:
+        measured: dict[str, float] = {}  # when
+        while not self._closed.is_set():
+            self._cache_wake.clear()
+            with self._lock:
+                projects = {run.project for run in self._runs.values() if run.project}
+                projects |= self._cache_holds.keys()
+            for project in projects:
+                try:
+                    hold = self._cache_holds.get(project)
+                    due = measured.get(project, -self._timing.cache) + self._timing.cache
+                    if (hold and not hold.over) or (not hold and time.monotonic() >= due):
+                        self._measure_cache(project, hold)
+                        measured[project] = time.monotonic()
+                    self._clear_cache(project)
+                except Exception as error:
+                    self._tell(f"the cache of project {project}", error)
+            self._cache_wake.wait(min(self._timing.retry, self._timing.cache))
+
+    def _measure_cache(self, project: str, hold: _CacheHold | None) -> None:
+        """Stop the builds that use a cache which is over its limit, or let the next one start."""
+        cache = self._folders.cache(project)
+        over = over_limit([cache], self._config.cache_limit, self._closed.is_set)
+        with self._lock:
+            if self._closed.is_set():
+                return
+            if over:
+                self._cache_holds[project] = _CacheHold(CLEARING, over=True)
+                for run in self._runs.values():
+                    if run.project == project:
+                        self._stop(run, OVER_DISK_LIMIT)
+            elif hold and self._cache_holds.get(project) is hold:
+                # Else a build ended meanwhile, which may have written more.
+                del self._cache_holds[project]
+        self._wake.set()
+
+    def _clear_cache(self, project: str) -> None:
+        """Clear a cache that is over its limit, once no build uses it."""
+        cache = self._folders.cache(project)
+        # Out of the way at once, so that the next build can start with a new one.
+        doomed = self._folders.trash / f"{project}-{time.time_ns()}"
+        with self._lock:
+            hold = self._cache_holds.get(project)
+            if self._closed.is_set() or not (hold and hold.over):
+                return
+            if any(run.project == project for run in self._runs.values()):
+                return
+            try:
+                cache.rename(doomed)
+            except OSError:
+                if cache.exists():  # and nobody else has cleared it
+                    hold.reason = STUCK
+                    raise
+            del self._cache_holds[project]
+        self._told.pop(f"the cache of project {project}", None)
+        self._wake.set()
+        self._spawn(f"trash of {project}", delete, doomed)
 
     # Leftovers
 
@@ -875,8 +947,6 @@ class Engine:
                     self._end_queued(view, _Outcome(State.ERROR, reason=INTERNAL_ERROR))
         self._wake.set()
 
-        for project in list(self._large_caches):
-            self._trim_cache(project)
         folders = (self._folders.workspaces, self._folders.scratch)
         for path in [path for folder in folders for path in folder.iterdir()]:
             with self._lock:

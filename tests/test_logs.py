@@ -1,3 +1,4 @@
+import io
 import itertools
 import random
 import threading
@@ -285,3 +286,19 @@ def test_reading_while_writing(path):
         seen += part
     writer.join()
     assert seen == text
+
+
+def test_a_file_that_fails_to_close_is_not_used_again(path):
+    class Full(io.BufferedWriter):
+        def close(self):
+            super().close()
+            raise OSError("no space left on device")
+
+    log = LogFile(path)
+    log.write(b"one\n")
+    log.close()
+    log._file = Full(path.open("ab", buffering=0))
+    with pytest.raises(OSError, match="no space"):
+        log.close()
+    log.write(b"two\n")
+    assert log.read(0)[0] == "one\ntwo\n"
