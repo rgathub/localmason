@@ -27,7 +27,7 @@ def request(project="example", command=("pytest",), request_id=None, source=None
         request_id=request_id or uuid4(),
         project=project,
         command=list(command),
-        source=source or {"kind": "files", "tree": "t1", "head": None, "dirty": True},
+        source=source or {"kind": "files", "tree": "a" * 40, "head": None, "dirty": True},
     )
 
 
@@ -121,7 +121,7 @@ def test_the_whole_request_is_kept(store):
     sent = request(command=["sh", "-c", "é"], source=source)
     view, _ = store.add(sent, client="laptop", config_version="v1", commit="c1", tree=None)
     assert store.by_request_id(sent.request_id) == view
-    assert store.request(view.id) == sent
+    assert store.request(view.id) == sent.model_dump(mode="json")
     assert store.by_request_id(uuid4()) is None
     with pytest.raises(KeyError):
         store.request(99)

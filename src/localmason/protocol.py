@@ -24,6 +24,8 @@ CLOSE_NO_BUILD = 4404  # there is no such build, or no longer: do not try again
 COMMAND_ARGUMENTS = 1024
 COMMAND_BYTES = 128 * 1024  # in all its arguments together, as UTF-8
 
+ObjectId = Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")]  # of a Git tree or commit
+
 
 class State(StrEnum):
     QUEUED = "queued"
@@ -43,14 +45,15 @@ FINAL: frozenset[State] = frozenset(
 
 class GitHubSource(BaseModel):
     kind: Literal["github"]
-    repo: str
-    ref: str
+    # Longer than any that GitHub has.
+    repo: str = Field(max_length=200)
+    ref: str = Field(max_length=255)
 
 
 class FilesSource(BaseModel):
     kind: Literal["files"]
-    tree: str
-    head: str | None
+    tree: ObjectId
+    head: ObjectId | None
     dirty: bool
 
 

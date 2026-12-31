@@ -22,6 +22,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import UUID
 
 from localmason.protocol import FINAL, BuildRequest, BuildView, State
 from localmason.server.config import Config, Project
@@ -232,7 +233,7 @@ class Engine:
 
     def _earlier(self, request: BuildRequest) -> BuildView | None:
         view = self._store.by_request_id(request.request_id)
-        if view and self._store.request(view.id) != request:
+        if view and self._store.request(view.id) != request.model_dump(mode="json"):
             raise ConflictError(f"request {request.request_id} was already used for another build")
         return view
 
@@ -320,7 +321,7 @@ class Engine:
             }
             needed = set()
             for view in self._store.queued():
-                needed.add(self._folders.upload(self._store.request(view.id).request_id))
+                needed.add(self._upload_of(view.id))
             for view in self._store.active():
                 row = self._store.internal(view.id)
                 run = self._hold(view.id, view.project, row.cpus, row.memory)
@@ -434,7 +435,10 @@ class Engine:
 
     def _end_queued(self, view: BuildView, outcome: _Outcome) -> None:
         self._store.finish(view.id, outcome.state, reason=outcome.reason)
-        delete(self._folders.upload(self._store.request(view.id).request_id))
+        delete(self._upload_of(view.id))
+
+    def _upload_of(self, build_id: int) -> Path:
+        return self._folders.upload(UUID(self._store.request(build_id)["request_id"]))
 
     def _hold(
         self, build_id: int, project: str, cpus: float | None = None, memory: int | None = None
@@ -447,9 +451,7 @@ class Engine:
             cpus=self._config.build_cpus if cpus is None else cpus,
             memory=self._config.build_memory if memory is None else memory,
             log=self._open_log(build_id),
-            upload=self._folders.upload(self._store.request(build_id).request_id)
-            if known
-            else None,
+            upload=self._upload_of(build_id) if known else None,
         )
         return run
 
@@ -988,7 +990,7 @@ class Engine:
         uploads = list(self._folders.uploads.glob("build-*.zip"))  # not what is arriving
         with self._lock:
             waiting = [*self._store.queued(), *self._store.active()]
-            needed = {self._folders.upload(self._store.request(v.id).request_id) for v in waiting}
+            needed = {self._upload_of(v.id) for v in waiting}
         for path in uploads:
             if path not in needed:
                 delete(path)

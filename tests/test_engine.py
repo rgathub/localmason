@@ -13,7 +13,7 @@ from fakes import FakeGitHub, FakeRunner
 from test_runner import PROJECT, config
 
 from localmason import source
-from localmason.protocol import FINAL, BuildRequest, State
+from localmason.protocol import COMMAND_BYTES, FINAL, BuildRequest, State
 from localmason.server import engine as engine_module
 from localmason.server import workspace
 from localmason.server.config import GIB, MIB
@@ -972,6 +972,22 @@ def test_recovery_failed_while_down(idle):
     idle.now += timedelta(days=1)  # it did not time out: it was over
     idle.start()
     assert idle.result(1) == (State.FAILED, 3, None)
+
+
+def test_a_queued_build_over_a_later_limit_does_not_stop_the_start(idle):
+    """As after an update that lowers what a command may have."""
+    idle.free = 0  # so that it waits
+    idle.start()
+    sent = files_request().model_copy(update={"command": ["x" * (COMMAND_BYTES + 1)]})
+    with pytest.raises(ValueError):
+        BuildRequest.model_validate(sent.model_dump())
+    idle.engine.submit(sent, "laptop", idle.zip())
+    idle.restart()
+    idle.until_waiting(1, LOW_DISK)
+    assert idle.files_left() == [f"build-{sent.request_id}.zip"]
+    assert idle.engine.submit(sent, "laptop", idle.zip())[0].id == 1  # it is still known
+    assert idle.engine.cancel(1).state == State.CANCELLED
+    assert idle.files_left() == []
 
 
 def test_a_restart_does_not_extend_the_time(idle):

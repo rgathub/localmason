@@ -418,6 +418,7 @@ def test_a_form_that_the_engine_refuses(server, tmp_path, request_, message):
 
 
 GITHUB = github_request().model_dump(mode="json")
+FILES_SOURCE = files_request().model_dump(mode="json")["source"]
 
 
 @pytest.mark.parametrize(
@@ -431,6 +432,10 @@ GITHUB = github_request().model_dump(mode="json")
         (GITHUB | {"command": "secret-text"}, "command"),
         (GITHUB | {"command": [1] * 1000}, "command"),
         (GITHUB | {"source": {"kind": "x" * 5000}}, "source"),
+        (GITHUB | {"source": GITHUB["source"] | {"repo": "x" * 1000}}, "repo"),
+        (GITHUB | {"source": GITHUB["source"] | {"ref": "x" * 1000}}, "ref"),
+        (GITHUB | {"source": FILES_SOURCE | {"tree": "x" * 1000}}, "tree"),
+        (GITHUB | {"source": FILES_SOURCE | {"head": "x" * 1000}}, "head"),
         ({}, "request_id"),
         ([], "object"),
     ],

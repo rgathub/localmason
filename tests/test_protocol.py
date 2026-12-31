@@ -45,6 +45,31 @@ def test_unknown_source_kind_rejected():
         BuildRequest.model_validate(request({"kind": "svn", "repo": "owner/name", "ref": "main"}))
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"tree": "a" * 39},
+        {"tree": "a" * 41},
+        {"tree": "A" * 40},
+        {"tree": "a" * 40 + "\n"},
+        {"tree": "٠" * 40},
+        {"tree": ""},
+        {"head": "x" * 40},
+        {"head": ""},
+        {"repo": "o/" + "n" * 199},
+        {"ref": "r" * 256},
+    ],
+)
+def test_a_bad_source_is_refused(change):
+    if "repo" in change or "ref" in change:
+        source = {"kind": "github", "repo": "o/" + "n" * 198, "ref": "r" * 255}
+    else:
+        source = {"kind": "files", "tree": "a" * 40, "head": "0" * 40, "dirty": True}
+    BuildRequest.model_validate(request(source))
+    with pytest.raises(ValidationError, match=next(iter(change))):
+        BuildRequest.model_validate(request(source | change))
+
+
 def test_the_size_of_a_command():
     assert (COMMAND_ARGUMENTS, COMMAND_BYTES) == (1024, 131_072)
     for command in (["x"] * 1024, ["x" * 131_072], ["€" * 43_690, "", "xx"], []):

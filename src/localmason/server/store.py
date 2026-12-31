@@ -179,12 +179,15 @@ class Store:
         views = self._views("WHERE request_id = ?", (str(request_id),))
         return views[0] if views else None
 
-    def request(self, build_id: int) -> BuildRequest:
-        """What the client sent to submit the build."""
+    def request(self, build_id: int) -> dict:
+        """What the client sent to submit the build, as JSON.
+
+        It is not checked again: the limits for new requests may be lower by now.
+        """
         rows = self._rows("SELECT request FROM builds WHERE id = ?", (build_id,))
         if not rows:
             raise KeyError(build_id)
-        return BuildRequest.model_validate_json(rows[0]["request"])
+        return json.loads(rows[0]["request"])
 
     def list(
         self, project: str | None = None, state: State | None = None, limit: int = 20
