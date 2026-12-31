@@ -1,4 +1,6 @@
 import json
+import math
+import os
 import tomllib
 from pathlib import Path
 
@@ -14,6 +16,8 @@ MIB = 1024**2
 def toml_value(value):
     if isinstance(value, dict):
         return "{" + ", ".join(f"{json.dumps(k)} = {toml_value(v)}" for k, v in value.items()) + "}"
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)  # TOML writes nan and inf, not JSON's NaN and Infinity
     return json.dumps(value)
 
 
@@ -145,6 +149,119 @@ def test_unusable_file_rejected(tmp_path, text):
         path.write_text(text, encoding="utf-8")
     with pytest.raises(ConfigError):
         load_config(path)
+
+
+@pytest.mark.parametrize("value", [-1, 0, math.nan, math.inf, -math.inf, True])
+@pytest.mark.parametrize(
+    "where, setting",
+    [
+        ("limits", name)
+        for name in (
+            "total_cpus total_memory server_cpus server_memory max_running min_free_disk "
+            "workspace_limit cache_limit log_cap upload_limit unpacked_limit keep_days"
+        ).split()
+    ]
+    + [("project", name) for name in ("cpus", "memory", "timeout")],
+)
+def test_impossible_limit_rejected(tmp_path, where, setting, value):
+    with pytest.raises(ConfigError, match=rf"\.{setting}: "):
+        load_config(write(tmp_path, **{where: {setting: value}}))
+
+
+@pytest.mark.parametrize(
+    "where, setting",
+    [("limits", "total_cpus"), ("limits", "server_cpus"), ("project", "cpus")],
+)
+def test_cpus_below_a_hundredth_rejected(tmp_path, where, setting):
+    with pytest.raises(ConfigError, match=rf"\.{setting}: "):
+        load_config(write(tmp_path, **{where: {setting: 1e-10}}))
+
+
+def test_a_hundredth_of_a_cpu_is_allowed(tmp_path):
+    c = load_config(write(tmp_path, project={"cpus": 0.01}))
+    assert c.projects["example"].cpus == 0.01
+
+
+@pytest.mark.parametrize(
+    "size", ["9" * 200 + "g", "9" * 400 + "g", 10**30], ids=["finite", "infinite", "integer"]
+)
+def test_absurdly_large_size_rejected(tmp_path, size):
+    with pytest.raises(ConfigError, match=r"limits\.log_cap: "):
+        load_config(write(tmp_path, limits={"log_cap": size}))
+
+
+@pytest.mark.parametrize("path", ["", "data", "./data", "../data", "C:data"])
+def test_relative_data_dir_rejected(tmp_path, path):
+    with pytest.raises(ConfigError, match="data_dir"):
+        load_config(write(tmp_path, top={"data_dir": path}))
+
+
+@pytest.mark.parametrize("path", ["/data", "/srv/localmason/data"])
+def test_posix_data_dir_accepted(tmp_path, path):
+    assert load_config(write(tmp_path, top={"data_dir": path})).data_dir == Path(path)
+
+
+def test_windows_data_dir_accepted_only_on_windows(tmp_path):
+    path = write(tmp_path, top={"data_dir": "C:\\localmason"})
+    if os.name == "nt":
+        assert load_config(path).data_dir == Path("C:\\localmason")
+    else:
+        with pytest.raises(ConfigError, match="data_dir"):
+            load_config(path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        "relative",
+        "/",
+        "//",
+        "/.",
+        "/data/..",
+        "C:",
+        "C:\\",
+        "C:/",
+        "C:data",
+        "\\\\server\\share",
+    ],
+)
+def test_unsafe_host_data_dir_rejected(tmp_path, path):
+    with pytest.raises(ConfigError, match="host_data_dir"):
+        load_config(write(tmp_path, top={"host_data_dir": path}))
+
+
+@pytest.mark.parametrize("path", ["/srv/localmason", "C:\\localmason\\data", "d:/localmason"])
+def test_host_data_dir_accepted(tmp_path, path):
+    assert load_config(write(tmp_path, top={"host_data_dir": path})).host_data_dir == path
+
+
+@pytest.mark.parametrize("network", ["", "host", "none", "container:abc", "a:b", "a b", "-x"])
+def test_unsafe_network_rejected(tmp_path, network):
+    with pytest.raises(ConfigError, match="network"):
+        load_config(write(tmp_path, top={"network": network}))
+
+
+@pytest.mark.parametrize("network", ["bridge", "localmason_dev.net-1"])
+def test_network_accepted(tmp_path, network):
+    assert load_config(write(tmp_path, top={"network": network})).network == network
+
+
+@pytest.mark.parametrize("name", ["", "1A", "A-B", "A B", "A=B", "A\n"])
+def test_bad_env_name_rejected(tmp_path, name):
+    with pytest.raises(ConfigError, match=r"projects\.example\.env"):
+        load_config(write(tmp_path, project={"env": {name: "x"}}))
+
+
+def test_env_names_accepted(tmp_path):
+    env = {"_A": "1", "lower_2": "2"}
+    assert load_config(write(tmp_path, project={"env": env})).projects["example"].env == env
+
+
+def test_project_name_length(tmp_path):
+    assert list(load_config(write(tmp_path, name="a" * 64)).projects) == ["a" * 64]
+    with pytest.raises(ConfigError, match="projects"):
+        load_config(write(tmp_path, name="a" * 65))
 
 
 def test_version_changes_with_image_setup_env_and_limits(tmp_path):

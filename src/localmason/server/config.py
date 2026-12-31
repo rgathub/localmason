@@ -3,10 +3,11 @@
 import hashlib
 import json
 import math
+import os
 import re
 import tomllib
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Annotated, Any
 
 from pydantic import (
@@ -22,6 +23,9 @@ from pydantic import (
 MIB = 1024**2
 GIB = 1024**3
 SIZE_UNITS = {"k": 1024, "m": MIB, "g": GIB}
+MAX_SIZE = 2**63 - 1  # Docker takes sizes as signed 64-bit integers
+# Used in folder and container names, so no separators or leading dots. Keys are named the same way.
+NAME_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
 
 
 class ConfigError(Exception):
@@ -80,7 +84,10 @@ def _parse_size(value: Any) -> Any:
     match = re.fullmatch(r"(\d+(?:\.\d+)?)([kmg])b?", value, re.IGNORECASE)
     if not match:
         raise ValueError('must be a size such as "512m" or "15g"')
-    return int(float(match[1]) * SIZE_UNITS[match[2].lower()])
+    size = float(match[1]) * SIZE_UNITS[match[2].lower()]
+    if not math.isfinite(size):
+        raise ValueError("is too large a size")
+    return int(size)
 
 
 def _check_setup(value: Any) -> Any:
@@ -92,15 +99,51 @@ def _check_setup(value: Any) -> Any:
     return value
 
 
-Size = Annotated[int, BeforeValidator(_parse_size), Field(gt=0)]
-Cpus = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+def _check_data_dir(value: str) -> str:
+    # Windows paths count only on Windows, where the tests also run. The server runs on Linux.
+    windows = os.name == "nt" and PureWindowsPath(value).is_absolute()
+    if not (PurePosixPath(value).is_absolute() or windows):
+        raise ValueError("must be an absolute path")
+    return value
+
+
+def _check_host_data_dir(value: str) -> str:
+    """The Docker host may be Linux or Windows, whatever this runs on."""
+    if re.match(r"[A-Za-z]:[\\/]", value):
+        parts = re.split(r"[\\/]", value[3:])
+    elif value.startswith("/"):
+        parts = value.split("/")
+    else:
+        raise ValueError("must be an absolute path on the Docker host")
+    if ".." in parts or not any(part not in ("", ".") for part in parts):
+        raise ValueError("must name a folder below the root, without '..'")
+    return value
+
+
+def _check_network(value: str) -> str:
+    # "host" and "none" are not networks of their own, and "container:x" shares another's.
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value) or value in ("host", "none"):
+        raise ValueError('must be the name of a Docker network, not "host" or "none"')
+    return value
+
+
+Size = Annotated[int, BeforeValidator(_parse_size), Field(gt=0, le=MAX_SIZE)]
+# Docker reads a CPU share that rounds to 0 as no limit.
+Cpus = Annotated[float, Field(ge=0.01, allow_inf_nan=False)]
 Count = Annotated[int, Field(gt=0)]
-# Used in folder and container names, so no separators or leading dots.
 ProjectName = Annotated[
     str,
     _matching(
-        r"[A-Za-z0-9][A-Za-z0-9_.-]*",
-        "a project name is letters, digits, '.', '_' and '-', starting with a letter or digit",
+        NAME_PATTERN,
+        "a project name is up to 64 letters, digits, '.', '_' and '-', "
+        "starting with a letter or digit",
+    ),
+]
+EnvName = Annotated[
+    str,
+    _matching(
+        r"[A-Za-z_][A-Za-z0-9_]*",
+        "an environment variable name is letters, digits and '_', not starting with a digit",
     ),
 ]
 
@@ -141,7 +184,7 @@ class _Project(_Table):
         | None
     ) = None
     setup: Annotated[list[list[str]], BeforeValidator(_check_setup)] = []
-    env: dict[str, str] = {}
+    env: dict[EnvName, str] = {}
     cpus: Cpus = 6.5
     memory: Size = 15 * GIB
     timeout: Count = 30 * 60
@@ -151,10 +194,10 @@ class _File(_Table):
     instance: Annotated[
         str, _matching(r"[a-z0-9-]*", "must be lowercase letters, digits and hyphens")
     ] = ""
-    data_dir: str = "/data"
+    data_dir: Annotated[str, AfterValidator(_check_data_dir)] = "/data"
     # No default: a wrong one would mount another server's folders into builds.
-    host_data_dir: Annotated[str, _matching(r"/.*", "must be an absolute path on the Docker host")]
-    network: str = "bridge"
+    host_data_dir: Annotated[str, AfterValidator(_check_host_data_dir)]
+    network: Annotated[str, AfterValidator(_check_network)] = "bridge"
     limits: _Limits = Field(default_factory=_Limits)
     projects: dict[ProjectName, _Project] = {}
 
