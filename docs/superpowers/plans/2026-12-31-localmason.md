@@ -329,7 +329,7 @@ def test_cleanup(): ...                        # workspace, upload and container
 
 - [ ] **Step 1: Write failing tests:** every route, WebSocket included, refuses a missing, wrong or revoked key, except `/health`; the key check happens before any upload is read; a key in the query string is refused; an unknown project or empty command gives 422; a repository other than the project's own gives 422; upload over 500 MB gives 413; the same request sent twice gives one build, and an upload cut short gives none (Review Focus 4); logs resume from an offset; the WebSocket sends state, log and final messages in order and resumes from an offset; `/health` gives 503 when Docker is unreachable and shows no configuration.
 - [ ] **Step 2:** Run them. Expected: fail.
-- [ ] **Step 3: Implement.** Authentication and the length check are ASGI middleware covering HTTP and WebSocket, because FastAPI reads uploads before running dependencies. Uploads go to `<data>/uploads`. The WebSocket checks the store and log every 250 ms, with no separate message system. Disable the interactive API pages. `main()` runs `check_own_limits` first and reads `LOCALMASON_CONFIG` (default `/config/localmason.toml`) and the optional `LOCALMASON_GITHUB_TOKEN`.
+- [ ] **Step 3: Implement.** Authentication and the length check are ASGI middleware covering HTTP and WebSocket, because FastAPI reads uploads before running dependencies. On the stop signal, `main()` closes the engine before the web server finishes its open requests. Uploads go to `<data>/uploads`. The WebSocket checks the store and log every 250 ms, with no separate message system. Disable the interactive API pages. `main()` runs `check_own_limits` first and reads `LOCALMASON_CONFIG` (default `/config/localmason.toml`) and the optional `LOCALMASON_GITHUB_TOKEN`.
 - [ ] **Step 4:** Run all tests and ruff. Expected: pass. Commit: `add API`.
 
 ### Task 9: Command-line client
@@ -351,15 +351,16 @@ class Api:
 
 - [ ] **Step 1: Write failing tests** against a real local server with `FakeRunner`: exit codes 0, 7 (build returned 7), 120, 121, 122 and 123; the last line always names the state; failure output has the exit code, duration, source, step, last 30 lines and `localmason logs <id>`; `--detach` returns after queueing; `--json` prints only one JSON object to standard output; a dropped WebSocket resumes with no missing or repeated text; a refused WebSocket falls back to polling every 2 seconds; Ctrl+C leaves the build running and prints the `watch` and `cancel` commands; `check` returns 0 with a pass and 1 without; output with characters the Windows console lacks does not crash; the key never appears in output; everything after `--` is sent unchanged.
 - [ ] **Step 2:** Run them. Expected: fail.
-- [ ] **Step 3: Implement** `run`, `status`, `watch`, `logs`, `cancel`, `list` and `check` with argparse, as in the spec. `run` needs exactly one of `--files` or `--github`. `check <commit>` finds the tree with local Git. Terminal control codes from builds are removed unless output is a terminal. Settings come from `LOCALMASON_URL` and `LOCALMASON_KEY`.
+- [ ] **Step 3: Implement.** Declare `lmason` in `[project.scripts]` as a second name for `localmason`; usage and error text show the name it was called by, and a test checks that both names point to the same function. Implement `run`, `status`, `watch`, `logs`, `cancel`, `list` and `check` with argparse, as in the spec. `run` needs exactly one of `--files` or `--github`. `check <commit>` finds the tree with local Git. Terminal control codes from builds are removed unless output is a terminal. Settings come from `LOCALMASON_URL` and `LOCALMASON_KEY`.
 - [ ] **Step 4:** Run all tests and ruff. Expected: pass. Commit: `add client`.
 
 ### Task 10: Images and documentation
 
-**Files:** Create `Dockerfile`, `.dockerignore`, `images/panelglide/Dockerfile`, `README.md`, `docs/unraid.md`, `docs/claude-instructions.md`.
+**Files:** Create `Dockerfile`, `.dockerignore`, `images/panelglide/Dockerfile`, `images/java/Dockerfile`, `examples/java/` (a small Maven project with one test), `README.md`, `docs/unraid.md`, `docs/projects.md`, `docs/claude-instructions.md`.
 
-- [ ] **Step 1: Server image.** `python:3.13-slim` with Git, installing `localmason[server]`, starting `python -m localmason.server.app` on port 8090. `.dockerignore` allows only what the build needs.
+- [ ] **Step 1: Server image.** `python:3.13-alpine` with Git and CA certificates if all unit and Docker tests pass on it, otherwise `python:3.13-slim`; record both sizes. It has Git 2.32 or later, installing `localmason[server]`, starting `python -m localmason.server.app` on port 8090. `.dockerignore` allows only what the build needs.
 - [ ] **Step 2: PanelGlide image.** Python 3.13, Node 24, 7-Zip with RAR support, and Playwright's Chromium with its system packages in a folder readable by user 64000. Match the Playwright version in PanelGlide's `requirements/dev.txt`.
+- [ ] **Java image and other projects.** `images/java`: a current long-term JDK and Maven, no `VOLUME`, usable by user 64000. `docs/projects.md` explains how to add a new kind of project: choose or build an image, find its ID, add the entry, run it; what is refused and why; and the limits and exclude rules. It has example entries for Python, Node and Java that keep downloads in `/cache` (Maven through `MAVEN_ARGS`, Gradle through `GRADLE_USER_HOME`). The example configuration gets the same entries.
 - [ ] **Step 3: `docs/unraid.md`.** Cover building images, finding an image ID, creating the folders, the run command, keys, the GitHub token, upgrades, backups and removal. The run command includes:
 
 ```text
@@ -370,14 +371,14 @@ class Api:
 ```
 
 - [ ] **Step 4: `README.md` and `docs/claude-instructions.md`.** The README states what LocalMason does, the client commands and exit codes, and the spec's accepted risks, with the Docker socket first. The instructions tell Claude sessions when to use LocalMason, how to read exit codes, and that it does not replace the test run on the PC before a push.
-- [ ] **Step 5: Verify.** Build both images. Run `docker run --rm --entrypoint localmason-admin <image> --help`; expected: usage text. Run `git grep -nE "gmail|192\.168\.|lm_[A-Za-z0-9_-]{20}|github_pat_"`; expected: no real values. Commit: `add images and documentation`.
+- [ ] **Step 5: Verify.** Build all images. Run `docker run --rm --entrypoint localmason-admin <image> --help`; expected: usage text. Run `git grep -nE "gmail|192\.168\.|lm_[A-Za-z0-9_-]{20}|github_pat_"`; expected: no real values. Commit: `add images and documentation`.
 
 ### Task 11: Trial on Unraid
 
 The owner approved testing directly on Unraid with `-dev` names on 2026-12-31. Record results in `docs/superpowers/plans/2026-12-31-localmason-trial.md`, without private details.
 
-- [ ] **Step 1:** Note which containers are running. Build both images on Unraid. Run the `docker` tests in a temporary container, using a separate test data folder. Expected: all pass and no `localmason-build-*-dev` containers remain.
+- [ ] **Step 1:** Note which containers are running. Build all images on Unraid. Run the `docker` tests in a temporary container, using a separate test data folder. Expected: all pass and no `localmason-build-*-dev` containers remain.
 - [ ] **Step 2:** Deploy `localmason-dev` on port 8091 with `instance = "dev"`. Its configuration stays on Unraid. PanelGlide's setup creates `/work/venv`, installs `requirements/dev.txt` with hashes, installs the project, then runs `npm ci` and `npm run build` in `web`. The owner stores the client key in `LOCALMASON_KEY` and creates a GitHub token only if a private repository is needed.
-- [ ] **Step 3:** Work through the spec's seven acceptance checks. For check 4, sample `docker stats` while two builds use all the CPU and memory they can. Expected: LocalMason and its builds stay within 14 CPUs and 32 GB.
+- [ ] **Step 3:** Work through the spec's eight acceptance checks. The Java check uses `examples/java`. Docker's disk on this server is slow and stays where it is, by the owner's decision, so record container overhead separately from build time. For check 4, sample `docker stats` while two builds use all the CPU and memory they can. Expected: LocalMason and its builds stay within 14 CPUs and 32 GB.
 - [ ] **Step 4:** If PanelGlide's tests need a `.git` folder or more than the default limits, stop and ask the owner before changing the design.
 - [ ] **Step 5:** Compare the running containers with Step 1, remove test data, commit the trial record, and report to the owner: results, timings against this PC, and the proposed `CLAUDE.md` text for approval.

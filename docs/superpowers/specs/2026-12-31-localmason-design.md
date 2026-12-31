@@ -2,7 +2,7 @@
 
 LocalMason is a self-hosted build server and its command-line client.
 
-Status: approved by the owner on 2026-12-31, with the total resource limit added at their request. Date: 2026-12-31.
+Status: approved by the owner on 2026-12-31, with the total resource limit added at their request. Later the same day the owner asked for support for other kinds of project, such as Java, and for the short command name `lmason`. Date: 2026-12-31.
 
 Items marked **(my call)** were chosen by Claude and not stated by the owner.
 
@@ -96,6 +96,8 @@ A client names a project and supplies a command. It cannot supply an image, moun
 
 Build image Dockerfiles live in the `localmason` repository and are built on Unraid over SSH. The first is for PanelGlide: Python 3.13, Node 24, 7-Zip with RAR support, and Playwright's Chromium with its system packages, matching its GitHub checks.
 
+The server knows nothing about languages: a new kind of project needs an image and a configuration entry, and no change to the server. The repository includes a Java image, example entries for Python, Node and Java, and a guide to adding others. An image that declares a `VOLUME` is refused, because its data would escape the disk limits. Projects whose tests start their own Docker containers are not supported, because builds cannot reach Docker.
+
 ## Running a build
 
 States: `queued`, `preparing`, `running`, then one of `passed`, `failed`, `timed_out`, `cancelled` or `error`. `failed` means setup or the command returned a non-zero code, and the result says which. `error` means the build could not be run, for example because its source was unusable or Docker failed.
@@ -111,11 +113,11 @@ States: `queued`, `preparing`, `running`, then one of `passed`, `failed`, `timed
 - The command is passed as a list of arguments, not joined into a shell string. Someone who wants shell features runs `sh -c`.
 - Workspaces live on the cache disk, not in Docker's own storage, which is often small on Unraid. They are deleted when the build ends.
 - The container's own filesystem is read-only, so builds cannot fill Docker's storage. Setup installs into the workspace, and `/tmp` is a 2 GB memory-backed folder that counts towards the build's memory limit.
-- Workspace use is limited to 20 GB per build and the package cache to 20 GB per project **(my call)**. The server checks every few seconds and stops a build that goes over; it ends as `failed` with the reason "disk limit". A build can overshoot briefly between checks. A cache over its limit is cleared when no build is using it.
+- Workspace use is limited to 20 GB per build and the package cache to 20 GB per project **(my call)**. The server checks every few seconds and stops a build that goes over; it ends as `failed` with the reason "disk limit". A build can overshoot briefly between checks. A cache over its limit is cleared when no build is using it. Until then the project's next build waits at the head of the queue, with the reason shown.
 - If the cache disk has less than 50 GB free, builds wait in the queue and the client shows that reason. They start once space is available, and can still be cancelled.
 - Cancel and timeout stop the whole container: 10 seconds to exit, then a forced stop.
 
-If the server restarts, queued builds stay queued. Build containers keep running, and the server finds them again by label and resumes their logs. A running build whose container is gone becomes `error`, never `passed`.
+If the server restarts, queued builds stay queued, unless their project's settings have changed: those end as `error` and must be submitted again. Build containers keep running, and the server finds them again by label and resumes their logs. A running build whose container is gone becomes `error`, never `passed`. So does a build whose container ended before the machine last started, because it was probably cut off.
 
 ## API
 
@@ -150,6 +152,8 @@ localmason run --project panelglide --github owner/panelglide@2b05c5a -- python 
 localmason status 42 | localmason watch 42 | localmason logs 42 | localmason cancel 42 | localmason list | localmason check ...
 ```
 
+The client is also installed as `lmason`, which does the same thing.
+
 - `run` follows the build by default. `--detach` returns the build ID at once.
 - Ctrl+C stops following and leaves the build running; the client prints how to resume or cancel **(my call)**.
 - Output is plain lines when not in a terminal, so Claude sessions can read it. `--json` gives the final result as JSON.
@@ -171,6 +175,8 @@ Until the owner changes the push rule, a LocalMason pass does not replace the te
 
 ## Accepted risks
 
+- If the machine or its Docker service shuts down during a build, a command that answers the stop signal by exiting with 0 can be recorded as passed. The server lowers this risk but cannot rule it out. Run a build again if the machine restarted during it.
+- Where the kernel cannot limit swap, as on Unraid, "no extra swap" holds only while the machine has no swap.
 - The server holds the Docker socket, so a serious bug in it could give control of Unraid. The narrow API, approved images and fixed container settings limit this.
 - Builds have internet access to download packages, and can reach other devices on the home network, including Unraid itself and any share that allows guest access. Blocking that needs firewall rules on Unraid and is left for later. Version 1 is for the owner's own projects, not untrusted code.
 - Traffic, including the key, is unencrypted HTTP on the home network.
@@ -187,6 +193,7 @@ Automated tests cover the queue, state changes, authentication, zip safety, fing
 5. The server restarts during a build and the result is still correct.
 6. A build has no mount or variable that exposes the Docker socket, the GitHub token, API keys or Unraid's folders.
 7. The server's existing containers keep running throughout.
+8. A small Java project builds and tests with Maven, with no change to the server. Its second build uses the packages cached by the first.
 
 ## Left to the builder
 
