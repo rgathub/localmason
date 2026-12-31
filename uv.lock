@@ -282,6 +282,7 @@ server = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "localmason", extra = ["server"] },
     { name = "pytest" },
     { name = "ruff" },
 ]
@@ -300,6 +301,7 @@ provides-extras = ["server"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "localmason", extras = ["server"] },
     { name = "pytest" },
     { name = "ruff" },
 ]

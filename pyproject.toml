@@ -23,6 +23,7 @@ localmason-admin = "localmason.server.admin:main"
 
 [dependency-groups]
 dev = [
+    "localmason[server]",
     "pytest",
     "ruff",
 ]
