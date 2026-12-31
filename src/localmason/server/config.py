@@ -26,6 +26,7 @@ SIZE_UNITS = {"k": 1024, "m": MIB, "g": GIB}
 MAX_SIZE = 2**63 - 1  # Docker takes sizes as signed 64-bit integers
 # Used in folder and container names, so no separators or leading dots. Keys are named the same way.
 NAME_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
+REPO_PATTERN = r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+"  # owner/name on GitHub
 
 
 class ConfigError(Exception):
@@ -177,12 +178,9 @@ class _Project(_Table):
     image: Annotated[
         str, _matching(r"sha256:[0-9a-f]{64}", "must be an image ID: sha256: and 64 hex digits")
     ]
-    github: (
-        Annotated[
-            str, _matching(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", "must be a repository as owner/name")
-        ]
-        | None
-    ) = None
+    github: Annotated[str, _matching(REPO_PATTERN, "must be a repository as owner/name")] | None = (
+        None
+    )
     setup: Annotated[list[list[str]], BeforeValidator(_check_setup)] = []
     env: dict[EnvName, str] = {}
     cpus: Cpus = 6.5
