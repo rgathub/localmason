@@ -279,6 +279,19 @@ class Engine:
     def _open_log(self, build_id: int) -> LogFile:
         return LogFile(self._folders.log(build_id), self._config.log_cap)
 
+    @property
+    def closing(self) -> bool:
+        """Whether close() was called, after which nothing more is recorded."""
+        return self._closed.is_set()
+
+    def low_disk(self) -> bool:
+        """Whether builds wait for free disk space. Raises OSError if that cannot be read."""
+        return self._free_disk() < self._config.min_free_disk
+
+    def docker_works(self) -> bool:
+        """This may take as long as Docker does."""
+        return self._runner.healthy()
+
     # Threads
 
     def _spawn(self, name: str, target: Callable[..., None], *args) -> None:
@@ -362,7 +375,7 @@ class Engine:
         """Start builds in the order received, up to the first that has to wait."""
         no_disk = None
         try:
-            if self._free_disk() < self._config.min_free_disk:
+            if self.low_disk():
                 no_disk = LOW_DISK
             self._told.pop("free disk space", None)
         except Exception as error:

@@ -272,6 +272,13 @@ class Store:
         )
         return views[0] if views else None
 
+    def tree_of_commit(self, commit: str) -> str | None:
+        """The tree of a commit, if a build has fetched it."""
+        rows = self._rows(
+            'SELECT tree FROM builds WHERE "commit" = ? AND tree IS NOT NULL LIMIT 1', (commit,)
+        )
+        return rows[0]["tree"] if rows else None
+
     def delete_older_than(self, when: datetime) -> builtins.list[int]:
         """Delete builds that finished before then, and return their IDs."""
         rows = self._rows(

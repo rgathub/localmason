@@ -777,6 +777,25 @@ def test_healthy(daemon):
     assert not docker_runner().healthy()
 
 
+def test_health_does_not_wait_for_another_connection(daemon):
+    """The first connection can hold its lock for minutes while Docker hangs."""
+    made, answers = docker_runner(), []
+    asking = threading.Thread(target=lambda: answers.append(made.healthy()))
+    with made._connecting:
+        asking.start()
+        asking.join(10)
+        assert answers == [True]
+
+
+@pytest.mark.parametrize("call", ["version", "_ping"])
+def test_a_daemon_that_hangs_is_not_healthy(daemon, monkeypatch, call):
+    monkeypatch.setattr(runner, "HEALTH_TIMEOUT", 0.2)
+    daemon.delay[call] = 1
+    began = time.monotonic()
+    assert not docker_runner().healthy()
+    assert time.monotonic() - began < 1
+
+
 def test_not_healthy_without_docker():
     assert not docker_runner().healthy()
 

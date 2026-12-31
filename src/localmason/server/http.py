@@ -1,0 +1,334 @@
+"""What every request passes on its way to the API: the key, the limits, and the form of errors.
+
+This is ASGI middleware and no dependency of the routes, because FastAPI reads an upload before
+it runs those, and because it has to cover WebSockets and unknown paths as well.
+"""
+
+import asyncio
+import logging
+import threading
+import time
+from collections.abc import Callable, Iterable
+from contextlib import suppress
+from dataclasses import dataclass
+
+from starlette.exceptions import HTTPException
+from starlette.requests import ClientDisconnect
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from localmason.server.config import MIB
+from localmason.server.engine import INTERNAL_ERROR, Engine
+from localmason.server.store import Store
+
+API = "/api/v1"
+HEALTH = f"{API}/health"
+BUILDS = f"{API}/builds"
+MESSAGE_LIMIT = 1000  # characters of an error, which may quote the request
+PATH_LIMIT = 200  # characters of a path in the log
+CLOSING_CHECK = 0.5  # seconds between looks at whether the server stops
+STOPPING = "the server is stopping"
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Limits:
+    """Sizes are in bytes and times in seconds. Tests use smaller ones."""
+
+    body: int = MIB  # besides an uploaded zip
+    uploads: int = 2  # received at once
+    body_patience: float = 60  # without anything more of a body
+    write: int = MIB  # of an upload that are gathered before they are written
+    linger: float = 2  # reading on after a refusal, so that the client gets to see it
+    linger_with_key: float = 30  # long enough for a client that first sends all of a large zip
+    log_chunk: int = MIB
+    event_chunk: int = 256 * 1024  # of the log in one WebSocket message
+    poll: float = 0.25  # between looks at a build that is followed
+    key_check: float = 2  # between looks at the key of an open WebSocket
+    health_patience: float = 2.5
+    health_reuse: float = 3  # for how long one check of Docker answers for
+
+
+class Threads:
+    """Runs blocking calls, each in a daemon thread.
+
+    The threads of asyncio and AnyIO would keep the process alive while one of them hangs.
+    """
+
+    def __init__(self, most: int):
+        self._free = asyncio.Semaphore(most)
+
+    async def run[T](self, call: Callable[..., T], *args) -> T:
+        await self._free.acquire()
+        loop = asyncio.get_running_loop()
+        outcome = loop.create_future()
+
+        def finish(result, error: BaseException | None) -> None:
+            self._free.release()
+            if outcome.done():  # nobody waits for it any more
+                return
+            if error:
+                outcome.set_exception(error)
+            else:
+                outcome.set_result(result)
+
+        def work() -> None:
+            result = error = None
+            try:
+                result = call(*args)
+            except BaseException as raised:
+                error = raised
+            with suppress(RuntimeError):  # the loop is closed, as the server has stopped
+                loop.call_soon_threadsafe(finish, result, error)
+
+        try:
+            threading.Thread(target=work, daemon=True).start()
+        except BaseException:
+            self._free.release()
+            raise
+        return await outcome
+
+
+def error_response(
+    status: int, message: object, headers: dict[str, str] | None = None
+) -> JSONResponse:
+    return JSONResponse({"error": str(message)[:MESSAGE_LIMIT]}, status, headers)
+
+
+def explain(errors: Iterable[dict]) -> str:
+    """What pydantic found wrong, without the input it was found in."""
+    first = [
+        f"{'.'.join(map(str, error['loc'])) or 'the request'}: {error['msg']}"
+        for error, _ in zip(errors, range(5), strict=False)
+    ]
+    return "; ".join(first)
+
+
+def unavailable(message: str, retry_after: int = 10) -> HTTPException:
+    return HTTPException(503, message, {"Retry-After": str(retry_after)})
+
+
+def _key(scope: Scope) -> str | None:
+    """The key in the only place where it may be."""
+    given = [value for name, value in scope["headers"] if name == b"authorization"]
+    if len(given) != 1:
+        return None
+    scheme, _, key = given[0].decode("latin-1").partition(" ")
+    return key.strip() if scheme.lower() == "bearer" else None
+
+
+def _header(scope: Scope, wanted: bytes) -> str | None:
+    values = [value for name, value in scope["headers"] if name == wanted]
+    return values[0].decode("latin-1") if values else None
+
+
+class _Body:
+    """The body of a request, limited while it is read."""
+
+    def __init__(self, receive: Receive, engine: Engine, length: int, limit: int, patience: float):
+        self._receive = receive
+        self._engine = engine
+        self._limit = limit
+        self._patience = patience
+        self._size = 0
+        self.unread = length > 0
+
+    async def receive(self) -> Message:
+        if not self.unread:
+            return await self._receive()
+        message = await self._next(self._patience)
+        if self._engine.closing:
+            raise unavailable(STOPPING)
+        if message is None:
+            raise HTTPException(408, "the rest of the request did not arrive")
+        if self._size > self._limit:
+            raise HTTPException(413, f"the request is larger than {self._limit} bytes")
+        return message
+
+    async def _next(self, seconds: float) -> Message | None:
+        """None if nothing came in that time, or if the server stops meanwhile."""
+        end = time.monotonic() + seconds
+        while (left := end - time.monotonic()) > 0 and not self._engine.closing:
+            with suppress(TimeoutError):
+                message = await asyncio.wait_for(self._receive(), min(left, CLOSING_CHECK))
+                self._size += len(message.get("body", b""))
+                self.unread = message["type"] == "http.request" and message.get("more_body", False)
+                return message
+        return None
+
+    async def skip(self, seconds: float) -> None:
+        """Read on for a while. If the connection were closed on a client that is still sending,
+        its system could throw away the answer."""
+        end = time.monotonic() + seconds
+        while self.unread and await self._next(end - time.monotonic()):
+            pass
+
+
+class Gate:
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        store: Store,
+        engine: Engine,
+        threads: Threads,
+        limits: Limits,
+        form_limit: int,
+    ):
+        self._app = app
+        self._store = store
+        self._engine = engine
+        self._threads = threads
+        self._limits = limits
+        self._form_limit = form_limit
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            await self._http(scope, receive, send)
+        elif scope["type"] == "websocket":
+            await self._websocket(scope, receive, send)
+        else:
+            await self._app(scope, receive, send)
+
+    async def _admit(self, scope: Scope) -> None:
+        """Let a request with a valid key pass, and leave whose it is in its state."""
+        if self._engine.closing:
+            raise unavailable(STOPPING)
+        # As it was sent, so that no other spelling of a path passes for this one.
+        path = scope.get("raw_path") or scope["path"].encode()
+        if scope["type"] == "http" and scope["method"] == "GET" and path == HEALTH.encode():
+            return
+        key = _key(scope)
+        client = await self._threads.run(self._store.key_name, key) if key else None
+        if client is None:
+            raise HTTPException(
+                401,
+                "a valid key is needed, in the header 'Authorization: Bearer <key>'",
+                {"WWW-Authenticate": "Bearer"},
+            )
+        scope.setdefault("state", {}).update(client=client, key=key)
+
+    def _measure(self, scope: Scope) -> tuple[int, int]:
+        """The length of a request's body and the limit for it."""
+        if _header(scope, b"transfer-encoding") is not None:
+            raise HTTPException(411, "the request needs a Content-Length, and may not be chunked")
+        submits = scope["method"] == "POST" and scope["path"] == BUILDS
+        text = _header(scope, b"content-length")
+        if text is None:
+            if submits:
+                raise HTTPException(411, "the request needs a Content-Length")
+            text = "0"
+        if not (text.isascii() and text.isdecimal()):
+            raise HTTPException(400, "the Content-Length is not a number")
+        limit = self._form_limit if submits and is_form(scope) else self._limits.body
+        # Compared by its digits first, as Python does not read numbers of any length.
+        if len(text.lstrip("0")) > 18 or int(text) > limit:
+            raise HTTPException(413, f"the request is larger than {limit} bytes")
+        return int(text), limit
+
+    async def _http(self, scope: Scope, receive: Receive, send: Send) -> None:
+        began = time.monotonic()
+        limits = self._limits
+        # Not measured yet, but a refusal has to know whether something is to come.
+        has_body = any(
+            name in (b"content-length", b"transfer-encoding") and value != b"0"
+            for name, value in scope["headers"]
+        )
+        body = _Body(receive, self._engine, int(has_body), limits.body, limits.body_patience)
+        status = None
+
+        async def reply(message: Message) -> None:
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+                message["headers"] = [*message.get("headers", ()), (b"cache-control", b"no-store")]
+                if body.unread:
+                    message["headers"].append((b"connection", b"close"))
+            elif body.unread and not message.get("more_body", False):
+                await send(message | {"more_body": True})
+                known = "client" in scope.get("state", {})
+                await body.skip(limits.linger_with_key if known else limits.linger)
+                message = {"type": "http.response.body", "body": b""}
+            await send(message)
+
+        try:
+            try:
+                await self._admit(scope)
+                length, limit = self._measure(scope)
+                body = _Body(receive, self._engine, length, limit, limits.body_patience)
+                await self._app(scope, body.receive, reply)
+            except HTTPException as error:
+                await error_response(error.status_code, error.detail, error.headers)(
+                    scope, body.receive, reply
+                )
+            except ClientDisconnect:
+                pass
+            except asyncio.CancelledError:
+                if status is not None or not self._engine.closing:
+                    raise
+                # uvicorn has waited long enough for this request, as for a slow GitHub.
+                await error_response(503, STOPPING)(scope, body.receive, reply)
+            except Exception:
+                logger.exception("%s: unexpected error", _name(scope))
+                if status is not None:
+                    raise  # which ends the connection, as the answer is not whole
+                await error_response(500, INTERNAL_ERROR)(scope, body.receive, reply)
+        finally:
+            seconds = time.monotonic() - began
+            level = logging.DEBUG if scope["path"] == HEALTH and status == 200 else logging.INFO
+            logger.log(level, "%s %s, %.2f s", _name(scope), status or "cut off", seconds)
+
+    async def _websocket(self, scope: Scope, receive: Receive, send: Send) -> None:
+        began = time.monotonic()
+        outcome = None  # the status of a refusal, or the code that it was closed with
+        accepted = False
+
+        async def refuse(status: int, message: object, headers=None) -> None:
+            # An HTTP answer in place of the handshake, so the WebSocket is never opened.
+            await error_response(status, message, headers)(scope, receive, note)
+
+        async def note(message: Message) -> None:
+            nonlocal outcome, accepted
+            if message["type"] == "websocket.accept":
+                accepted = True
+                logger.info("%s accepted", _name(scope))
+            elif message["type"] == "websocket.http.response.start":
+                outcome = message["status"]
+                message["headers"] = [*message.get("headers", ()), (b"cache-control", b"no-store")]
+            elif message["type"] == "websocket.close":
+                if not accepted:  # by Starlette, which knows no such path
+                    return await refuse(404, "Not Found")
+                outcome = message.get("code", 1000)
+            await send(message)
+
+        try:
+            await self._admit(scope)
+            await self._app(scope, receive, note)
+        except HTTPException as error:
+            await refuse(error.status_code, error.detail, error.headers)
+        except Exception:
+            logger.exception("%s: unexpected error", _name(scope))
+            if accepted or outcome:
+                raise
+            await refuse(500, INTERNAL_ERROR)
+        finally:
+            seconds = time.monotonic() - began
+            logger.info("%s closed: %s, %.2f s", _name(scope), outcome or "lost", seconds)
+
+
+def is_form(scope: Scope) -> bool:
+    kind = _header(scope, b"content-type") or ""
+    return kind.partition(";")[0].strip().lower() == "multipart/form-data"
+
+
+def _name(scope: Scope) -> str:
+    """A request in the log: without its query and headers, which may hold a key by mistake."""
+    # As it was sent, where what is special is encoded, so that it cannot forge a line.
+    path = scope.get("raw_path") or b"?"
+    client = scope.get("state", {}).get("client")
+    host = (scope.get("client") or ["unknown"])[0]
+    return (
+        f"{host}{f' ({client})' if client else ''} {scope.get('method', 'WebSocket')} "
+        f"{path.decode('ascii', 'backslashreplace')[:PATH_LIMIT]}"
+    )

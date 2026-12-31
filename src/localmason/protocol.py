@@ -10,6 +10,16 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
+# How the server closes the WebSocket of a build. A connection that is lost has no code of these,
+# but 1006, or 1005 for one that ends without a reason.
+CLOSE_FINISHED = 1000  # the final state and the whole log were sent
+CLOSE_FAILED = 1011  # an error in the server, or no answer to its pings: connect again
+CLOSE_STOPPING = 1012  # the server is stopping: connect again, from the last offset
+CLOSE_BAD_KEY = 4401  # the key was revoked meanwhile: do not try again
+CLOSE_NO_BUILD = 4404  # there is no such build, or no longer: do not try again
+# A WebSocket that is refused is never opened. It gets an HTTP status as any request does: 401
+# without a valid key, 422 for a bad offset, 503 while the server stops.
+
 
 class State(StrEnum):
     QUEUED = "queued"

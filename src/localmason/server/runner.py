@@ -10,7 +10,7 @@ import struct
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal, Protocol
@@ -29,6 +29,7 @@ SHM_SIZE = GIB
 CPU_SHARES = 256  # a quarter of the default, so that other containers come first
 LOG_OPTIONS = {"max-size": "500m", "max-file": "1"}  # Docker's own copy of the output
 CLIENT_TIMEOUT = 5 * 60  # seconds: this Docker can be slow
+HEALTH_TIMEOUT = 2  # seconds, for each of the two calls of a health check
 STOP_GRACE = 10  # seconds between asking a container to stop and killing it
 FOLLOW_PAUSE = 0.2  # seconds before following again a log that may have ended too early
 NAME_WAIT = 30  # seconds for an old container of the same step to go: Docker's disk can be slow
@@ -397,8 +398,13 @@ class DockerRunner(Runner):
             return {int(build) for build in builds if build.isdecimal()}
 
     def healthy(self) -> bool:
+        """Asked over a connection of its own, as the first one can keep the others waiting for
+        minutes while Docker hangs."""
         try:
-            with _docker("answer"):
-                return self._client().api.ping()
+            with (
+                _docker("answer"),
+                closing(docker.from_env(timeout=HEALTH_TIMEOUT)) as connection,
+            ):
+                return connection.api.ping()
         except RunnerError:
             return False
