@@ -24,6 +24,8 @@ Mode = Literal["100644", "100755", "120000"]
 MODES = get_args(Mode)
 LINK = "120000"
 
+MAX_UPLOAD = 500 * 1024**2  # the size of an uploaded zip
+MAX_UNPACKED = 2 * 1024**3
 MAX_FILE = 512 * 1024**2  # a file is held in memory, and the server has 2 GB
 MAX_PATH = 4096  # in bytes, as on Linux
 MAX_LINK = 4096
@@ -224,7 +226,13 @@ def _listing_size(file: io.BufferedReader) -> int:
     return end[zipfile._ECD_SIZE] if end else 0  # without one, ZipFile refuses the file
 
 
-def read_zip(path: Path, max_unpacked: int = 2 * 1024**3) -> Iterator[Entry]:
+def check_listing(file: io.BufferedReader) -> None:
+    """Refuse an open zip whose listing is too long to load."""
+    if _listing_size(file) > MAX_DIRECTORY:
+        raise SourceError(f"the zip's listing is larger than {MAX_DIRECTORY} bytes")
+
+
+def read_zip(path: Path, max_unpacked: int = MAX_UNPACKED) -> Iterator[Entry]:
     """Yield the files in a zip, in its order.
 
     All names, modes and link targets are checked before the first entry is yielded.
@@ -248,8 +256,7 @@ def read_zip(path: Path, max_unpacked: int = 2 * 1024**3) -> Iterator[Entry]:
 
     with path.open("rb") as file:
         with _reading_zip():
-            if _listing_size(file) > MAX_DIRECTORY:
-                raise SourceError(f"the zip's listing is larger than {MAX_DIRECTORY} bytes")
+            check_listing(file)
             archive = zipfile.ZipFile(file)
         # zipfile only warns about two entries at one place, and on stderr.
         if len({info.header_offset for info in archive.infolist()}) < len(archive.infolist()):
