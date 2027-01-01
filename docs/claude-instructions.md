@@ -56,4 +56,7 @@ your change, send it.
 If the client refuses a file that looks like a secret, leave it out with `--exclude`. Do not use
 `--allow-secret` unless the user says so.
 
-**A pass here does not replace the test run on this PC before a push.** `check` is for information only.
+**Before a push to GitHub,** a pass here counts as the test run if `localmason check HEAD` finds it, with the same
+project and command, for every command of the full test suite. Otherwise run the tests again after the commit.
+Tests that LocalMason cannot run, such as those that need Windows, still run on this PC. Sending code to LocalMason
+is not a push.

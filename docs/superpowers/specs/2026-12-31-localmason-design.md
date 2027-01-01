@@ -25,7 +25,7 @@ Several Claude Code sessions run tests and builds at once on one Windows PC and 
 - Building Docker images inside a build.
 - Access from the internet, a web dashboard, or multiple servers.
 - Downloading files that a build produces **(my call)**. Version 1 returns the result and logs only.
-- Replacing GitHub Actions, or changing the owner's rule that tests must pass on this PC before a push.
+- Replacing GitHub Actions.
 
 ## What would make it a failure
 
@@ -174,7 +174,7 @@ Exit codes: 0 only for `passed`. A failed build returns its own exit code. Reser
 
 Version 1 includes a short instruction text telling Claude sessions when and how to use the client. The owner approves it before it goes into the global `CLAUDE.md`.
 
-Until the owner changes the push rule, a LocalMason pass does not replace the test run on this PC before a push. LocalMason then takes over test runs during development only, and `localmason check` is for information.
+The owner decided after the trial that a LocalMason pass counts as the test run before a push to GitHub, if `localmason check HEAD` finds it for every command of the full suite. Tests that LocalMason cannot run, such as those that need Windows, still run on the PC.
 
 ## Accepted risks
 
