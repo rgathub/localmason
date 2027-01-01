@@ -1156,6 +1156,37 @@ def test_stopped_while_the_client_starts(module, name):
     assert result.returncode == expected and json.loads(result.stdout) == {"error": "stopped"}
 
 
+@pytest.mark.parametrize("name", ["SIGINT", "SIGTERM"])
+def test_stopped_while_the_help_goes_out(name):
+    code = f"""if True:
+        import io, signal, sys
+        from localmason.client.cli import main
+
+        class Slow(io.StringIO):
+            def flush(self):
+                signal.raise_signal(signal.{name})
+
+        sys.stdout = Slow()
+        sys.exit(main())"""
+    result = run_python(code, "--help")
+    expected = 130 if name == "SIGINT" else 143
+    assert (result.returncode, result.stderr) == (expected, "localmason: stopped\n")
+
+
+@pytest.mark.parametrize("module", ["pydantic", "httpx", "localmason.source"])
+def test_a_broken_installation_is_not_taken_for_a_result(module):
+    """Python's own exit code would be 1, which check uses for "no pass"."""
+    code = f"import sys; sys.modules[{module!r}] = None\n"
+    code += "from localmason.client.cli import main; sys.exit(main())"
+    args = ("check", "HEAD", "--project", "example")
+    result = run_python(code, *args, "--", "test")
+    assert (result.returncode, result.stdout) == (120, "")
+    assert len(result.stderr.splitlines()) == 1
+    assert "installation" in result.stderr and module in result.stderr
+    result = run_python(code, *args, "--json", "--", "test")
+    assert result.returncode == 120 and "installation" in json.loads(result.stdout)["error"]
+
+
 def test_the_states_that_list_can_filter_by():
     assert list(cli.STATES) == [str(state) for state in State]
 
@@ -1475,6 +1506,16 @@ def test_a_notice_never_splits_a_line():
     output.notice("one")
     output.line("last")
     assert out.getvalue() == "41 passed\nend\nlast\n"
+
+
+def test_a_trace_begins_on_a_line_of_its_own():
+    both = io.StringIO()
+    output = Output("localmason", both, both, as_json=False)
+    for text in ("41 pas", "sed\n"):
+        output.raw(text)
+        output.trace("trace\n")
+        output.notice("one")
+    assert both.getvalue() == "41 pas\ntrace\nlocalmason: one\nsed\ntrace\nlocalmason: one\n"
 
 
 def test_progress_in_the_last_lines():

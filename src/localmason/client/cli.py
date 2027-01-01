@@ -659,25 +659,39 @@ def main(argv: Sequence[str] | None = None) -> int:
     program = "lmason" if Path(sys.argv[0]).stem.lower() == "lmason" else "localmason"
     with _Stop() as stop:
         try:
-            return _start(stop, program, options, command)
-        except SystemExit as end:  # after --help
             try:
-                sys.stdout.flush()
-            except (OSError, ValueError, AttributeError):  # its reader has left, or there is none
-                from localmason.client.output import Output
-
-                Output(program, sys.stdout, None, as_json=False).flush()
-            return end.code or 0
+                return _start(stop, program, options, command)
+            except SystemExit as end:  # after --help
+                _flush(program)
+                return end.code or 0
         except KeyboardInterrupt:
             if stop.call:
                 stop.call.fail(stop.call.interrupted())
-                return stop.exit_code
-            # Still starting. Output is not loaded, which would take as long as the rest.
-            with suppress(OSError, ValueError):
-                print(f"{program}: stopped", file=sys.stderr, flush=True)
-                if "--json" in options:
-                    print(json.dumps({"error": "stopped"}), flush=True)
+            else:
+                _say(program, options, "stopped")
             return stop.exit_code
+        except Exception as error:  # _run explains all others
+            why = f"{type(error).__name__}: {error}"
+            _say(program, options, f"cannot start, as its installation seems broken: {why}")
+            return SERVER_TROUBLE
+
+
+def _flush(program: str) -> None:
+    try:
+        sys.stdout.flush()
+    except (OSError, ValueError, AttributeError):  # its reader has left, or there is none
+        from localmason.client.output import Output
+
+        Output(program, sys.stdout, None, as_json=False).flush()
+
+
+def _say(program: str, options: list[str], message: str) -> None:
+    """Say it without Output, which is not loaded: that takes as long as the rest, or fails."""
+    with suppress(OSError, ValueError, AttributeError):
+        print(f"{program}: {' '.join(message.split())}", file=sys.stderr, flush=True)
+    with suppress(OSError, ValueError, AttributeError):
+        if "--json" in options:
+            print(json.dumps({"error": message}), flush=True)
 
 
 if __name__ == "__main__":

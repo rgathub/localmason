@@ -179,19 +179,22 @@ class Output:
         # In ASCII, so that it is whole in any encoding.
         self._write(self._without_key(json.dumps(value)) + "\n")
 
-    def notice(self, text: str) -> None:
+    def _write_error(self, text: str) -> None:
         # Both outputs may go to one place, as with 2>&1, and then this must not split a line.
         start = "" if self._out.at_start or self._broke_line else "\n"
         self._broke_line = True
         if self.terminal:  # elsewhere the line of standard output goes on, as it may stand alone
             self._out.at_start = True
-        self._err.write(f"{start}{self.program}: {self._without_key(one_line(text))}\n")
+        self._err.write(f"{start}{self._without_key(text)}")
+
+    def notice(self, text: str) -> None:
+        self._write_error(f"{self.program}: {one_line(text)}\n")
 
     def flush(self) -> None:
         self._out.flush()
 
     def trace(self, text: str) -> None:
-        self._err.write(self._without_key(text))
+        self._write_error(text)
 
 
 class Display:
