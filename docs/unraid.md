@@ -81,7 +81,8 @@ of their own:
 docker network create localmason
 ```
 
-Builds can still reach each other, the ports that this machine publishes, your home network and the internet.
+Builds can still reach each other, your home network, the internet, and this machine itself: its web page, shares
+and SSH, and the ports that containers publish.
 
 Unraid by default may remove networks that you made yourself when its Docker service starts. Under Settings,
 Docker, set "Preserve user defined networks" to "Yes". You can change that only while the
@@ -217,23 +218,31 @@ On your PC, make and copy the new `localmason.tar` as in step 2. Then, on the se
 `source` folder and build the image under its new version, here 0.2.0:
 
 ```text
-rm -rf /mnt/cache/appdata/localmason/source
-mkdir /mnt/cache/appdata/localmason/source
-tar -xf /mnt/cache/appdata/localmason/localmason.tar -C /mnt/cache/appdata/localmason/source
+rm -rf /mnt/cache/appdata/localmason/source &&
+mkdir /mnt/cache/appdata/localmason/source &&
+tar -xf /mnt/cache/appdata/localmason/localmason.tar -C /mnt/cache/appdata/localmason/source &&
 docker build -t localmason:0.2.0 /mnt/cache/appdata/localmason/source
 ```
 
-Stop the server, and keep a copy of its database and configuration:
+Stop the server, and keep its database, logs and configuration in `before-0.2.0`. Paste the block as a whole:
 
 ```text
-docker stop localmason
-mkdir /mnt/cache/appdata/localmason/before-0.2.0 &&
-cp -a /mnt/cache/appdata/localmason/data/localmason.db* /mnt/cache/appdata/localmason/before-0.2.0/
-cp -a /mnt/cache/appdata/localmason/config/localmason.toml /mnt/cache/appdata/localmason/before-0.2.0/
-docker rm localmason
+cd /mnt/cache/appdata/localmason &&
+[ ! -e before-0.2.0 ] &&
+mkdir copying && mkdir copying/data &&
+docker stop localmason &&
+cp -a data/localmason.db* data/logs copying/data/ &&
+cp -a config copying/ &&
+mv copying before-0.2.0 &&
+docker rm localmason &&
+echo "DONE: start the new version" ||
+echo "STOPPED: do not start the new version"
 ```
 
-Then run the command of step 7 with the new version. Keys, builds and logs are in `data` and stay. Builds
+It stops at the first thing that fails, and if `before-0.2.0` is there already. After `STOPPED`, the old server
+can go on: `docker start localmason`. Before you try again, delete the folder `copying` if it is there.
+
+After `DONE`, run the command of step 7 with the new version. Keys, builds and logs are in `data` and stay. Builds
 that run go on meanwhile.
 
 Update the client on each PC as well, in the same copy of the repository:
@@ -244,20 +253,35 @@ uv tool install --reinstall .
 
 ### Go back
 
-Never copy an old `localmason.db` beside the newer `localmason.db-wal` or `localmason.db-shm`: SQLite would mix
-them, which can damage the database. So first move all the present files away:
+This puts the whole of `data` and `config` aside as `after-0.2.0`, and a copy of `before-0.2.0` in their place.
+So no old database file ever gets beside a newer one, which could damage the database:
 
 ```text
-docker stop localmason
-docker rm localmason
-mkdir /mnt/cache/appdata/localmason/after-0.2.0 &&
-mv /mnt/cache/appdata/localmason/data/localmason.db* /mnt/cache/appdata/localmason/after-0.2.0/ &&
-cp -a /mnt/cache/appdata/localmason/before-0.2.0/localmason.db* /mnt/cache/appdata/localmason/data/
-cp -a /mnt/cache/appdata/localmason/before-0.2.0/localmason.toml /mnt/cache/appdata/localmason/config/
+cd /mnt/cache/appdata/localmason &&
+ls -d before-0.2.0/data/localmason.db before-0.2.0/config/localmason.toml data config &&
+[ ! -e after-0.2.0 ] &&
+mkdir restoring &&
+cp -a before-0.2.0/data before-0.2.0/config restoring/ &&
+docker stop localmason && docker rm localmason &&
+mkdir after-0.2.0 &&
+mv data config after-0.2.0/ &&
+mv restoring/data restoring/config . &&
+rmdir restoring &&
+echo "DONE: start the old version" ||
+echo "STOPPED: do not start the old version"
 ```
 
-Run the command of step 7 with the old version. Keep `after-0.2.0` until you have seen that the server works.
-Builds and keys made since the copy are forgotten. Send again what was queued or running when you made it.
+It stops at the first thing that fails, and changes nothing if the copy is not there or `after-0.2.0` is. Before
+you try again, delete the folder `restoring` if it is there. If there is no container `localmason`, leave out
+the line that stops it.
+
+After `DONE`, run the command of step 7 with the old version. Then:
+
+- Look at `localmason list` before you send anything again. Of the builds that were queued or running when the
+  copy was made, those from GitHub may run by themselves, and uploaded files have to be sent again.
+- Do not use any build number that you noted since the copy. The server gives these numbers again, to other builds.
+- Builds, keys and changes of the configuration since the copy are only in `after-0.2.0`. Keep it until you need
+  nothing from it. It also has the package caches, so the next builds download their packages again.
 
 ## Back up
 
@@ -270,7 +294,8 @@ Back up these:
 | `data/logs` | The logs, if you want to keep them |
 
 Stop the server while you copy the database, so that its files fit together: `docker stop localmason`, copy,
-`docker start localmason`. To restore a backup, follow [Go back](#go-back) with its files.
+`docker start localmason`. Keep the folders `data` and `config` in the backup. To restore it, put it beside
+`data` as a folder such as `before-0.2.0`, and follow [Go back](#go-back).
 
 Leave out the rest of `data`. `workspaces` and `cache` can be very large and change all the time. `scratch`,
 `uploads` and `trash` are only for the moment, and `server.lock` is empty. If you use a backup tool for

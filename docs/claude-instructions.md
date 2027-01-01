@@ -33,7 +33,8 @@ localmason check HEAD --project example -- python -m pytest
 `Build N passed` is a pass.
 
 - `Build N failed: exit code ...` and nothing after the number, with `Step: the command` above it: the
-  command itself failed. Only this is a result of the code. `localmason logs N` prints the whole log.
+  command itself failed. Only this can be a result of the code, and not if the log shows that a download
+  failed, as when `mvn test` fetches a package. `localmason logs N` prints the whole log.
 - Any other failure may have nothing to do with the code: "disk limit", which another build of the project can
   cause too, "out of memory", or `Step: setup command ...`, such as a download that failed. Read the reason and
   the log first. Change no code for a download or limit problem. If it happens again, tell the user.
