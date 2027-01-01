@@ -8,12 +8,18 @@ import os
 import re
 import shutil
 import stat
-from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Iterable
+from contextlib import suppress
 from pathlib import Path
 from uuid import UUID
 
 from localmason.server.runner import USER
+
+# Bytes of a path below a measured folder. No tree may keep the thread that measures all caches.
+PATH_MEASURED = 32 * 1024
+# Bytes of a path, after which folders are opened from there and not from the top. With one more
+# name, of 255 at most, it stays below the 4,095 that Linux takes.
+PATH_OPENED = 3800
 
 logger = logging.getLogger(__name__)
 
@@ -154,47 +160,48 @@ def _writable_first(function, name, error) -> None:
     function(name)
 
 
-@contextmanager
-def _listing(path: str) -> Iterator[Iterator[os.DirEntry]]:
-    """What is in a folder, also if its path is longer than the system takes at once."""
-    if os.name == "nt":
-        with os.scandir(path) as entries:
-            yield entries
-        return
-    folder = None
-    try:
-        # Linux takes 4095 bytes, and a name has 255 at most.
-        for part in re.findall(rb"(?s)(.{1,4000})(?:/|\Z)", os.fsencode(path)):
-            inner = os.open(part, FOLDER, dir_fd=folder)
-            if folder is not None:
-                os.close(folder)
-            folder = inner
-        with os.scandir(folder) as entries:
-            yield entries
-    finally:
-        if folder is not None:
-            os.close(folder)
+class _OpenFolder:
+    """It closes itself once nothing uses it any more."""
+
+    descriptor = None
+
+    def __init__(self, path: str, base: "_OpenFolder | None"):
+        self.descriptor = os.open(path, FOLDER, dir_fd=base.descriptor if base else None)
+
+    def __del__(self) -> None:
+        if self.descriptor is not None:
+            os.close(self.descriptor)
 
 
 def over_limit(folders: Iterable[Path], limit: int, interrupted: Callable[[], bool]) -> bool:
     """Whether the folders take more than this many bytes of disk together.
 
-    What disappears or cannot be read meanwhile is not counted. Interrupted, the answer is no.
+    The answer is also yes if a path in them is longer than PATH_MEASURED. What disappears or
+    cannot be read meanwhile is not counted. Interrupted, the answer is no.
     """
     total = 0
     linked = set()  # files with several names, which take space only once
-    waiting = [str(folder) for folder in folders]
+    # The open folder that the path starts from, if any, the path of the folder above, which
+    # those in it share as very many can wait, the name, and the length of the whole path.
+    waiting = [(None, "", str(folder), 0) for folder in folders]
     while waiting and not interrupted():
         try:
-            folder = waiting.pop()
-            with _listing(folder) as entries:
+            base, above, name, length = waiting.pop()
+            path = os.path.join(above, name)
+            here = None if os.name == "nt" else _OpenFolder(path, base)
+            with os.scandir(here.descriptor if here else path) as entries:
+                if here and len(os.fsencode(path)) > PATH_OPENED:
+                    base, path = here, ""
                 for entry in entries:
                     try:
                         info = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
                     if entry.is_dir(follow_symlinks=False) and not entry.is_junction():
-                        waiting.append(os.path.join(folder, entry.name))
+                        longer = length + len(os.fsencode(entry.name)) + 1
+                        if longer > PATH_MEASURED:
+                            return True
+                        waiting.append((base, path, entry.name, longer))
                     elif info.st_nlink > 1:
                         if (info.st_dev, info.st_ino) in linked:
                             continue

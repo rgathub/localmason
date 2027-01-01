@@ -221,7 +221,8 @@ These are the defaults. You can change all but the last three, for one project o
 
 Builds start strictly in the order in which they came. A build that needs much therefore holds up smaller
 ones behind it. Workspaces are measured about every 5 seconds and package caches about every 30, so a build can
-go over these limits for a moment.
+go over these limits for a moment. Folders nested so deeply that their path is longer than 32 KB count as over the
+limit, so "disk limit" can mean that as well.
 
 A command may have 1,024 arguments and 131,072 bytes in all.
 

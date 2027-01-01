@@ -2,6 +2,8 @@ import contextlib
 import logging
 import os
 import subprocess
+import time
+import tracemalloc
 
 import pytest
 
@@ -189,6 +191,48 @@ def test_a_file_whose_own_path_is_just_too_long_counts(tmp_path):
     write_at(last, "f" * 50, 600_000)
     os.close(last)
     assert over_limit([folder], 599_000, never)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no descriptors of folders")
+def test_very_many_levels_are_over_the_limit_soon(tmp_path):
+    """One thread measures all caches, so no tree may keep it for long."""
+    folder = tmp_path / "1"
+    folder.mkdir()
+    os.close(nest(folder, ["d"] * 40_000))
+    end = time.monotonic() + 10
+    assert over_limit([folder], 10**12, lambda: time.monotonic() > end)
+    assert delete(folder)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no descriptors of folders")
+def test_many_folders_below_a_long_path_take_little_memory(tmp_path):
+    folder = tmp_path / "1"
+    folder.mkdir()
+    last = nest(folder, ["d" * 199] * 160)  # 32,000 bytes
+    for n in range(3000):
+        os.mkdir(str(n), dir_fd=last)
+    os.close(last)
+    tracemalloc.start()
+    try:
+        assert not over_limit([folder], 10**12, never)
+        assert tracemalloc.get_traced_memory()[1] < 5_000_000
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no descriptors of folders")
+def test_the_longest_path_that_is_measured(tmp_path):
+    folder = tmp_path / "1"
+    folder.mkdir()
+    last = nest(folder, ["d" * 199] * 163 + ["d" * 167])  # with a slash each, 32 KB
+    write_at(last, "file", 3_000_000)
+    assert over_limit([folder], 2_999_000, never)
+    assert not over_limit([folder], 5_000_000, never)  # 164 folders may take 4 KB each
+    os.close(last)
+    parent = folder / "e"
+    parent.mkdir()
+    os.close(nest(parent, ["d" * 199] * 163 + ["d" * 166]))  # one byte more
+    assert over_limit([folder], 10**12, never)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="a listing on Windows has no count of names")
