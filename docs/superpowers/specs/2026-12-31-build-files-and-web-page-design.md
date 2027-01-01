@@ -80,11 +80,13 @@ used, to the day.
   way, and ends all sign-ins of the account. Neither affects its keys.
 - A password has at least 12 characters, and no other rules. Only a salted scrypt hash of it is stored.
 - A sign-in ends after 12 hours, or after 30 days with "Remember on this device". It ends at once by signing out, by a
-  new password, and when the account is disabled. Only a hash of its token is stored.
+  new password (which gives the one who set it a new sign-in), and when the account is disabled. Only a hash of its
+  token is stored.
 - After 5 wrong passwords for one name from one address, the next tries from there wait, up to 1 minute each. So nobody
-  can lock out the owner from another device. Builds cannot sign in: the server refuses it from the builds' network. At
-  most 2 passwords are checked at the same time, as each check needs memory. The answer does not tell whether the name
-  exists.
+  can lock out the owner from another device. Builds cannot sign in: the server refuses it from the builds' network, and
+  from its own gateway, as which it sees a build that comes through the Docker host. A setting allows the gateway, for
+  systems where every PC looks like it. At most 2 passwords are checked at the same time, as each check needs memory.
+  The answer does not tell whether the name exists.
 - Accounts are disabled, not deleted, so that old builds keep their owner. Then its keys and sign-ins stop working at
   once, its queued builds are cancelled, and its running ones finish. An admin can enable it again.
 - The last enabled admin cannot be disabled or become a user.
@@ -94,8 +96,8 @@ used, to the day.
 
 `localmason-admin user create NAME --admin`, run in the server container, makes the first admin and prints the one-time
 password. The same command is the way back in whatever happened on the page: `user reset`, `user enable`, `user
-disable`, `user role` and `user list`. It can also make more admins. `key create`, `key list` and `key revoke` get
-`--user NAME`. Once there is an admin, `key create` needs it, so that no key is without an owner.
+disable`, `user role`, `user projects` and `user list`. It can also make more admins. `key create`, `key list` and `key
+revoke` get `--user NAME`. Once there is an admin, `key create` needs it, so that no key is without an owner.
 
 Keys and builds from before the upgrade have no owner. Until there is an admin, those keys work with builds as they do
 today. The first admin then gets all of them. So PCs and sessions go on with the key they have, and it stays valid
@@ -121,7 +123,8 @@ another user is refused without saying anything about that build.
 the queue is paused, and no names of others.
 
 The rules live in one place that each request passes, with a table of who may do what. A new address without an entry in
-it is refused. Each change of an account or key is in the server's log, with who did it, and never with a secret.
+it is refused. Each change of an account or key over the API is in the server's log, with who did it, and never with a
+secret. Changes by `localmason-admin` are not: they take a shell on the server.
 
 # Part 2: files from builds
 
