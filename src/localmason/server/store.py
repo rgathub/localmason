@@ -1,14 +1,17 @@
-"""Builds, kept in the database."""
+"""Builds, kept in the database.
+
+What a client asks for is always asked for a Caller, who sees only some of the builds. The other
+methods, which see all, are for the engine.
+"""
 
 import builtins
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from uuid import UUID
 
 from localmason.protocol import FINAL, BuildRequest, BuildView, State
-from localmason.server.accounts import Accounts
+from localmason.server.accounts import Accounts, Caller, Role
 from localmason.server.database import Database, utc
 
 # What may change while a build goes on. Its request is fixed, and only finish() records the end.
@@ -22,10 +25,38 @@ _UPDATABLE = frozenset(
 _FINAL_SQL = ", ".join(f"'{state}'" for state in sorted(FINAL))
 # position counts the queue from 1, the next build to run.
 _SELECT = """
-SELECT *, CASE WHEN state = 'queued' THEN
+SELECT *, (SELECT name FROM users WHERE users.id = builds.user_id) AS user,
+CASE WHEN state = 'queued' THEN
     (SELECT COUNT(*) FROM builds AS other WHERE other.state = 'queued' AND other.id <= builds.id)
 END AS position FROM builds
 """
+
+
+class NotAllowed(Exception):
+    """The caller may not send this build, or not any more. The message is for the client."""
+
+
+class RequestTaken(Exception):
+    """The request ID belongs to a build of another user."""
+
+
+def unknown_project(project: str) -> str:
+    """The same text for both, as it is nobody's business which projects there are."""
+    return f"there is no project {project!r} on this server, or you may not use it"
+
+
+def _seen_by(caller: Caller, *, own: bool = False) -> tuple[str, tuple]:
+    """The SQL condition, with its parameters, for the builds that a caller may see.
+
+    own leaves out those of other users, which a signed-in admin sees as well. The projects are
+    those of now, and not those of when the caller was made.
+    """
+    if caller.user_id is None or (caller.sees_all and not own):
+        return "TRUE", ()
+    if caller.projects is None:
+        return "user_id = ?", (caller.user_id,)
+    allowed = "SELECT project FROM user_projects WHERE user_projects.user_id = builds.user_id"
+    return f"user_id = ? AND project IN ({allowed})", (caller.user_id,)
 
 
 @dataclass(frozen=True)
@@ -65,12 +96,15 @@ class Store:
         self,
         request: BuildRequest,
         *,
-        client: str,
+        caller: Caller,
         config_version: str,
         commit: str | None,
         tree: str | None,
     ) -> tuple[BuildView, bool]:
-        """Queue a build. A repeated request_id returns the first build and False."""
+        """Queue a build. A repeated request_id returns the first build and False.
+
+        Raises NotAllowed and RequestTaken, as earlier() does.
+        """
         source = request.source
         values = {
             "request_id": str(request.request_id),
@@ -84,26 +118,57 @@ class Store:
             "tree": tree,
             "dirty": source.dirty if source.kind == "files" else False,
             "config_version": config_version,
-            "client": client,
+            "client": caller.client,
             "created_at": utc(datetime.now(UTC)),
         }
-        columns = ", ".join(f'"{name}"' for name in values)
-        marks = ", ".join("?" * len(values))
         with self.db.transaction():
-            added = self.db.execute(
-                f"INSERT INTO builds ({columns}) VALUES ({marks}) "
-                "ON CONFLICT (request_id) DO NOTHING",
-                tuple(values.values()),
+            # Uploads and GitHub take a while, in which the account may have changed.
+            caller = self._check_rights(request, caller)
+            if first := self._earlier(request, caller):
+                return first, False
+            values["user_id"] = caller.user_id
+            columns = ", ".join(f'"{name}"' for name in values)
+            marks = ", ".join("?" * len(values))
+            self.db.execute(
+                f"INSERT INTO builds ({columns}) VALUES ({marks})", tuple(values.values())
             )
-            [view] = self._views("WHERE request_id = ?", (values["request_id"],))
-        return view, added == 1
+            return self._earlier(request, caller), True
+
+    def earlier(self, request: BuildRequest, caller: Caller) -> BuildView | None:
+        """The build that was made for the same request_id, if there is one.
+
+        Raises NotAllowed if the caller may not send the request now, and RequestTaken if the
+        build is another user's.
+        """
+        with self.db.transaction():
+            return self._earlier(request, self._check_rights(request, caller))
+
+    def _check_rights(self, request: BuildRequest, caller: Caller) -> Caller:
+        """Return the caller as it is now."""
+        now = self.accounts.again(caller)
+        if now is None:
+            raise NotAllowed("the key or sign-in is no longer valid")
+        if not now.may_use(request.project):
+            raise NotAllowed(unknown_project(request.project))
+        return now
+
+    def _earlier(self, request: BuildRequest, caller: Caller) -> BuildView | None:
+        request_id = str(request.request_id)
+        rows = self.db.rows("SELECT id, user_id FROM builds WHERE request_id = ?", (request_id,))
+        if not rows:
+            return None
+        if rows[0]["user_id"] != caller.user_id:
+            raise RequestTaken
+        return self.get(rows[0]["id"])
 
     def get(self, build_id: int) -> BuildView | None:
         views = self._views("WHERE id = ?", (build_id,))
         return views[0] if views else None
 
-    def by_request_id(self, request_id: UUID) -> BuildView | None:
-        views = self._views("WHERE request_id = ?", (str(request_id),))
+    def visible(self, build_id: int, caller: Caller) -> BuildView | None:
+        """A build, unless the caller may not see it."""
+        seen, params = _seen_by(caller)
+        views = self._views(f"WHERE id = ? AND {seen}", (build_id, *params))
         return views[0] if views else None
 
     def request(self, build_id: int) -> dict:
@@ -117,20 +182,44 @@ class Store:
         return json.loads(rows[0]["request"])
 
     def list(
-        self, project: str | None = None, state: State | None = None, limit: int = 20
+        self,
+        caller: Caller,
+        project: str | None = None,
+        state: State | None = None,
+        limit: int = 20,
     ) -> builtins.list[BuildView]:
-        """Newest first."""
+        """Those that the caller may see, newest first."""
         filters = {"project": project, "state": state}
         wanted = {name: value for name, value in filters.items() if value is not None}
-        where = " AND ".join(f"{name} = ?" for name in wanted)
+        seen, params = _seen_by(caller)
+        where = " AND ".join([seen, *(f"{name} = ?" for name in wanted)])
         return self._views(
-            f"{'WHERE ' + where if where else ''} ORDER BY id DESC LIMIT ?",
-            (*wanted.values(), limit),
+            f"WHERE {where} ORDER BY id DESC LIMIT ?", (*params, *wanted.values(), limit)
         )
 
     def queued(self) -> builtins.list[BuildView]:
         """In the order received."""
         return self._views("WHERE state = 'queued' ORDER BY id")
+
+    def unwelcome(self) -> builtins.list[tuple[BuildView, str]]:
+        """Queued builds whose owner may not send them any more, and why, in the order received."""
+        reasons = {
+            row["id"]: (
+                f"the account {row['name']} is disabled"
+                if row["disabled"]
+                else f"{row['name']} may no longer use the project {row['project']}"
+            )
+            for row in self.db.rows(
+                "SELECT builds.id, project, name, disabled "
+                "FROM builds JOIN users ON users.id = builds.user_id "
+                "WHERE state = 'queued' AND (disabled OR (role != ? AND project NOT IN "
+                "(SELECT project FROM user_projects WHERE user_id = users.id)))",
+                (Role.ADMIN,),
+            )
+        }
+        if not reasons:
+            return []
+        return [(view, reasons[view.id]) for view in self.queued() if view.id in reasons]
 
     def active(self) -> builtins.list[BuildView]:
         """Preparing or running, in the order received."""
@@ -192,20 +281,28 @@ class Store:
         return changed == 1
 
     def find_pass(
-        self, project: str, tree: str, command: builtins.list[str], config_version: str
+        self,
+        caller: Caller,
+        project: str,
+        tree: str,
+        command: builtins.list[str],
+        config_version: str,
     ) -> BuildView | None:
-        """The newest passed build of exactly these files, command and configuration."""
+        """The caller's newest passed build of exactly these files, command and configuration."""
+        own, params = _seen_by(caller, own=True)
         views = self._views(
-            "WHERE state = 'passed' AND project = ? AND tree = ? AND command = ? "
+            f"WHERE {own} AND state = 'passed' AND project = ? AND tree = ? AND command = ? "
             "AND config_version = ? ORDER BY id DESC LIMIT 1",
-            (project, tree, json.dumps(command), config_version),
+            (*params, project, tree, json.dumps(command), config_version),
         )
         return views[0] if views else None
 
-    def tree_of_commit(self, commit: str) -> str | None:
-        """The tree of a commit, if a build has fetched it."""
+    def tree_of_commit(self, caller: Caller, commit: str) -> str | None:
+        """The tree of a commit, if a build of the caller has fetched it."""
+        own, params = _seen_by(caller, own=True)
         rows = self.db.rows(
-            'SELECT tree FROM builds WHERE "commit" = ? AND tree IS NOT NULL LIMIT 1', (commit,)
+            f'SELECT tree FROM builds WHERE {own} AND "commit" = ? AND tree IS NOT NULL LIMIT 1',
+            (*params, commit),
         )
         return rows[0]["tree"] if rows else None
 

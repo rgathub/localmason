@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 import old_database
 import pytest
-from test_store import add, at_once
+from test_store import add, at_once, caller_of
 
 from localmason.server import accounts as accounts_module
 from localmason.server import passwords
@@ -329,12 +329,13 @@ def test_a_key_works_while_the_disk_is_full(accounts, monkeypatch):
 
 def test_a_busy_database_holds_up_no_key(store, accounts, path):
     key = accounts.create_key("laptop")
+    caller = caller_of(store)
     with closing(sqlite3.connect(path, autocommit=True)) as other:
         other.execute("BEGIN IMMEDIATE")
         began, took = time.monotonic(), []
 
         def read():
-            store.list()
+            store.list(caller)
             took.append(time.monotonic() - began)
 
         reader = threading.Thread(target=read)
@@ -375,13 +376,14 @@ def test_giving_a_key_away(store, accounts, people):
     accounts.create_key("other", "anna")
     key = accounts.create_key("laptop", "anna")
     anna, bob = user_id(store, "anna"), user_id(store, "bob")
-    builds = [add(store, client=client) for client in ("laptop", "laptop", "other", "laptop")]
-    store.db.execute("UPDATE builds SET user_id = ?", (anna,))
+    builds = [
+        add(store, client=client, user="anna") for client in ("laptop", "laptop", "other", "laptop")
+    ]
     made = accounts.keys("anna")[1].created_at
     long_before = utc(made - timedelta(microseconds=1))  # with an earlier key of this name
     store.db.execute("UPDATE builds SET created_at = ? WHERE id = ?", (long_before, builds[0].id))
     store.db.execute("UPDATE builds SET created_at = ? WHERE id = ?", (utc(made), builds[1].id))
-    bobs = add(store, client="laptop")
+    bobs = add(store, client="laptop", user="anna")
     store.db.execute("UPDATE builds SET user_id = ? WHERE id = ?", (bob + 1, bobs.id))
 
     accounts.give_key(key_id(accounts, "laptop"), "bob")

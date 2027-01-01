@@ -36,8 +36,9 @@ from localmason.protocol import (
     State,
 )
 from localmason.server import app as app_module
+from localmason.server import passwords, workspace
 from localmason.server import uploads as uploads_module
-from localmason.server import workspace
+from localmason.server.accounts import Role
 from localmason.server.app import WebServer, create_app, listen, web_config
 from localmason.server.config import GIB, MIB
 from localmason.server.http import Limits
@@ -54,7 +55,7 @@ SIGN_IN = "lms_" + "x" * 43
 
 @pytest.fixture
 def server(tmp_path, monkeypatch):
-    """A running engine, and a key for its API."""
+    """A running engine."""
     if os.name != "nt" and os.geteuid() != 0:  # only root may give files away
         monkeypatch.setattr(workspace, "_give", lambda path: None)
     data = tmp_path / "data"
@@ -62,7 +63,6 @@ def server(tmp_path, monkeypatch):
     server = Server(data)
     server.limits(upload_limit=UPLOAD_LIMIT)
     server.start()
-    server.key = server.store.accounts.create_key("laptop")
     yield server
     server.close()
     for build_id in server.runner.labelled():  # ends the threads that were given up
@@ -398,7 +398,7 @@ def test_the_same_request_twice_is_one_build(server, tmp_path):
         else:
             options = form(changed, zipped(tmp_path))
         error_of(ask(server, "POST", BUILDS, **options), 409)
-    assert len(server.store.list()) == 2
+    assert len(server.store.list(server.caller)) == 2
     server.finished(1)
     server.finished(2)
     assert uploads(server) == []
@@ -415,7 +415,7 @@ def test_the_same_request_twice_is_one_build(server, tmp_path):
 def test_a_form_that_the_engine_refuses(server, tmp_path, request_, message):
     response = ask(server, "POST", BUILDS, **form(request_, zipped(tmp_path)))
     assert message in error_of(response, 422)
-    assert uploads(server) == [] and server.store.list() == []
+    assert uploads(server) == [] and server.store.list(server.caller) == []
 
 
 GITHUB = github_request().model_dump(mode="json")
@@ -444,7 +444,7 @@ FILES_SOURCE = files_request().model_dump(mode="json")["source"]
 def test_a_bad_request_is_refused(server, body, message):
     error = error_of(ask(server, "POST", BUILDS, json=body), 422)
     assert message in error and "secret-text" not in error and len(error) < 1100
-    assert server.store.list() == []
+    assert server.store.list(server.caller) == []
 
 
 @pytest.mark.parametrize(
@@ -490,7 +490,7 @@ def test_a_form_that_is_not_right(server, boundary, body):
     kind = "multipart/form-data" + (f"; boundary={boundary}" if boundary else "")
     headers = bearer(server.key) | {"Content-Type": kind}
     error_of(ask(server, "POST", BUILDS, content=body, headers=headers), 422)
-    assert uploads(server) == [] and server.store.list() == []
+    assert uploads(server) == [] and server.store.list(server.caller) == []
 
 
 @pytest.fixture
@@ -498,7 +498,7 @@ def broken_store(server, monkeypatch):
     def fail(*args):
         raise sqlite3.OperationalError("disk I/O error")
 
-    monkeypatch.setattr(server.store, "by_request_id", fail)
+    monkeypatch.setattr(server.store, "earlier", fail)
 
 
 def test_an_upload_is_deleted_if_the_store_fails(server, tmp_path, broken_store):
@@ -619,7 +619,7 @@ def test_a_zip_of_the_largest_size_is_taken_and_no_larger(server, web):
         response = web.http.post(BUILDS, **form(files_request(), os.urandom(size)))
         assert response.status_code == status, response.text
     assert "zip" in error_of(response, 413)
-    assert len(server.store.list()) == 1
+    assert len(server.store.list(server.caller)) == 1
 
 
 def test_a_client_that_sends_everything_first_gets_to_see_the_answer(server, web):
@@ -739,14 +739,14 @@ def test_two_uploads_at_once(server, web, tmp_path):
     until(lambda: web.http.post(BUILDS, **form(files_request(), b"zip")).status_code == 201)
     begun[1].close()
     until(lambda: uploads(server) == [])
-    assert len(server.store.list()) == 2
+    assert len(server.store.list(server.caller)) == 2
 
 
 def test_an_upload_that_stops_is_given_up(server):
     with serve(server, body_patience=0.1) as web:
         status, body = reply(web.upload(body=SOURCE))
     assert status == 408 and "error" in body
-    assert uploads(server) == [] and server.store.list() == []
+    assert uploads(server) == [] and server.store.list(server.caller) == []
 
 
 @pytest.mark.parametrize("free", [50 * GIB - 1, OSError("/data: input/output error")])
@@ -803,7 +803,7 @@ def test_the_list_has_50_builds_unless_asked_for_more(server, monkeypatch):
     asked = []
     monkeypatch.setattr(server.store, "list", lambda *args: asked.append(args) or [])
     ask(server, "GET", BUILDS)
-    assert asked == [(None, None, 50)]
+    assert asked == [(server.caller, None, None, 50)]
 
 
 @pytest.mark.parametrize(
@@ -919,6 +919,75 @@ def test_nothing_else_is_a_pass(server):
 )
 def test_a_question_for_a_pass_that_is_not_right(server, query):
     error_of(passes(server, **query), 422)
+
+
+# Users
+
+
+@pytest.fixture
+def people(server, monkeypatch):
+    """The keys of two users, and the sign-in of an admin."""
+    monkeypatch.setattr(passwords, "_N", 2)  # for quick hashes
+    server.project("other")
+    server.restart()
+    accounts = server.store.accounts
+    password = accounts.create_user("anna", Role.ADMIN)
+    accounts.create_user("bob", Role.USER, ["example"])
+    accounts.create_user("carl", Role.USER, ["example", "other"])
+    keys = {name: accounts.create_key("pc", name) for name in ("bob", "carl")}
+    return keys | {"anna": accounts.sign_in("anna", password, False)[0]}
+
+
+def test_builds_over_the_api_belong_to_users(server, people, tmp_path):
+    for name, key in people.items():
+        options = form(files_request(), zipped(tmp_path)) | {"headers": bearer(key)}
+        response = ask(server, "POST", BUILDS, **options)
+        assert (response.status_code, response.json()["user"]) == (201, name)
+        server.finished(response.json()["id"])
+
+    def ids(name):
+        return [view["id"] for view in ask_as(name, "GET", BUILDS).json()]
+
+    def ask_as(name, method, path):
+        return ask(server, method, path, headers=bearer(people[name]))
+
+    assert (ids("bob"), ids("carl"), ids("anna")) == ([1], [2], [3, 2, 1])
+    assert ask_as("anna", "GET", f"{BUILDS}/1").json()["user"] == "bob"
+    passed = f"/api/v1/passes?project=example&tree={TREE}&command=test"
+    assert [ask_as(name, "GET", passed).json()["id"] for name in people] == [1, 2, 3]
+
+
+def test_the_build_of_another_user_is_not_there(server, people):
+    server.runner.script(1, 1, block=True)
+    server.submit()  # which is the admin's
+    server.until_started(1)
+    bob = bearer(people["bob"])
+    for method, what in (("GET", ""), ("GET", "/logs"), ("POST", "/cancel")):
+        for build_id in (1, 9):
+            response = ask(server, method, f"{BUILDS}/{build_id}{what}", headers=bob)
+            assert error_of(response, 404) == f"there is no build {build_id}"
+    with serve(server) as web, web.follow(1, key=people["bob"]) as events:
+        with pytest.raises(ConnectionClosed) as end:
+            events.recv(PATIENCE)
+        assert end.value.rcvd.code == CLOSE_NO_BUILD
+    server.runner.release(1, 1)
+    assert server.finished(1).state == State.PASSED
+    for command in ("test", "other"):  # one that passed for the admin, and one for nobody
+        query = f"/api/v1/passes?project=example&tree={TREE}&command={command}"
+        assert "no build" in error_of(ask(server, "GET", query, headers=bob), 404)
+
+
+def test_a_project_that_may_not_be_used_over_the_api(server, people, tmp_path):
+    bob = bearer(people["bob"])
+    for project in ("other", "nope"):
+        text = f"there is no project '{project}' on this server, or you may not use it"
+        sent = files_request(project=project)
+        response = ask(server, "POST", BUILDS, **form(sent, zipped(tmp_path)), headers=bob)
+        assert error_of(response, 422) == text
+        query = f"/api/v1/passes?project={project}&tree={TREE}&command=test"
+        assert error_of(ask(server, "GET", query, headers=bob), 422) == text
+        assert ask(server, "GET", f"{BUILDS}?project={project}", headers=bob).json() == []
+    assert uploads(server) == []
 
 
 # Cancelling
@@ -1101,10 +1170,12 @@ def test_nothing_is_sent_while_nothing_changes(server, web, monkeypatch):
     server.submit()
     server.until_started(1)
     until(lambda: server.view(1).state == State.RUNNING)
-    looks, get = [], server.store.get
+    looks, visible = [], server.store.visible
     with web.follow(1) as events:
         assert json.loads(events.recv(PATIENCE))["build"]["state"] == "running"
-        monkeypatch.setattr(server.store, "get", lambda n: looks.append(n) or get(n))
+        monkeypatch.setattr(
+            server.store, "visible", lambda *args: looks.append(args) or visible(*args)
+        )
         until(lambda: len(looks) > 10)
         with pytest.raises(TimeoutError):
             events.recv(0)
@@ -1356,7 +1427,7 @@ def test_an_upload_does_not_go_on_while_the_server_stops(server, stoppable):
     stoppable.stop()
     assert reply(upload)[0] == 503
     stoppable.thread.join(PATIENCE)
-    assert uploads(server) == [] and server.store.list() == []
+    assert uploads(server) == [] and server.store.list(server.caller) == []
 
 
 def test_a_request_that_waits_for_github_is_given_up(server, stoppable, monkeypatch):

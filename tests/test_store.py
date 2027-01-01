@@ -7,7 +7,9 @@ from uuid import uuid4
 import pytest
 
 from localmason.protocol import FINAL, BuildRequest, State
-from localmason.server.store import InternalRow, Store
+from localmason.server import passwords
+from localmason.server.accounts import Caller, Role
+from localmason.server.store import InternalRow, NotAllowed, RequestTaken, Store
 
 
 @pytest.fixture
@@ -31,11 +33,31 @@ def request(project="example", command=("pytest",), request_id=None, source=None
     )
 
 
-def add(store, *, config_version="v1", commit=None, tree="t1", client="laptop", **fields):
-    view, _ = store.add(
-        request(**fields), client=client, config_version=config_version, commit=commit, tree=tree
+def caller_of(store, client="laptop", user=None):
+    """The caller with a key, which is made if there is none of that name."""
+    found = [k.id for k in store.accounts.keys() if (k.name, k.user) == (client, user)]
+    if not found:
+        return store.accounts.identify(store.accounts.create_key(client, user))
+    return store.accounts.again(Caller(client, ("key", found[0])))
+
+
+def submit(store, caller, sent, *, config_version="v1", commit=None, tree="t1"):
+    return store.add(sent, caller=caller, config_version=config_version, commit=commit, tree=tree)
+
+
+def add(
+    store, *, config_version="v1", commit=None, tree="t1", client="laptop", user=None, **fields
+):
+    caller = caller_of(store, client, user)
+    view, _ = submit(
+        store, caller, request(**fields), config_version=config_version, commit=commit, tree=tree
     )
     return view
+
+
+def listed(store, caller=None, **filters):
+    """The IDs in the list."""
+    return [build.id for build in store.list(caller or caller_of(store), **filters)]
 
 
 def at_once(*calls):
@@ -85,33 +107,28 @@ def test_unknown_build(store):
 
 def test_same_request_id_returns_the_same_build(store):
     request_id = uuid4()
-    first, new = store.add(
-        request(request_id=request_id), client="a", config_version="v1", commit=None, tree="t1"
-    )
-    second, newer = store.add(
+    first, new = submit(store, caller_of(store, "a"), request(request_id=request_id))
+    second, newer = submit(
+        store,
+        caller_of(store, "b"),
         request(request_id=request_id, project="other"),
-        client="b",
         config_version="v2",
-        commit=None,
         tree="t2",
     )
     assert (new, newer) == (True, False)
     assert second == first
-    assert store.list() == [first]
+    assert store.list(caller_of(store)) == [first]
 
 
 def test_same_request_id_at_once(path):
     stores = [Store(path) for _ in range(4)]
+    caller = caller_of(stores[0])
     for _ in range(10):
         repeated = request()
-
-        def submit(store, repeated=repeated):
-            return store.add(repeated, client="a", config_version="v1", commit=None, tree="t1")
-
-        results = at_once(*(lambda s=s: submit(s) for s in stores + stores))
+        results = at_once(*(lambda s=s, r=repeated: submit(s, caller, r) for s in stores + stores))
         assert sorted(new for _, new in results) == [False] * 7 + [True]
         assert len({view.id for view, _ in results}) == 1
-    assert len(stores[0].list()) == 10
+    assert len(listed(stores[0])) == 10
     for store in stores:
         store.close()
 
@@ -119,10 +136,10 @@ def test_same_request_id_at_once(path):
 def test_the_whole_request_is_kept(store):
     source = {"kind": "github", "repo": "owner/name", "ref": "main"}
     sent = request(command=["sh", "-c", "é"], source=source)
-    view, _ = store.add(sent, client="laptop", config_version="v1", commit="c1", tree=None)
-    assert store.by_request_id(sent.request_id) == view
+    view, _ = submit(store, caller_of(store), sent, commit="c1", tree=None)
+    assert store.earlier(sent, caller_of(store)) == view
     assert store.request(view.id) == sent.model_dump(mode="json")
-    assert store.by_request_id(uuid4()) is None
+    assert store.earlier(request(), caller_of(store)) is None
     with pytest.raises(KeyError):
         store.request(99)
 
@@ -152,7 +169,7 @@ def test_queue_positions(store):
     assert store.update(ids[0], state=State.PREPARING).position is None
     assert [(b.id, b.position) for b in store.queued()] == [(ids[1], 1), (ids[2], 2)]
     # A filtered or shortened list still counts the whole queue.
-    assert [(b.id, b.position) for b in store.list(limit=1)] == [(ids[2], 2)]
+    assert [(b.id, b.position) for b in store.list(caller_of(store), limit=1)] == [(ids[2], 2)]
 
 
 def test_active(store):
@@ -166,17 +183,17 @@ def test_active(store):
 def test_list_is_newest_first_and_filtered(store):
     ids = [add(store, project=p).id for p in ("a", "b", "a")]
     store.finish(ids[0], State.FAILED)
-    assert [b.id for b in store.list()] == ids[::-1]
-    assert [b.id for b in store.list(project="a")] == [ids[2], ids[0]]
-    assert [b.id for b in store.list(state=State.QUEUED)] == [ids[2], ids[1]]
-    assert [b.id for b in store.list(project="a", state=State.FAILED)] == [ids[0]]
-    assert [b.id for b in store.list(limit=2)] == [ids[2], ids[1]]
+    assert listed(store) == ids[::-1]
+    assert listed(store, project="a") == [ids[2], ids[0]]
+    assert listed(store, state=State.QUEUED) == [ids[2], ids[1]]
+    assert listed(store, project="a", state=State.FAILED) == [ids[0]]
+    assert listed(store, limit=2) == [ids[2], ids[1]]
 
 
 def test_list_shows_twenty_by_default(store):
     for _ in range(21):
         add(store)
-    assert len(store.list()) == 20
+    assert len(listed(store)) == 20
 
 
 def test_update(store):
@@ -310,7 +327,9 @@ def passed(store, **fields):
 def test_find_pass_returns_the_newest_pass(store):
     passed(store, command=["pytest", "-q"])
     newest = passed(store, command=["pytest", "-q"])
-    assert store.find_pass("example", "t1", ["pytest", "-q"], "v1") == store.get(newest)
+    assert store.find_pass(caller_of(store), "example", "t1", ["pytest", "-q"], "v1") == store.get(
+        newest
+    )
 
 
 @pytest.mark.parametrize(
@@ -326,7 +345,7 @@ def test_find_pass_returns_the_newest_pass(store):
 )
 def test_find_pass_wants_an_exact_match(store, project, tree, command, version):
     passed(store, command=["pytest", "-q"])
-    assert store.find_pass(project, tree, command, version) is None
+    assert store.find_pass(caller_of(store), project, tree, command, version) is None
 
 
 @pytest.mark.parametrize("state", sorted(set(State) - {State.PASSED}))
@@ -336,7 +355,7 @@ def test_find_pass_ignores_builds_that_did_not_pass(store, state):
         store.finish(build_id, state)
     else:
         store.update(build_id, state=state)
-    assert store.find_pass("example", "t1", ["pytest"], "v1") is None
+    assert store.find_pass(caller_of(store), "example", "t1", ["pytest"], "v1") is None
 
 
 def set_finished_at(path, build_id, when):
@@ -357,9 +376,9 @@ def test_delete_older_than(store, path):
     store.update(unfinished.id, state=State.RUNNING, started_at=now - timedelta(days=40))
     cutoff = (now - timedelta(days=30)).astimezone(timezone(timedelta(hours=-5)))
     assert store.delete_older_than(cutoff) == [old.id]
-    assert [b.id for b in store.list()] == [unfinished.id, recent.id]
+    assert listed(store) == [unfinished.id, recent.id]
     assert store.delete_older_than(now + timedelta(days=1)) == [recent.id]
-    assert [b.id for b in store.list()] == [unfinished.id]
+    assert listed(store) == [unfinished.id]
 
 
 def test_ids_are_not_reused(store):
@@ -372,14 +391,14 @@ def test_data_survives_reopening(path):
     store = Store(path)
     view = add(store)
     store.update(view.id, step_index=2)
-    key = store.accounts.create_key("laptop")
+    key = store.accounts.create_key("desktop")
     view = store.get(view.id)
     store.close()
 
     reopened = Store(path)
     assert reopened.get(view.id) == view
     assert reopened.internal(view.id).step_index == 2
-    assert reopened.accounts.identify(key).client == "laptop"
+    assert reopened.accounts.identify(key).client == "desktop"
     reopened.close()
 
 
@@ -387,3 +406,191 @@ def test_database_uses_wal(store, path):
     other = sqlite3.connect(path)
     assert other.execute("PRAGMA journal_mode").fetchone() == ("wal",)
     other.close()
+
+
+# Users
+
+
+@pytest.fixture
+def people(store, monkeypatch):
+    """The callers with the keys of an admin, anna, and of two users, and with Anna's sign-in."""
+    monkeypatch.setattr(passwords, "_N", 2)  # for quick hashes
+    accounts = store.accounts
+    password = accounts.create_user("anna", Role.ADMIN)
+    accounts.create_user("bob", Role.USER, ["example"])
+    accounts.create_user("carl", Role.USER, ["example", "other"])
+    callers = {name: caller_of(store, user=name) for name in ("anna", "bob", "carl")}
+    _, callers["page"] = accounts.sign_in("anna", password, False)
+    return callers
+
+
+def test_a_build_has_its_owners_name(store, people):
+    assert add(store, user="bob").user == "bob"
+    assert submit(store, people["page"], request())[0].user == "anna"
+
+
+def test_a_build_without_users_has_no_owner(store):
+    assert add(store).user is None
+
+
+def test_who_sees_a_build(store, people):
+    builds = {name: submit(store, people[name], request())[0].id for name in people}
+    seen = {
+        "anna": [builds["page"], builds["anna"]],  # a key does not see all, also an admin's
+        "bob": [builds["bob"]],
+        "carl": [builds["carl"]],
+        "page": sorted(builds.values(), reverse=True),
+    }
+    for name, caller in people.items():
+        assert listed(store, caller) == seen[name]
+        found = [store.visible(build_id, caller) for build_id in builds.values()]
+        assert sorted((view.id for view in found if view), reverse=True) == seen[name]
+        assert store.visible(99, caller) is None
+
+
+def test_the_builds_of_a_project_that_is_taken_away_are_hidden(store, people):
+    """Also from a caller that was made before."""
+    carl = people["carl"]
+    example, other = (submit(store, carl, request(project=p))[0].id for p in ("example", "other"))
+    store.accounts.change_user("carl", projects=["example"])
+    for caller in (carl, store.accounts.again(carl)):
+        assert listed(store, caller) == [example]
+        assert listed(store, caller, project="other") == []
+        assert store.visible(other, caller) is None
+    assert listed(store, people["page"]) == [other, example]
+    store.accounts.change_user("carl", projects=["example", "other"])
+    assert listed(store, carl) == [other, example]
+    assert store.visible(other, carl).project == "other"
+
+
+def test_the_list_is_cut_after_hiding(store, people):
+    bobs = [add(store, user="bob").id for _ in range(3)]
+    for _ in range(3):
+        add(store, user="carl")
+    assert listed(store, people["bob"], limit=2) == [bobs[2], bobs[1]]
+    store.finish(bobs[0], State.PASSED)
+    assert listed(store, people["bob"], state=State.PASSED) == [bobs[0]]
+
+
+def test_the_position_counts_the_builds_of_others(store, people):
+    for user in ("carl", "bob", "anna"):
+        add(store, user=user)
+    bobs = add(store, user="bob")
+    assert bobs.position == 4
+    assert [view.position for view in store.list(people["bob"])] == [4, 2]
+    assert store.visible(bobs.id, people["bob"]).position == 4
+
+
+def wanted(store, caller, project="example"):
+    return store.find_pass(caller, project, "t1", ["pytest"], "v1")
+
+
+def test_a_pass_of_another_user_does_not_count(store, people):
+    carls = passed(store, user="carl", commit="c1")
+    for name in ("anna", "bob", "page"):
+        assert wanted(store, people[name]) is None
+        assert store.tree_of_commit(people[name], "c1") is None
+    assert wanted(store, people["carl"]).id == carls
+    assert store.tree_of_commit(people["carl"], "c1") == "t1"
+    annas = passed(store, user="anna")
+    assert wanted(store, people["anna"]).id == wanted(store, people["page"]).id == annas
+
+
+def test_a_pass_of_a_project_that_is_taken_away_does_not_count(store, people):
+    carl = people["carl"]
+    passed(store, user="carl", project="other", commit="c1")
+    assert wanted(store, carl, "other") and store.tree_of_commit(carl, "c1")
+    store.accounts.change_user("carl", projects=["example"])
+    assert wanted(store, carl, "other") is None and store.tree_of_commit(carl, "c1") is None
+
+
+def test_an_old_key_finds_the_passes_of_all(store):
+    build_id = passed(store, client="desktop", commit="c1")
+    laptop = caller_of(store)
+    assert laptop.user is None
+    assert wanted(store, laptop).id == build_id and store.tree_of_commit(laptop, "c1") == "t1"
+    assert listed(store, laptop) == [build_id] and store.visible(build_id, laptop)
+
+
+@pytest.mark.parametrize("change", ["project", "account", "key", "sign-in"])
+def test_add_looks_at_the_rights_again(store, people, change):
+    caller, accounts = people["carl"], store.accounts
+    if change == "project":
+        accounts.change_user("carl", projects=["other"])
+        message = "there is no project 'example' on this server, or you may not use it"
+    else:
+        message = "the key or sign-in is no longer valid"
+        if change == "account":
+            accounts.change_user("carl", disabled=True)
+        elif change == "key":
+            accounts.revoke_key(caller.credential[1])
+        else:
+            caller = people["page"]
+            accounts.sign_out(caller)
+    sent = request()
+    for call in (lambda: submit(store, caller, sent), lambda: store.earlier(sent, caller)):
+        with pytest.raises(NotAllowed) as refusal:
+            call()
+        assert str(refusal.value) == message
+    assert store.queued() == []
+
+
+def test_a_project_that_was_allowed_meanwhile_is_taken(store, people):
+    sent = request(project="other")
+    with pytest.raises(NotAllowed, match="'other'"):
+        submit(store, people["bob"], sent)
+    store.accounts.change_user("bob", projects=["other"])
+    assert submit(store, people["bob"], sent)[1]
+
+
+def test_a_build_sent_while_the_first_admin_is_made_gets_an_owner(store):
+    caller = caller_of(store)
+    store.accounts.create_user("anna", Role.ADMIN)
+    sent = request()
+    view, _ = submit(store, caller, sent)
+    assert caller.user is None and view.user == "anna"
+    assert submit(store, caller, sent) == (view, False)
+    assert store.earlier(sent, caller) == view
+    assert listed(store, caller_of(store, user="anna")) == [view.id]
+
+
+def test_a_request_id_of_another_user_is_taken(store, people):
+    sent = request()
+    view, _ = submit(store, people["bob"], sent)
+    for name in ("carl", "anna", "page"):  # also one who sees the build
+        for call in (submit, lambda store, caller, sent: store.earlier(sent, caller)):
+            with pytest.raises(RequestTaken):
+                call(store, people[name], sent)
+    other_key = caller_of(store, "desktop", "bob")
+    assert submit(store, other_key, sent) == (view, False)
+
+
+def test_unwelcome_builds(store, people):
+    accounts = store.accounts
+    bobs = [add(store, user="bob") for _ in range(2)]
+    add(store, user="carl")
+    carls = add(store, user="carl", project="other")
+    running = add(store, user="carl", project="other")
+    store.update(running.id, state=State.RUNNING)
+    store.finish(add(store, user="bob").id, State.PASSED)
+    add(store, user="anna", project="other")
+    assert store.unwelcome() == []
+    accounts.change_user("carl", projects=["example"])
+    accounts.change_user("bob", disabled=True, projects=[])
+    assert [(view.id, why) for view, why in store.unwelcome()] == [
+        (bobs[0].id, "the account bob is disabled"),
+        (bobs[1].id, "the account bob is disabled"),
+        (carls.id, "carl may no longer use the project other"),
+    ]
+    assert store.unwelcome()[2][0] == store.get(carls.id)
+    accounts.change_user("carl", role=Role.ADMIN)
+    accounts.change_user("bob", disabled=False, projects=["example"])
+    assert store.unwelcome() == []
+    accounts.create_user("dora", Role.ADMIN)
+    accounts.change_user("anna", disabled=True)
+    assert [why for _, why in store.unwelcome()] == ["the account anna is disabled"]
+
+
+def test_builds_without_an_owner_are_welcome(store):
+    add(store)
+    assert store.unwelcome() == []

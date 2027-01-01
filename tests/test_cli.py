@@ -481,7 +481,7 @@ def test_wrong_usage(client, server, args, words):
     assert (code, out) == (123, "")
     line = last(err)
     assert line.startswith("localmason: ") and words in line
-    assert server.store.list() == []
+    assert server.store.list(server.caller) == []
 
 
 @pytest.mark.parametrize(
@@ -676,7 +676,7 @@ def test_a_submission_is_repeated_and_builds_once(client, server, relay, repo, t
     args = ("run", *GITHUB[:2], "--files", str(repo), "--", "test") if files else RUN
     code, out, err = client(*args)
     assert code == 0 and last(out) == "Build 1 passed"
-    assert between.count("POST") == 3 and len(server.store.list()) == 1
+    assert between.count("POST") == 3 and len(server.store.list(server.caller)) == 1
     assert err.count("Trying again") == 1
 
 
@@ -760,7 +760,7 @@ def test_a_busy_server_is_given_more_time(client, relay):
 def test_a_submission_that_the_server_had_no_room_for_was_not_queued(client, server, repo):
     server.free = 0
     code, out, err = client(*files_run(repo))
-    assert (code, out) == (120, "") and server.store.list() == []
+    assert (code, out) == (120, "") and server.store.list(server.caller) == []
     assert LOW_DISK in last(err) and last(err).endswith("The build was not queued")
 
 
@@ -1294,7 +1294,7 @@ def test_ctrl_c_while_the_files_are_collected(web, server, repo, tmp_path):
     code, out, err, took = client.interrupt()
     assert (code, out) == (130, "") and took < 3, err
     assert "before a build was sent" in err and "Traceback" not in err
-    assert server.store.list() == []
+    assert server.store.list(server.caller) == []
 
 
 @pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])

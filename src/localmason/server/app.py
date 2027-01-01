@@ -39,6 +39,7 @@ from localmason.protocol import (
     LogChunk,
     State,
 )
+from localmason.server.accounts import Caller
 from localmason.server.admin import DEFAULT_CONFIG
 from localmason.server.config import Config, ConfigError, check_own_limits, load_config
 from localmason.server.database import DATABASE_NAME
@@ -55,7 +56,7 @@ from localmason.server.http import (
     explain,
 )
 from localmason.server.runner import DockerRunner
-from localmason.server.store import Store
+from localmason.server.store import Store, unknown_project
 from localmason.server.uploads import FRAMING, Submissions
 
 CONNECTIONS = 500  # at once, so that they cannot use up the server's memory and open files
@@ -107,23 +108,25 @@ class DockerHealth:
 
 
 class Reader:
-    """What the store and the logs say about builds. Its methods block."""
+    """What the store and the logs tell a caller about builds. Its methods block."""
 
     def __init__(self, config: Config, store: Store, engine: Engine):
         self._config = config
         self._store = store
         self._engine = engine
 
-    def detail(self, build_id: int) -> BuildDetail | None:
-        view = self._store.get(build_id)
+    def detail(self, caller: Caller, build_id: int) -> BuildDetail | None:
+        view = self._store.visible(build_id, caller)
         if view is None:
             return None
         return BuildDetail(**view.model_dump(), tail=self._engine.log(build_id).tail(30))
 
-    def look(self, build_id: int, offset: int, limit: int) -> tuple[BuildView, LogChunk] | None:
+    def look(
+        self, caller: Caller, build_id: int, offset: int, limit: int
+    ) -> tuple[BuildView, LogChunk] | None:
         """A build, and its log from an offset on."""
         # The build comes first: if it has ended, its log is whole.
-        view = self._store.get(build_id)
+        view = self._store.visible(build_id, caller)
         if view is None:
             return None
         log = self._engine.log(build_id)
@@ -135,14 +138,14 @@ class Reader:
         return view, LogChunk(offset=offset, next_offset=after, text=text, complete=complete)
 
     def find_pass(
-        self, project: str, tree: str | None, commit: str | None, command: list[str]
+        self, caller: Caller, project: str, tree: str | None, commit: str | None, command: list[str]
     ) -> BuildView | None:
         settings = self._config.projects.get(project)
-        if settings is None:
-            raise RequestError(f"there is no project {project!r} on this server")
+        if settings is None or not caller.may_use(project):
+            raise RequestError(unknown_project(project))
         # By its tree, so that a pass of the same files counts however they were sent.
-        tree = tree or self._store.tree_of_commit(commit)
-        return tree and self._store.find_pass(project, tree, command, settings.version)
+        tree = tree or self._store.tree_of_commit(caller, commit)
+        return tree and self._store.find_pass(caller, project, tree, command, settings.version)
 
 
 # Following
@@ -213,10 +216,11 @@ class Follower:
         Closes the connection itself, so that the long wait for a slow client still ends when
         the key is revoked, the client is gone or the server stops.
         """
+        caller = self._websocket.state.caller
         sent = None
         while True:
             found = await self._threads.run(
-                self._reader.look, self._build_id, self._offset, self._limits.event_chunk
+                self._reader.look, caller, self._build_id, self._offset, self._limits.event_chunk
             )
             if found is None:
                 return await self._close(CLOSE_NO_BUILD, FINISH_CLOSE_PATIENCE)
@@ -319,26 +323,30 @@ def create_app(
 
     @app.get(BUILDS)
     async def list_builds(
+        request: Request,
         project: str | None = None,
         state: State | None = None,
         limit: Annotated[int, Query(ge=1, le=200)] = 50,
     ) -> list[BuildView]:
-        return await threads.run(store.list, project, state, limit)
+        return await threads.run(store.list, request.state.caller, project, state, limit)
 
     @app.get(BUILDS + "/{build_id}")
-    async def get_build(build_id: BuildId) -> BuildDetail:
-        return found(await threads.run(reader.detail, build_id), build_id)
+    async def get_build(request: Request, build_id: BuildId) -> BuildDetail:
+        detail = await threads.run(reader.detail, request.state.caller, build_id)
+        return found(detail, build_id)
 
     @app.get(BUILDS + "/{build_id}/logs")
-    async def get_log(build_id: BuildId, offset: Offset = 0) -> LogChunk:
-        look = await threads.run(reader.look, build_id, offset, limits.log_chunk)
+    async def get_log(request: Request, build_id: BuildId, offset: Offset = 0) -> LogChunk:
+        look = await threads.run(
+            reader.look, request.state.caller, build_id, offset, limits.log_chunk
+        )
         return found(look, build_id)[1]
 
     @app.post(BUILDS + "/{build_id}/cancel")
-    async def cancel(build_id: BuildId) -> BuildView:
+    async def cancel(request: Request, build_id: BuildId) -> BuildView:
         def try_to() -> BuildView | None:
             with suppress(KeyError):
-                return engine.cancel(build_id)
+                return engine.cancel(build_id, request.state.caller)
 
         return found(await threads.run(try_to), build_id)
 
@@ -357,6 +365,7 @@ def create_app(
 
     @app.get(API + "/passes")
     async def get_pass(
+        request: Request,
         project: str,
         command: Annotated[list[str], Query(min_length=1, max_length=COMMAND_ARGUMENTS)],
         tree: ObjectId = None,
@@ -364,7 +373,9 @@ def create_app(
     ) -> BuildView:
         if (tree is None) == (commit is None):
             raise HTTPException(422, "give either a tree or a commit")
-        view = await threads.run(reader.find_pass, project, tree, commit, command)
+        view = await threads.run(
+            reader.find_pass, request.state.caller, project, tree, commit, command
+        )
         if view is None:
             raise HTTPException(404, "no build of these files passed with this command")
         return view

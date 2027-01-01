@@ -11,6 +11,7 @@ from localmason.protocol import (
     COMMAND_BYTES,
     FINAL,
     BuildRequest,
+    BuildView,
     FilesSource,
     GitHubSource,
     LogChunk,
@@ -85,6 +86,17 @@ def test_what_is_not_known_in_a_request_is_refused(whole):
 def test_what_is_not_known_in_an_answer_is_ignored():
     chunk = {"offset": 0, "next_offset": 1, "text": "x", "complete": True}
     assert LogChunk.model_validate(chunk | {"new": 1}).model_dump() == chunk
+
+
+def test_an_older_server_does_not_say_whose_a_build_is():
+    fields = dict.fromkeys(BuildView.model_fields) | {
+        "id": 1, "project": "example", "command": ["true"], "state": "queued",
+        "source_kind": "files", "dirty": False, "config_version": "v", "client": "laptop",
+        "created_at": "2027-01-01T00:00:00Z", "log_size": 0, "log_cut": False,
+    }  # fmt: skip
+    del fields["user"]
+    assert BuildView.model_validate(fields).user is None
+    assert BuildView.model_validate(fields | {"user": "anna"}).user == "anna"
 
 
 def test_the_size_of_a_command():

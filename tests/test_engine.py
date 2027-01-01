@@ -4,6 +4,7 @@ import random
 import threading
 import time
 from collections import Counter
+from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
@@ -11,11 +12,13 @@ from uuid import UUID, uuid4
 import pytest
 from fakes import FakeGitHub, FakeRunner
 from test_runner import PROJECT, config
+from test_store import caller_of
 
 from localmason import source
 from localmason.protocol import COMMAND_BYTES, FINAL, BuildRequest, State
 from localmason.server import engine as engine_module
-from localmason.server import workspace
+from localmason.server import passwords, workspace
+from localmason.server.accounts import Role
 from localmason.server.config import GIB, MIB
 from localmason.server.engine import ConflictError, Engine, RequestError, Timing
 from localmason.server.runner import RunnerError
@@ -58,7 +61,7 @@ class Server:
             config(), data_dir=data, host_data_dir="/mnt/pool/localmason", projects={}
         )
         self.project()
-        self.store = self.engine = None
+        self.store = self.engine = self.key = self.caller = None
 
     def free_disk(self):
         if isinstance(self.free, Exception):
@@ -83,6 +86,9 @@ class Server:
 
     def start(self):
         self.store = Store(self.data / "localmason.db")
+        if self.key is None:
+            self.key = self.store.accounts.create_key("laptop")
+            self.caller = self.store.accounts.identify(self.key)
         self.runner.clock = lambda: self.now
         self.engine = Engine(
             self.config,
@@ -121,10 +127,10 @@ class Server:
 
     def submit(self, project="example", command=("test",), tree=TREE, upload=None):
         request = files_request(project=project, command=command, tree=tree)
-        return self.engine.submit(request, "laptop", upload or self.zip())[0].id
+        return self.engine.submit(request, self.caller, upload or self.zip())[0].id
 
     def submit_github(self, **fields):
-        return self.engine.submit(github_request(**fields), "laptop", None)[0].id
+        return self.engine.submit(github_request(**fields), self.caller, None)[0].id
 
     def view(self, build_id):
         return self.store.get(build_id)
@@ -320,7 +326,7 @@ def test_a_build_that_waits_for_disk_can_be_cancelled(server):
     server.free = 0
     server.submit()
     server.until_waiting(1, LOW_DISK)
-    view = server.engine.cancel(1)
+    view = server.engine.cancel(1, server.caller)
     assert view.state == State.CANCELLED and view.waiting_reason is None
     assert server.files_left() == []
 
@@ -408,7 +414,7 @@ def test_a_submitted_build(server):
     upload = server.zip()
     server.free = 0
     request = files_request(command=("a", "b c"))
-    view, is_new = server.engine.submit(request, "laptop", upload)
+    view, is_new = server.engine.submit(request, server.caller, upload)
     assert is_new
     assert (view.id, view.state, view.position) == (1, State.QUEUED, 1)
     assert (view.command, view.client, view.tree) == (["a", "b c"], "laptop", TREE)
@@ -435,16 +441,16 @@ def test_a_github_ref_is_resolved_once_at_submission(server):
 
 def test_the_same_request_twice_is_one_build(server):
     request, github = files_request(), github_request()
-    first, _ = server.engine.submit(request, "laptop", server.zip())
-    by_ref, _ = server.engine.submit(github, "laptop", None)
+    first, _ = server.engine.submit(request, server.caller, server.zip())
+    by_ref, _ = server.engine.submit(github, server.caller, None)
     server.finished(1)
     again = server.zip()
-    view, is_new = server.engine.submit(request, "laptop", again)
+    view, is_new = server.engine.submit(request, server.caller, again)
     assert (view.id, is_new) == (first.id, False)
     assert not again.exists()
     server.github.failure = "GitHub could not be reached"  # it is not asked again
-    assert server.engine.submit(github, "laptop", None)[0].id == by_ref.id
-    assert len(server.store.list()) == 2
+    assert server.engine.submit(github, server.caller, None)[0].id == by_ref.id
+    assert len(server.store.list(server.caller)) == 2
 
 
 @pytest.mark.parametrize(
@@ -459,18 +465,18 @@ def test_the_same_request_twice_is_one_build(server):
 )
 def test_a_request_id_used_for_something_else_is_a_conflict(server, different):
     request = files_request()
-    server.engine.submit(request, "laptop", server.zip())
+    server.engine.submit(request, server.caller, server.zip())
     upload = server.zip()
     with pytest.raises(ConflictError):
-        server.engine.submit(files_request(request.request_id, **different), "laptop", upload)
+        server.engine.submit(files_request(request.request_id, **different), server.caller, upload)
     assert not upload.exists()
 
 
 def test_a_request_id_used_for_another_ref_is_a_conflict(server):
     request = github_request(ref="main")
-    server.engine.submit(request, "laptop", None)
+    server.engine.submit(request, server.caller, None)
     with pytest.raises(ConflictError):  # though it is the same commit
-        server.engine.submit(github_request(request.request_id, ref="v1"), "laptop", None)
+        server.engine.submit(github_request(request.request_id, ref="v1"), server.caller, None)
     assert len(server.github.resolved) == 1
 
 
@@ -481,7 +487,7 @@ def test_the_same_request_at_once_is_one_build(server):
 
     def submit(upload):
         barrier.wait(PATIENCE)
-        view, is_new = server.engine.submit(request, "laptop", upload)
+        view, is_new = server.engine.submit(request, server.caller, upload)
         ids.append((view.id, is_new))
 
     threads = [threading.Thread(target=submit, args=(upload,)) for upload in uploads]
@@ -506,8 +512,8 @@ def test_the_same_request_at_once_is_one_build(server):
 def test_a_bad_request_is_refused(server, fields, message):
     upload = server.zip()
     with pytest.raises(RequestError, match=message):
-        server.engine.submit(files_request(**fields), "laptop", upload)
-    assert not upload.exists() and server.store.list() == []
+        server.engine.submit(files_request(**fields), server.caller, upload)
+    assert not upload.exists() and server.store.list(server.caller) == []
 
 
 def test_a_repository_that_is_not_the_projects_is_refused(idle):
@@ -522,10 +528,10 @@ def test_a_repository_that_is_not_the_projects_is_refused(idle):
 
 def test_files_and_upload_belong_together(server):
     with pytest.raises(RequestError):
-        server.engine.submit(files_request(), "laptop", None)
+        server.engine.submit(files_request(), server.caller, None)
     upload = server.zip()
     with pytest.raises(RequestError):
-        server.engine.submit(github_request(), "laptop", upload)
+        server.engine.submit(github_request(), server.caller, upload)
     assert not upload.exists()
 
 
@@ -533,7 +539,7 @@ def test_a_ref_that_is_not_there_is_refused(server):
     server.github.failure = "owner/name@main was not found on GitHub: push it first"
     with pytest.raises(RequestError, match="push it first"):
         server.submit_github()
-    assert server.store.list() == []
+    assert server.store.list(server.caller) == []
 
 
 def test_an_upload_is_deleted_if_the_build_cannot_be_stored(server, monkeypatch):
@@ -544,6 +550,190 @@ def test_an_upload_is_deleted_if_the_build_cannot_be_stored(server, monkeypatch)
     with pytest.raises(OSError, match="disk trouble"):
         server.submit()
     assert server.files_left() == []
+
+
+# Users
+
+
+@pytest.fixture
+def people(idle, monkeypatch):
+    """The callers with the keys of an admin, anna, and of two users, on a server that runs."""
+    monkeypatch.setattr(passwords, "_N", 2)  # for quick hashes
+    idle.project("other")
+    idle.start()
+    accounts = idle.store.accounts
+    accounts.create_user("anna", Role.ADMIN)
+    accounts.create_user("bob", Role.USER, ["example"])
+    accounts.create_user("carl", Role.USER, ["example", "other"])
+    return {name: caller_of(idle.store, user=name) for name in ("anna", "bob", "carl")}
+
+
+def admin_command(server):
+    """The accounts as localmason-admin has them open, which is another process."""
+    return closing(Store(server.data / "localmason.db"))
+
+
+def refusal(server, error, caller, request, upload=None):
+    with pytest.raises(error) as refused:
+        server.engine.submit(request, caller, upload)
+    return str(refused.value)
+
+
+def test_a_project_that_may_not_be_used_is_as_an_unknown_one(idle, people):
+    for name, project in (("bob", "other"), ("bob", "nope"), ("anna", "nope")):
+        upload = idle.zip()
+        text = refusal(idle, RequestError, people[name], files_request(project=project), upload)
+        assert text == f"there is no project '{project}' on this server, or you may not use it"
+        assert idle.files_left() == []
+    assert refusal(idle, RequestError, people["bob"], github_request(project="other"))
+    assert idle.github.resolved == []
+    assert idle.store.queued() == []
+
+
+@pytest.mark.parametrize("change", ["disabled", "revoked", "project"])
+def test_disabled_while_github_answers(idle, people, monkeypatch, change):
+    bob, resolve = people["bob"], idle.github.resolve
+
+    def slow(*args):
+        with admin_command(idle) as store:
+            if change == "disabled":
+                store.accounts.change_user("bob", disabled=True)
+            elif change == "revoked":
+                store.accounts.revoke_key(bob.credential[1])
+            else:
+                store.accounts.change_user("bob", projects=[])
+        return resolve(*args)
+
+    monkeypatch.setattr(idle.github, "resolve", slow)
+    text = refusal(idle, RequestError, bob, github_request())
+    assert text == (
+        "there is no project 'example' on this server, or you may not use it"
+        if change == "project"
+        else "the key or sign-in is no longer valid"
+    )
+    assert idle.github.resolved and idle.store.db.rows("SELECT * FROM builds") == []
+
+
+def test_a_request_id_of_another_users_build_is_a_conflict(idle, people):
+    idle.free = 0
+    sent = files_request()
+    idle.engine.submit(sent, people["carl"], idle.zip())
+    different = files_request(sent.request_id, command=("different",))
+    own = refusal(idle, ConflictError, people["carl"], different, idle.zip())
+    for request in (sent, different):
+        for name in ("bob", "anna"):
+            assert refusal(idle, ConflictError, people[name], request, idle.zip()) == own
+    assert own == f"request {sent.request_id} was already used for another build"
+    assert idle.files_left() == [f"build-{sent.request_id}.zip"]
+    idle.free = 100 * GIB
+    assert idle.finished(1).state == State.PASSED
+
+
+def test_the_same_request_after_the_projects_settings_changed(idle, people):
+    sent = files_request(project="other")
+    first, _ = idle.engine.submit(sent, people["carl"], idle.zip())
+    idle.finished(first.id)
+    idle.project("other", version="v2")
+    idle.restart()
+    view, is_new = idle.engine.submit(sent, people["carl"], idle.zip())
+    assert (view.id, view.user, view.config_version, is_new) == (first.id, "carl", "v", False)
+    idle.store.accounts.change_user("carl", projects=["example"])  # which hides the build
+    assert "may not use" in refusal(idle, RequestError, people["carl"], sent, idle.zip())
+    assert idle.files_left() == []
+
+
+def test_the_admin_command_disables_an_account(idle, people):
+    idle.runner.script(1, 1, block=True)
+    idle.engine.submit(files_request(), people["bob"], idle.zip())
+    idle.until_started(1)
+    idle.free = 0
+    idle.engine.submit(files_request(), people["bob"], idle.zip())
+    idle.engine.submit(files_request(), people["carl"], idle.zip())
+    idle.until_waiting(2, LOW_DISK)
+    idle.until_waiting(3, LOW_DISK)
+    with admin_command(idle) as store:
+        store.accounts.change_user("bob", disabled=True)
+    assert idle.result(2) == (State.CANCELLED, None, "the account bob is disabled")
+    idle.free = 100 * GIB
+    assert idle.finished(3).state == State.PASSED
+    idle.runner.release(1, 1)
+    assert idle.result(1) == (State.PASSED, 0, None)
+    assert idle.started(2) == [] and idle.files_left() == []
+
+
+@pytest.mark.parametrize("free", [0, OSError("disk trouble"), None])
+def test_the_admin_command_takes_a_project_away(idle, people, free):
+    """Also while nothing could start: for want of disk space, or as other builds run."""
+    for build_id in (1, 2):
+        idle.runner.script(build_id, 1, block=True)
+        idle.engine.submit(files_request(project="other"), people["carl"], idle.zip())
+        idle.until_started(build_id)
+    if free is not None:
+        idle.free = free
+    idle.engine.submit(files_request(project="other"), people["carl"], idle.zip())
+    idle.engine.submit(files_request(), people["carl"], idle.zip())
+    until(lambda: idle.view(4).waiting_reason)
+    with admin_command(idle) as store:
+        store.accounts.change_user("carl", projects=["example"])
+    reason = "carl may no longer use the project other"
+    assert idle.result(3) == (State.CANCELLED, None, reason)
+    assert idle.view(4).state == State.QUEUED
+    # Those of the builds that are not over stay.
+    until(lambda: len(list((idle.data / "uploads").iterdir())) == 3)
+    for build_id in (1, 2):
+        idle.runner.release(build_id, 1)
+        assert idle.result(build_id) == (State.PASSED, 0, None)
+    assert idle.started(3) == []
+
+
+def test_looking_again_at_once(idle, monkeypatch):
+    monkeypatch.setattr(passwords, "_N", 2)
+    idle.timing = replace(FAST, poll=NEVER_AGAIN, cache=NEVER_AGAIN, sweep=NEVER_AGAIN)
+    idle.free = 0
+    idle.start()
+    accounts = idle.store.accounts
+    for name in ("anna", "carol"):
+        accounts.create_user(name, Role.ADMIN)
+    idle.submit()
+    idle.until_waiting(1, LOW_DISK)
+    accounts.change_user("anna", disabled=True)
+    idle.engine.look_again()
+    assert idle.result(1) == (State.CANCELLED, None, "the account anna is disabled")
+
+
+def test_the_build_of_another_user_cannot_be_cancelled(idle, people):
+    idle.runner.script(1, 1, block=True)
+    idle.engine.submit(files_request(), people["carl"], idle.zip())
+    idle.until_started(1)
+    idle.free = 0
+    idle.engine.submit(files_request(), people["carl"], idle.zip())
+    for build_id in (1, 2):
+        for name in ("bob", "anna"):  # a key of an admin has the rights of a user
+            with pytest.raises(KeyError):
+                idle.engine.cancel(build_id, people[name])
+    idle.free = 100 * GIB
+    idle.runner.release(1, 1)
+    for build_id in (1, 2):
+        assert idle.result(build_id) == (State.PASSED, 0, None)
+        with pytest.raises(KeyError):  # and not that it has finished
+            idle.engine.cancel(build_id, people["bob"])
+
+
+def test_a_signed_in_admin_cancels_any_build(idle, people):
+    accounts = idle.store.accounts
+    _, page = accounts.sign_in("anna", accounts.reset_password("anna"), False)
+    idle.free = 0
+    idle.engine.submit(files_request(), people["carl"], idle.zip())
+    assert idle.engine.cancel(1, page).state == State.CANCELLED
+
+
+def test_ended_sign_ins_are_deleted(idle, people):
+    accounts, db = idle.store.accounts, idle.store.db
+    password = accounts.reset_password("anna")
+    for _ in range(2):
+        accounts.sign_in("anna", password, False)
+    db.execute("UPDATE sessions SET expires_at = '2026-12-01' WHERE id = 1")
+    until(lambda: [row["id"] for row in db.rows("SELECT id FROM sessions")] == [2])
 
 
 # Running
@@ -665,8 +855,8 @@ def test_cancel_queued_and_running(server, monkeypatch):
     server.until_started(1)
     server.free = 0
     server.submit()
-    assert server.engine.cancel(2).state == State.CANCELLED
-    assert server.engine.cancel(1).state in (State.RUNNING, State.CANCELLED)
+    assert server.engine.cancel(2, server.caller).state == State.CANCELLED
+    assert server.engine.cancel(1, server.caller).state in (State.RUNNING, State.CANCELLED)
     assert server.result(1) == (State.CANCELLED, None, None)
     server.free = 100 * GIB
     assert server.finished(server.submit()).state == State.PASSED
@@ -677,7 +867,7 @@ def test_cancel_during_a_fetch(server):
     server.github.block = True
     server.submit_github()
     assert server.github.fetching.wait(PATIENCE)
-    server.engine.cancel(1)
+    server.engine.cancel(1, server.caller)
     assert server.finished(1).state == State.CANCELLED
     assert server.runner.started == [] and server.files_left() == []
 
@@ -704,7 +894,7 @@ def test_cancel_during_a_start_that_no_stop_can_see(idle, monkeypatch):
     server.runner.script(1, 1, block=True)
     server.submit()
     assert starting.wait(PATIENCE)
-    server.engine.cancel(1)
+    server.engine.cancel(1, server.caller)
     until(lambda: stopped_before)
     may_start.set()
     assert server.finished(1).state == State.CANCELLED
@@ -715,7 +905,7 @@ def test_cancel_after_the_exit_and_before_the_end_wins(server, monkeypatch):
 
     def cancel_then_answer(build_id, step):
         result = wait(build_id, step)
-        server.engine.cancel(build_id)
+        server.engine.cancel(build_id, server.caller)
         return result
 
     monkeypatch.setattr(server.runner, "wait", cancel_then_answer)
@@ -725,13 +915,13 @@ def test_cancel_after_the_exit_and_before_the_end_wins(server, monkeypatch):
 def test_a_finished_build_keeps_its_result(server):
     assert server.finished(server.submit()).state == State.PASSED
     with pytest.raises(ConflictError, match="finished"):
-        server.engine.cancel(1)
+        server.engine.cancel(1, server.caller)
     assert server.view(1).state == State.PASSED
 
 
 def test_cancel_of_an_unknown_build(server):
     with pytest.raises(KeyError):
-        server.engine.cancel(99)
+        server.engine.cancel(99, server.caller)
 
 
 def test_a_stop_that_fails_is_tried_again(server, monkeypatch):
@@ -747,7 +937,7 @@ def test_a_stop_that_fails_is_tried_again(server, monkeypatch):
         stop(build_id)
 
     monkeypatch.setattr(server.runner, "stop", fail_twice)
-    server.engine.cancel(1)
+    server.engine.cancel(1, server.caller)
     assert server.finished(1).state == State.CANCELLED
 
 
@@ -998,12 +1188,12 @@ def test_a_queued_build_over_a_later_limit_does_not_stop_the_start(idle):
     sent = files_request().model_copy(update={"command": ["x" * (COMMAND_BYTES + 1)]})
     with pytest.raises(ValueError):
         BuildRequest.model_validate(sent.model_dump())
-    idle.engine.submit(sent, "laptop", idle.zip())
+    idle.engine.submit(sent, idle.caller, idle.zip())
     idle.restart()
     idle.until_waiting(1, LOW_DISK)
     assert idle.files_left() == [f"build-{sent.request_id}.zip"]
-    assert idle.engine.submit(sent, "laptop", idle.zip())[0].id == 1  # it is still known
-    assert idle.engine.cancel(1).state == State.CANCELLED
+    assert idle.engine.submit(sent, idle.caller, idle.zip())[0].id == 1  # it is still known
+    assert idle.engine.cancel(1, idle.caller).state == State.CANCELLED
     assert idle.files_left() == []
 
 
@@ -1024,7 +1214,7 @@ def test_a_cancel_survives_a_restart(idle):
     idle.submit()
     idle.until_started(1)
     idle.runner.failing.add("stop")
-    idle.engine.cancel(1)
+    idle.engine.cancel(1, idle.caller)
     idle.close()
     idle.runner.failing.clear()
     idle.start()
@@ -1188,7 +1378,7 @@ def test_close_is_quick_while_docker_hangs(idle, monkeypatch, call):
     idle.submit()
     if call == "stop":
         idle.until_started(1)
-        idle.engine.cancel(1)
+        idle.engine.cancel(1, idle.caller)
     assert hanging.wait(PATIENCE)
     idle.engine._timing = replace(FAST, close=0.1)
     began = time.monotonic()
@@ -1395,7 +1585,7 @@ def test_a_step_that_ended_in_time_and_was_noticed_late(server, monkeypatch, can
     server.now += timedelta(seconds=1)
     until(lambda: server.engine._runs[1].cause)
     if cancel:
-        server.engine.cancel(1)
+        server.engine.cancel(1, server.caller)
     may_end.set()
     assert server.finished(1).state == (State.CANCELLED if cancel else State.PASSED)
     assert server.store.internal(1).stop_cause is None
@@ -1789,7 +1979,7 @@ def test_the_right_end_is_stored_late(server, monkeypatch, cancel):
     # A measurement that began before the step ended may come in now.
     server.engine._stop(server.engine._runs[1], engine_module.OVER_DISK_LIMIT)
     if cancel:
-        server.engine.cancel(1)
+        server.engine.cancel(1, server.caller)
     broken.clear()
     expected = (State.CANCELLED, None, None) if cancel else (State.FAILED, 5, None)
     assert server.result(1) == expected
@@ -1917,7 +2107,7 @@ def test_a_cache_that_cannot_be_cleared_keeps_the_next_build_waiting(idle, monke
     idle.until_waiting(1, STUCK)
     until(lambda: len(tries) > 5)
     assert caplog.text.count("no trash folder") == 1
-    assert idle.engine.cancel(1).state == State.CANCELLED
+    assert idle.engine.cancel(1, idle.caller).state == State.CANCELLED
     idle.until_waiting(2, STUCK)
     assert idle.runner.started == []
     monkeypatch.setattr(path, "rename", rename)
@@ -1959,7 +2149,7 @@ def test_measuring_a_cache_does_not_hold_up_a_build_that_runs(slow_cache, why):
         large.write_bytes(os.urandom(MIB + 1))
         assert server.result(1) == (State.FAILED, None, "disk limit")
     else:
-        server.engine.cancel(1)
+        server.engine.cancel(1, server.caller)
         assert server.finished(1).state == State.CANCELLED
 
 
@@ -1971,7 +2161,7 @@ def test_seeing_to_an_old_cache_takes_no_time_of_a_build(slow_cache):
     server.submit()
     server.submit()
     server.until_waiting(1, MEASURING)
-    assert server.engine.cancel(1).state == State.CANCELLED
+    assert server.engine.cancel(1, server.caller).state == State.CANCELLED
     server.until_waiting(2, MEASURING)
     server.now += timedelta(days=1)
     server.may_measure.set()

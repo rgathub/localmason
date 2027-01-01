@@ -25,11 +25,12 @@ from pathlib import Path
 from uuid import UUID
 
 from localmason.protocol import FINAL, BuildRequest, BuildView, State
+from localmason.server.accounts import Caller
 from localmason.server.config import Config, Project
 from localmason.server.github import GitHub
 from localmason.server.logs import LogFile
 from localmason.server.runner import Runner, RunnerError, StepResult
-from localmason.server.store import Store
+from localmason.server.store import NotAllowed, RequestTaken, Store, unknown_project
 from localmason.server.workspace import (
     Folders,
     delete,
@@ -192,7 +193,7 @@ class Engine:
         await asyncio.to_thread(self._shut_down)
 
     def submit(
-        self, request: BuildRequest, client: str, upload: Path | None
+        self, request: BuildRequest, caller: Caller, upload: Path | None
     ) -> tuple[BuildView, bool]:
         """Queue a build. Returns it, and whether it is new.
 
@@ -203,7 +204,7 @@ class Engine:
         """
         kept = False
         try:
-            if earlier := self._earlier(request):
+            if earlier := self._earlier(request, caller):
                 return earlier, False
             project = self._check_request(request, upload)
             commit = tree = None
@@ -216,32 +217,36 @@ class Engine:
                 tree = request.source.tree
             with self._lock:
                 # The same request may have come in twice at once.
-                if earlier := self._earlier(request):
+                if earlier := self._earlier(request, caller):
                     return earlier, False
                 if upload:
                     stored = self._folders.upload(request.request_id)
                     os.replace(upload, stored)
                     upload = stored
                 view, is_new = self._store.add(
-                    request, client=client, config_version=project.version, commit=commit, tree=tree
+                    request, caller=caller, config_version=project.version, commit=commit, tree=tree
                 )
                 kept = True
+        except NotAllowed as error:
+            raise RequestError(str(error)) from error
+        except RequestTaken as error:
+            raise _conflict(request) from error
         finally:
             if upload and not kept:
                 delete(upload)
         self._wake.set()
         return view, is_new
 
-    def _earlier(self, request: BuildRequest) -> BuildView | None:
-        view = self._store.by_request_id(request.request_id)
+    def _earlier(self, request: BuildRequest, caller: Caller) -> BuildView | None:
+        view = self._store.earlier(request, caller)
         if view and self._store.request(view.id) != request.model_dump(mode="json"):
-            raise ConflictError(f"request {request.request_id} was already used for another build")
+            raise _conflict(request)
         return view
 
     def _check_request(self, request: BuildRequest, upload: Path | None) -> Project:
         project = self._config.projects.get(request.project)
         if project is None:
-            raise RequestError(f"there is no project {request.project!r} on this server")
+            raise RequestError(unknown_project(request.project))
         if not request.command or not request.command[0]:
             raise RequestError("the command is empty")
         if request.source.kind == "files":
@@ -255,13 +260,14 @@ class Engine:
             raise RequestError(f"{repo!r} is not the GitHub repository of project {project.name}")
         return project
 
-    def cancel(self, build_id: int) -> BuildView:
+    def cancel(self, build_id: int, caller: Caller) -> BuildView:
         """Cancel a build. One that runs is cancelled once its containers have stopped.
 
-        Raises KeyError for an unknown build, and ConflictError for one that has finished.
+        Raises KeyError for a build that is unknown, or that the caller may not see, and
+        ConflictError for one that has finished.
         """
         with self._lock:
-            view = self._store.get(build_id)
+            view = self._store.visible(build_id, caller)
             if view is None:
                 raise KeyError(build_id)
             if view.state in FINAL:
@@ -275,6 +281,10 @@ class Engine:
                 run.cancelled = True
                 self._stop(run, CANCELLED)
             return view
+
+    def look_again(self) -> None:
+        """Look at the queue now, as after an account was changed."""
+        self._wake.set()
 
     def log(self, build_id: int) -> LogFile:
         """The log of a build, for reading."""
@@ -390,6 +400,9 @@ class Engine:
         with self._lock:
             if self._closed.is_set():
                 return
+            # An admin may have changed an account, also from another process.
+            for view, reason in self._store.unwelcome():
+                self._end_queued(view, _Outcome(State.CANCELLED, reason=reason))
             waiting = 0
             for view in self._store.queued():
                 try:
@@ -998,6 +1011,7 @@ class Engine:
             if path not in needed:
                 delete(path)
 
+        self._store.accounts.delete_ended_sessions()
         self._store.delete_older_than(self._now() - timedelta(days=self._config.keep_days))
         for path in self._folders.logs.glob("*.log"):
             if path.stem.isdecimal() and self._store.get(int(path.stem)) is None:
@@ -1011,6 +1025,11 @@ class Engine:
             pass
         except Exception:
             logger.exception("build %s: could not clean up", run.id)
+
+
+def _conflict(request: BuildRequest) -> ConflictError:
+    """The same for a build of another user as for a different one of the same user."""
+    return ConflictError(f"request {request.request_id} was already used for another build")
 
 
 def _waiting_for(builds: int) -> str:

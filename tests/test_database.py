@@ -49,7 +49,7 @@ def test_an_old_database_keeps_keys_and_builds(path):
         for name, key in keys.items():
             caller = store.accounts.identify(key)
             assert (caller.client, caller.sees_all, caller.user) == (name, True, None)
-        assert [build.state for build in store.list()] == ["queued", "running", "passed"]
+        assert [build.state for build in store.list(caller)] == ["queued", "running", "passed"]
         assert [(key.name, key.user) for key in store.accounts.keys()] == [
             ("laptop", None),
             ("desktop", None),
