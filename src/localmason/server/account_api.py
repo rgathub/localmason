@@ -16,7 +16,7 @@ from fastapi import Path as InPath
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException
 
-from localmason.server.accounts import AccountError, Accounts, Caller, Role, User
+from localmason.server.accounts import AccountError, Accounts, Caller, Key, Role, User
 from localmason.server.config import Config
 from localmason.server.engine import Engine
 from localmason.server.http import API, Rights, Threads, unavailable
@@ -54,6 +54,10 @@ class NewPassword(_Body):
 
 class NewKey(_Body):
     name: Name
+
+
+class Receiver(_Body):
+    to: Name
 
 
 class NewUser(_Body):
@@ -252,27 +256,31 @@ def account_routes(config: Config, store: Store, engine: Engine, threads: Thread
     async def list_keys(request: Request) -> list[KeyView]:
         return await threads.run(_keys, accounts, request.state.caller.user)
 
-    @routes.post("/keys", status_code=201)
-    async def create_key(request: Request, body: NewKey) -> CreatedKey:
-        user = request.state.caller.user
+    def create(request: Request, user: str, name: str) -> CreatedKey:
+        with store.db.transaction():  # so that nobody revokes it before its ID is read
+            caller = as_now(request)
+            key = accounts.create_key(name, user)
+            [made] = [each for each in accounts.keys(user) if each.name == name]
+        logger.info("%s made the key %s of %s", caller.user, made.name, made.user)
+        return CreatedKey(id=made.id, name=made.name, key=key)
 
-        def create() -> CreatedKey:
-            with store.db.transaction():  # so that nobody revokes it before its ID is read
-                as_now(request)
-                key = accounts.create_key(body.name, user)
-                [key_id] = [each.id for each in accounts.keys(user) if each.name == body.name]
-            logger.info("%s made the key %s of %s", user, body.name, user)
-            return CreatedKey(id=key_id, name=body.name, key=key)
-
-        return await threads.run(create)
+    def key_of(user: str, key_id: int) -> Key:
+        """To be called in the transaction of a change, so that it is still that user's."""
+        for key in accounts.keys(user):
+            if key.id == key_id:
+                return key
+        raise HTTPException(404, "there is no such key")
 
     def revoke(request: Request, user: str, key_id: int) -> None:
         with store.db.transaction():
             caller = as_now(request)
-            found = [key for key in accounts.keys(user) if key.id == key_id]
-            if not (found and accounts.revoke_key(key_id, user)):
-                raise HTTPException(404, "there is no such key")
-        logger.info("%s revoked the key %s of %s", caller.user, found[0].name, found[0].user)
+            key = key_of(user, key_id)
+            accounts.revoke_key(key_id, user)
+        logger.info("%s revoked the key %s of %s", caller.user, key.name, key.user)
+
+    @routes.post("/keys", status_code=201)
+    async def create_key(request: Request, body: NewKey) -> CreatedKey:
+        return await threads.run(create, request, request.state.caller.user, body.name)
 
     @routes.delete("/keys/{key_id}", status_code=204)
     async def revoke_key(request: Request, key_id: KeyId) -> None:
@@ -332,8 +340,25 @@ def account_routes(config: Config, store: Store, engine: Engine, threads: Thread
     async def list_keys_of(name: str) -> list[KeyView]:
         return await threads.run(_keys, accounts, name)
 
+    @routes.post("/users/{name}/keys", status_code=201)
+    async def create_key_of(request: Request, name: str, body: NewKey) -> CreatedKey:
+        return await threads.run(create, request, name, body.name)
+
     @routes.delete("/users/{name}/keys/{key_id}", status_code=204)
     async def revoke_key_of(request: Request, name: str, key_id: KeyId) -> None:
         await threads.run(revoke, request, name, key_id)
+
+    @routes.post("/users/{name}/keys/{key_id}/give", status_code=204)
+    async def give_key_of(request: Request, name: str, key_id: KeyId, body: Receiver) -> None:
+        def give() -> None:
+            with store.db.transaction():
+                caller = as_now(request)
+                key = key_of(name, key_id)
+                accounts.give_key(key_id, body.to)
+                receiver = accounts.user(body.to).name  # as it is written
+            engine.look_again()  # the new owner may not be allowed what its queued builds need
+            logger.info("%s gave the key %s of %s to %s", caller.user, key.name, key.user, receiver)
+
+        await threads.run(give)
 
     return routes

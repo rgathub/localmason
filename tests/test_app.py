@@ -44,6 +44,7 @@ from localmason.server import uploads as uploads_module
 from localmason.server.accounts import Role
 from localmason.server.app import WebServer, create_app, listen, web_config
 from localmason.server.config import GIB, MIB
+from localmason.server.github import GitHub
 from localmason.server.http import Limits
 from localmason.server.logs import LogFile
 from localmason.server.store import Store
@@ -77,7 +78,13 @@ def bearer(key):
 
 
 def make_app(server, **limits):
-    return create_app(server.config, server.store, server.engine, limits=replace(LIMITS, **limits))
+    return create_app(
+        server.config,
+        server.store,
+        server.engine,
+        server.github,
+        limits=replace(LIMITS, **limits),
+    )
 
 
 def ask(server, method, path, app=None, **options):
@@ -944,6 +951,9 @@ def test_nothing_else_is_a_pass(server):
     [
         {"command": "test"},
         {"command": "test", "tree": TREE, "commit": "c" * 40},
+        {"command": "test", "tree": TREE, "ref": "main"},
+        {"command": "test", "commit": "c" * 40, "ref": "main"},
+        {"command": "test", "tree": TREE, "commit": "c" * 40, "ref": "main"},
         {"tree": TREE},
         {"tree": "short", "command": "test"},
         {"commit": "main", "command": "test"},
@@ -951,7 +961,76 @@ def test_nothing_else_is_a_pass(server):
     ],
 )
 def test_a_question_for_a_pass_that_is_not_right(server, query):
-    error_of(passes(server, **query), 422)
+    why = error_of(passes(server, **query), 422)
+    if len(query.keys() & {"tree", "commit", "ref"}) != 1:
+        assert why == "give either a tree, a commit or a ref"
+    assert server.github.resolved == []
+
+
+def test_a_pass_by_ref(server):
+    server.finished(server.submit())  # of uploaded files, which are those of the branch as well
+    assert passes(server, ref="feature/a", command="test").json()["id"] == 1
+    assert server.github.resolved == [("owner/name", "feature/a")]
+    error_of(passes(server, ref="feature/a", command="other"), 404)
+    server.github.files = FILES[:1]  # the branch moves on
+    error_of(passes(server, ref="feature/a", command="test"), 404)
+
+
+def test_a_pass_by_ref_without_a_repository(server):
+    server.project(github=None)
+    server.restart()
+    why = error_of(passes(server, ref="main", command="test"), 422)
+    assert why == "project example has no GitHub repository"
+    assert server.github.resolved == []
+
+
+def test_a_pass_by_ref_that_github_does_not_have(server, caplog):
+    """Asked with the real client, as it is the one that has the token."""
+    caplog.set_level(logging.DEBUG)
+    token, asked = "test-token-not-real", []
+
+    def answer(request):
+        asked.append(request.headers["authorization"])
+        return httpx.Response(404, json={"message": f"Not Found {token}"})
+
+    server.github = GitHub(token)
+    server.github._transport = httpx.MockTransport(answer)
+    response = passes(server, ref="gone", command="test")
+    why = error_of(response, 422)
+    assert why.startswith("owner/name@gone was not found on GitHub: push it first")
+    assert asked == [f"Bearer {token}"]  # only once
+    assert token not in response.text + str(response.headers) + caplog.text
+    error_of(passes(server, ref="a..b", command="test"), 422)
+    assert len(asked) == 1
+
+
+def test_a_slow_github_holds_up_nothing_but_questions_by_ref(server, monkeypatch):
+    go, tree_of = threading.Event(), server.github.tree_of
+
+    def slow(*args):
+        assert go.wait(PATIENCE)
+        return tree_of(*args)
+
+    monkeypatch.setattr(server.github, "tree_of", slow)
+    app = make_app(server)
+
+    async def run():
+        transport = httpx.ASGITransport(app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://server", headers=bearer(server.key)
+        ) as client:
+            query = "/api/v1/passes?project=example&command=test"
+            waiting = [asyncio.create_task(client.get(f"{query}&ref=main")) for _ in range(50)]
+            await asyncio.sleep(0.5)  # until they wait for GitHub
+            try:
+                for path in (BUILDS, f"{query}&tree={TREE}"):
+                    await asyncio.wait_for(client.get(path), 5)
+            finally:
+                go.set()
+                answers = await asyncio.gather(*waiting)
+            assert [answer.status_code for answer in answers] == [404] * 50
+
+    asyncio.run(run())
 
 
 # Users
@@ -1011,6 +1090,15 @@ def test_a_project_that_may_not_be_used_over_the_api(server, people, tmp_path):
         assert error_of(ask(server, "GET", query, headers=bob), 422) == text
         assert ask(server, "GET", f"{BUILDS}?project={project}", headers=bob).json() == []
     assert uploads(server) == []
+
+
+def test_a_ref_is_only_for_projects_one_may_use(server, people):
+    bob = bearer(people["bob"])
+    for project in ("other", "nope"):
+        query = f"/api/v1/passes?project={project}&ref=main&command=test"
+        text = f"there is no project '{project}' on this server, or you may not use it"
+        assert error_of(ask(server, "GET", query, headers=bob), 422) == text
+    assert server.github.resolved == []
 
 
 # Cancelling
@@ -1317,7 +1405,7 @@ def test_nothing_is_sent_once_a_check_has_found_the_build_hidden(server, people,
     """Also if the answer to a look, which was asked before, comes at the same moment."""
     finished_build(server, b"secret")
     accounts = server.store.accounts
-    reader = app_module.Reader(server.config, server.store, server.engine)
+    reader = app_module.Reader(server.config, server.store, server.engine, server.github)
     sent, answers = [], []
 
     class Threads:

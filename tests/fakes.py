@@ -16,7 +16,7 @@ from localmason.server.runner import (
     StepResult,
     container_options,
 )
-from localmason.source import Entry, SourceError
+from localmason.source import Entry, SourceError, tree_id
 
 PATIENCE = 30  # seconds: a test that forgets to release a step fails and does not hang
 STOPPED = 143  # the exit code of a command ended by the stop signal
@@ -207,6 +207,10 @@ class FakeGitHub:
         if self.failure:
             raise SourceError(self.failure)
         return self.commit
+
+    def tree_of(self, repo: str, ref: str) -> str:
+        self.resolve(repo, ref)  # the same question to GitHub
+        return tree_id(self.files)
 
     def entries(
         self,

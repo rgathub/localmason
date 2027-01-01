@@ -387,6 +387,10 @@ ADMINS_CHANGES = [
     ("POST", "/users/bob/reset", None),
     ("DELETE", "/users/bob/keys/{bobs}", None),
     ("DELETE", "/users/nobody/keys/{bobs}", None),
+    ("POST", "/users/bob/keys", {"name": "lasting"}),
+    ("POST", "/users/nobody/keys", {"name": "lasting"}),
+    ("POST", "/users/bob/keys/{bobs}/give", {"to": "anna"}),
+    ("POST", "/users/nobody/keys/{bobs}/give", {"to": "anna"}),
 ]
 OWN_CHANGES = [
     ("POST", "/keys", {"name": "lasting"}),
@@ -551,6 +555,89 @@ def test_the_keys_of_others(api):
     assert api("DELETE", "/keys/x", "anna").status_code == 422
 
 
+def test_an_admin_makes_a_key_for_a_user(api, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    sent = api("POST", "/builds", "bob", **form(files_request(), zipped(tmp_path))).json()
+    response = api("POST", "/users/BOB/keys", "anna", json={"name": "laptop"})
+    assert response.status_code == 201
+    made = response.json()
+    assert made == {"id": made["id"], "name": "laptop", "key": made["key"]}
+    assert made["id"] in [key["id"] for key in api("GET", "/users/bob/keys", "anna").json()]
+    session = api("GET", "/session", made["key"]).json()
+    assert (session["user"], session["client"]) == ("bob", "laptop")
+    assert [view["id"] for view in api("GET", "/builds", made["key"]).json()] == [sent["id"]]
+    assert "anna made the key laptop of bob" in caplog.messages
+    assert made["key"] not in caplog.text
+
+    again = api("POST", "/users/bob/keys", "anna", json={"name": "laptop"})
+    assert error_of(again, 422) == "bob already has a key named laptop"
+    unknown = api("POST", "/users/nobody/keys", "anna", json={"name": "laptop"})
+    assert error_of(unknown, 404) == "there is no user named nobody"
+
+
+def test_an_admin_gives_a_key_away(api, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    accounts = api.server.store.accounts
+    key = accounts.create_key("laptop", "bob")
+    [given] = [each.id for each in accounts.keys("bob") if each.name == "laptop"]
+    [other] = [each.id for each in accounts.keys("bob") if each.name == "pc"]
+    for sender in ("bob", key):  # only the second is sent with the key that is given
+        sent = api("POST", "/builds", sender, **form(files_request(), zipped(tmp_path)))
+        api.server.finished(sent.json()["id"])
+
+    def give(key_id, owner="bob", to="carl"):
+        return api("POST", f"/users/{owner}/keys/{key_id}/give", "anna", json={"to": to})
+
+    for key_id, owner in ((given, "carl"), (given, "anna"), (99, "bob")):
+        assert error_of(give(key_id, owner, "anna"), 404) == "there is no such key"
+    for owner, to in (("bob", "nobody"), ("nobody", "carl")):
+        assert error_of(give(given, owner, to), 404) == "there is no user named nobody"
+    assert error_of(give(other), 422) == "carl already has a key named pc"
+    assert api("GET", "/session", key).json()["user"] == "bob"
+
+    response = give(given, "BOB", "CARL")
+    assert (response.status_code, response.content) == (204, b"")
+    assert api("GET", "/session", key).json()["user"] == "carl"
+    assert [view["id"] for view in api("GET", "/builds", "carl").json()] == [2]
+    assert [view["id"] for view in api("GET", "/builds", "bob").json()] == [1]
+    assert "anna gave the key laptop of bob to carl" in caplog.messages
+    assert error_of(give(given), 404) == "there is no such key"
+
+
+def test_a_key_given_away_cancels_builds_that_its_new_owner_may_not_send(api):
+    server = api.server
+    server.timing = replace(FAST, poll=60, cache=NEVER_AGAIN, sweep=NEVER_AGAIN)
+    server.free = 0
+    server.restart()
+    api.app = make_app(server)
+    accounts = server.store.accounts
+    accounts.create_user("eve", Role.USER)
+    server.engine.submit(files_request(), accounts.identify(api.keys["bob"]), server.zip())
+    server.until_waiting(1, "low disk space on the server")
+    [key] = accounts.keys("bob")
+    response = api("POST", f"/users/bob/keys/{key.id}/give", "anna", json={"to": "eve"})
+    assert response.status_code == 204
+    reason = "eve may no longer use the project example"
+    assert server.result(1) == (State.CANCELLED, None, reason)
+    server.free = 100 * GIB
+
+
+def test_only_an_admin_manages_keys_of_others(api):
+    user = api.signed_in()
+    accounts = api.server.store.accounts
+    admins = accounts.create_key("mine", "anna")
+    [bobs] = accounts.keys("bob")
+    before = accounts.keys()
+    for path, body in (
+        ("/users/bob/keys", {"name": "more"}),
+        (f"/users/bob/keys/{bobs.id}/give", {"to": "dora"}),
+    ):
+        for key in ("bob", admins):
+            assert error_of(api("POST", path, key, json=body), 403) == NO_KEY_FOR_THIS
+        assert error_of(api("POST", path, user, json=body), 403) == "only an admin can do this"
+    assert [(key.id, key.user) for key in accounts.keys()] == [(k.id, k.user) for k in before]
+
+
 # Users
 
 
@@ -685,6 +772,8 @@ BODIES = [
     ("POST", "/keys", {"name": "new"}),
     ("POST", "/users", {"name": "dora", "role": "user"}),
     ("PATCH", "/users/bob", {"disabled": False}),
+    ("POST", "/users/bob/keys", {"name": "new"}),
+    ("POST", "/users/bob/keys/1/give", {"to": "carl"}),
 ]
 SECRET = "hunter2-hunter2"
 

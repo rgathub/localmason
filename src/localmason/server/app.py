@@ -41,7 +41,7 @@ from localmason.protocol import (
 from localmason.server.account_api import account_routes
 from localmason.server.accounts import DEFAULT_ADMIN, AccountError, Caller, NoSuchUser
 from localmason.server.admin import DEFAULT_CONFIG
-from localmason.server.config import Config, ConfigError, check_own_limits, load_config
+from localmason.server.config import Config, ConfigError, Project, check_own_limits, load_config
 from localmason.server.database import DATABASE_NAME
 from localmason.server.engine import ConflictError, Engine, RequestError
 from localmason.server.github import GitHub
@@ -61,6 +61,7 @@ from localmason.server.queue_api import queue_routes
 from localmason.server.runner import DockerRunner
 from localmason.server.store import Store, unknown_project
 from localmason.server.uploads import FRAMING, Submissions
+from localmason.source import SourceError
 
 CONNECTIONS = 500  # at once, so that they cannot use up the server's memory and open files
 IDLE_PATIENCE = 60  # seconds for a connection to send a request, or to take the last answer
@@ -112,10 +113,11 @@ class DockerHealth:
 class Reader:
     """What the store and the logs tell a caller about builds. Its methods block."""
 
-    def __init__(self, config: Config, store: Store, engine: Engine):
+    def __init__(self, config: Config, store: Store, engine: Engine, github: GitHub):
         self._config = config
         self._store = store
         self._engine = engine
+        self._github = github
 
     def detail(self, caller: Caller, build_id: int) -> BuildDetail | None:
         view = self._store.visible(build_id, caller)
@@ -140,14 +142,33 @@ class Reader:
         return view, LogChunk(offset=offset, next_offset=after, text=text, complete=complete)
 
     def find_pass(
-        self, caller: Caller, project: str, tree: str | None, commit: str | None, command: list[str]
+        self,
+        caller: Caller,
+        project: str,
+        command: list[str],
+        *,
+        tree: str | None,
+        commit: str | None,
+        ref: str | None,
     ) -> BuildView | None:
+        """By one of tree, commit and ref. Only for a ref, GitHub is asked."""
         settings = self._config.projects.get(project)
         if settings is None or not caller.may_use(project):
             raise RequestError(unknown_project(project))
         # By its tree, so that a pass of the same files counts however they were sent.
-        tree = tree or self._store.tree_of_commit(caller, commit)
+        if ref is not None:
+            tree = self._tree_of_ref(settings, ref)
+        elif commit is not None:
+            tree = self._store.tree_of_commit(caller, commit)
         return tree and self._store.find_pass(caller, project, tree, command, settings.version)
+
+    def _tree_of_ref(self, project: Project, ref: str) -> str:
+        if project.github is None:
+            raise RequestError(f"project {project.name} has no GitHub repository")
+        try:
+            return self._github.tree_of(project.github, ref)
+        except SourceError as error:
+            raise RequestError(str(error)) from error
 
 
 # Following
@@ -300,14 +321,16 @@ def create_app(
     config: Config,
     store: Store,
     engine: Engine,
+    github: GitHub,
     *,
     limits: Limits = Limits(),  # noqa: B008 - it is immutable
 ) -> FastAPI:
     # Without the interactive pages and the description they are made from.
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, redirect_slashes=False)
     threads = Threads(40)
+    asking = Threads(16)  # apart from the others, as each may wait for GitHub
     submissions = Submissions(config, engine, threads, limits)
-    reader = Reader(config, store, engine)
+    reader = Reader(config, store, engine, github)
     docker = DockerHealth(engine, limits)
     app.add_middleware(
         Gate,
@@ -414,12 +437,17 @@ def create_app(
         command: Annotated[list[str], Query(min_length=1, max_length=COMMAND_ARGUMENTS)],
         tree: ObjectId = None,
         commit: ObjectId = None,
+        ref: str | None = None,
     ) -> BuildView:
-        if (tree is None) == (commit is None):
-            raise HTTPException(422, "give either a tree or a commit")
-        view = await threads.run(
-            reader.find_pass, request.state.caller, project, tree, commit, command
-        )
+        if [tree, commit, ref].count(None) != 2:
+            raise HTTPException(422, "give either a tree, a commit or a ref")
+
+        def find() -> BuildView | None:
+            return reader.find_pass(
+                request.state.caller, project, command, tree=tree, commit=commit, ref=ref
+            )
+
+        view = await (threads if ref is None else asking).run(find)
         if view is None:
             raise HTTPException(404, "no build of these files passed with this command")
         return view
@@ -618,7 +646,7 @@ def _run() -> None:
             github,
             lambda: shutil.disk_usage(config.data_dir).free,
         )
-        WebServer(web_config(create_app(config, store, engine)), engine).run([sock])
+        WebServer(web_config(create_app(config, store, engine, github)), engine).run([sock])
 
 
 def main() -> int:

@@ -271,6 +271,54 @@ def test_repr_does_not_show_the_token():
     assert not any(secret in text for secret in SECRETS)
 
 
+# tree_of
+
+
+def test_tree_of_gives_the_tree_of_the_same_answer(remote, commit):
+    tree = git(remote.path, "rev-parse", f"{commit}^{{tree}}")
+    requests = []
+
+    def answer(request):
+        requests.append(request)
+        body = {"sha": commit, "commit": {"tree": {"sha": tree.upper()}}}
+        return httpx.Response(200, json=body)
+
+    assert api(answer).tree_of("owner/name", "feature/a") == tree == tree_id(FILES)
+    (request,) = requests
+    assert request.url.raw_path == b"/repos/owner/name/commits/feature%2Fa"
+    assert request.headers["authorization"] == f"Bearer {TOKEN}"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"not JSON",
+        b"[]",
+        b"{}",
+        b'{"commit": null}',
+        b'{"commit": []}',
+        b'{"commit": {"tree": "x"}}',
+        b'{"commit": {"tree": {"sha": 5}}}',
+        b'{"commit": {"tree": {"sha": "abc123"}}}',
+        b'{"sha": "%s"}' % SHA.encode(),
+    ],
+)
+def test_tree_of_needs_a_40_character_id_in_the_reply(body):
+    with pytest.raises(SourceError, match="tree ID"):
+        api(lambda request: httpx.Response(200, content=body)).tree_of("owner/name", "main")
+
+
+def test_tree_of_refuses_as_resolve_does():
+    with pytest.raises(SourceError, match="owner/name"):
+        api(never).tree_of("owner", "main")
+    with pytest.raises(SourceError, match="ref"):
+        api(never).tree_of("owner/name", "a..b")
+    answer = api(lambda request: httpx.Response(404, json={"message": "Not Found"}))
+    with pytest.raises(SourceError, match=NOT_FOUND) as raised:
+        answer.tree_of("owner/name", "main")
+    assert_no_secret(raised.value)
+
+
 # entries
 
 
