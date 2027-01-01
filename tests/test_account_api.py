@@ -743,6 +743,28 @@ def test_a_project_that_is_not_in_the_configuration(api):
     assert [user["name"] for user in api("GET", "/users", "anna").json()] == ["anna", "bob", "carl"]
 
 
+def test_projects_that_are_no_longer_in_the_configuration_can_stay(api, monkeypatch):
+    accounts = api.server.store.accounts
+    accounts.change_user("bob", projects=["example", "gone"])
+
+    def change(*projects):
+        return api("PATCH", "/users/bob", "anna", json={"projects": projects})
+
+    assert change("gone", "other").json()["projects"] == ["gone", "other"]
+    for name in ("never", "Gone"):
+        response = change("gone", name)
+        assert error_of(response, 422) == f"there is no project '{name}' in the configuration"
+    assert accounts.user("bob").projects == ("gone", "other")
+
+    # Another admin takes it away right before.
+    taken = change_after_the_check(
+        api, monkeypatch, lambda accounts: accounts.change_user("bob", projects=["other"])
+    )
+    assert error_of(change("gone"), 422) == "there is no project 'gone' in the configuration"
+    assert taken()
+    assert error_of(change("gone"), 422)  # once it is gone, it cannot come back
+
+
 @pytest.mark.parametrize(
     ("change", "reason"),
     [

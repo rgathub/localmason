@@ -305,10 +305,15 @@ def account_routes(config: Config, store: Store, engine: Engine, threads: Thread
         changes = body.model_dump(exclude_none=True)
         if not changes:
             raise HTTPException(422, "give a role, disabled or projects to change")
-        check_projects(body.projects or ())
+
+        def check() -> None:
+            as_now(request)
+            # Those that are no longer in the configuration may stay, as they may come back.
+            known = accounts.user(name).projects if body.projects else ()
+            check_projects(project for project in body.projects or () if project not in known)
 
         def change() -> User:
-            user = accounts.change_user(name, **changes, check=lambda: as_now(request))
+            user = accounts.change_user(name, **changes, check=check)
             engine.look_again()  # its queued builds may have to go
             logger.info(
                 "%s changed the account %s: %s", request.state.caller.user, user.name, _told(body)

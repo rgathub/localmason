@@ -1,7 +1,20 @@
 // The keys of an account, one's own or another's: the list, a new one, and revoking.
 
 import { call } from "./api.js";
-import { ask, day, el, field, form, say, secret, section, show, table, tableRow } from "./dom.js";
+import {
+  ask,
+  day,
+  el,
+  field,
+  form,
+  oneAtATime,
+  say,
+  secret,
+  section,
+  show,
+  table,
+  tableRow,
+} from "./dom.js";
 
 const COLUMNS = ["Name", "Made", "Last used", "Actions"];
 
@@ -62,7 +75,7 @@ export function keysSection({ path, about, title, none, send = call, more = () =
         type: "button",
         className: "quiet",
         "aria-label": `Revoke ${key.name}`,
-        onclick: () => remove(key),
+        onclick: oneAtATime(() => remove(key)),
       },
       "Revoke",
     );
@@ -87,6 +100,9 @@ export function keysSection({ path, about, title, none, send = call, more = () =
         return; // the sign-in form is there already
       }
       message = error.message;
+      if (error.status === 0) {
+        message += " The key may have been revoked all the same.";
+      }
     }
     await done(message);
   }

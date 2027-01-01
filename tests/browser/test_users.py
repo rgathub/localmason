@@ -5,6 +5,7 @@ import re
 import pytest
 from conftest import SESSION
 from playwright.sync_api import expect
+from test_engine import until
 from test_page_signin import NEW, ask, heading, sign_in
 
 from localmason.protocol import State
@@ -29,6 +30,13 @@ def queued(site, user, project="example"):
     site.server.caller = accounts.identify(accounts.create_key("sender", user))
     site.engine.pause("admin", lambda: None)
     return site.server.submit(project)
+
+
+def requests(page):
+    """The addresses of all requests to the API from now on."""
+    sent = []
+    page.on("request", lambda request: sent.append(request.url) if API in request.url else None)
+    return sent
 
 
 def press(page, name):
@@ -191,15 +199,25 @@ def test_taking_a_project_away(site, signed_in):
     assert site.server.result(build)[0] == State.CANCELLED
 
 
-def test_a_project_that_is_no_longer_configured(site, signed_in):
-    site.store.accounts.change_user("anna", projects=["example", "local", "gone"])
+def test_projects_that_are_not_in_the_configuration(site, signed_in):
+    """They stay until an admin takes them away knowingly, as they may come back."""
+    accounts = site.store.accounts
+    accounts.change_user("anna", projects=["example", "gone"])
     page = signed_in("admin", "#/users/anna")
-    expect(page.get_by_text("no longer in the configuration: gone")).to_be_visible()
-    page.get_by_label("other", exact=True).check()
+    gone = page.get_by_label("gone (not in the configuration)")
+    expect(gone).to_be_checked()
+    page.get_by_label("example", exact=True).uncheck()
+    accounts.change_user("anna", projects=["example", "gone", "new"])  # unknown to the page
     press(page, "Save")
-    message(page, "anna is changed.")
-    expect(page.get_by_text("no longer in the configuration")).to_be_hidden()
-    assert account(site, "anna").projects == ("example", "local", "other")
+    answer(page, ["Take example away"], "Take it away")
+    expect(page.get_by_label("new (not in the configuration)")).to_be_checked()
+    assert account(site, "anna").projects == ("gone", "new")
+
+    gone.uncheck()
+    press(page, "Save")
+    answer(page, ["Take gone away"], "Take it away")
+    expect(gone).to_have_count(0)
+    assert account(site, "anna").projects == ("new",)
 
 
 def test_reset_a_password(site, signed_in, new_page, watch):
@@ -421,7 +439,7 @@ def test_a_late_secret_does_not_show(site, signed_in, hold, at, path, start, oth
     held.release()
     expect(heading(page, title)).to_be_visible()
     expect(page.locator("dialog")).to_have_count(0)
-    expect(page.get_by_role("status")).to_be_empty()
+    assert page.get_by_role("status").inner_text() == ""  # a message would go by itself later
 
 
 def test_a_change_is_not_sent_in_the_name_of_another(site, signed_in, hold):
@@ -482,6 +500,260 @@ def test_an_older_list_does_not_replace_a_newer_one(signed_in, hold, at):
     expect(row).to_be_visible()
     held.release()
     expect(row).to_be_visible()
+
+
+def make_me_a_user(page):
+    page.get_by_label("User", exact=True).check()
+    press(page, "Save")
+    answer(page, ["your own"], "Take them away")
+
+
+def disable_me(page):
+    press(page, "Disable the account")
+    answer(page, ["your own", "Builds that run go on"], "Disable it")
+
+
+@pytest.mark.parametrize(
+    ("path", "method", "start", "help", "then"),
+    [
+        ("/users/admin/reset", "POST", start_reset, "user reset admin", "Sign in"),
+        ("/users/admin", "PATCH", disable_me, "user enable admin", "Sign in"),
+        ("/users/admin", "PATCH", make_me_a_user, "user role admin admin", "Builds"),
+    ],
+    ids=["reset", "disabled", "demoted"],
+)
+def test_a_lost_answer_about_ones_own_account(
+    signed_in, watch, hold, second_admin, path, method, start, help, then
+):
+    """The next request could lead to the sign-in form, so this is explained before it."""
+    page = signed_in("admin", "#/users/admin")
+    expect(page.get_by_role("button", name="Revoke laptop")).to_be_visible()
+    held = hold(page, API + path, method)
+    watch.expect(0, API + path)
+    watch.expect(401, SESSION)
+    start(page)
+    held.wait()
+    sent = requests(page)
+    held.lose()
+    dialog = page.get_by_role("dialog")
+    expect(dialog).to_contain_text("all the same")
+    expect(dialog).to_contain_text("another admin")
+    expect(dialog).to_contain_text(f"localmason-admin {help}")
+    assert sent == []
+    press(page, "Close")
+    expect(heading(page, then)).to_be_visible()
+
+
+def test_nothing_is_sent_while_ones_own_password_is_reset(signed_in, watch, hold):
+    """It would be refused, and the sign-in form would come in place of the password."""
+    page = signed_in("admin", "#/users/admin")
+    expect(page.get_by_role("button", name="Revoke laptop")).to_be_visible()
+    held = hold(page, API + "/users/admin/reset")
+    start_reset(page)
+    held.wait()
+    sent = requests(page)
+    press(page, "Give laptop to another account")
+    make_key(page)
+    page.evaluate("new Promise(done => setTimeout(done))")
+    assert sent == []
+    held.release()
+    watch.expect(401, SESSION)
+    password = one_time_password(page)
+    expect(heading(page, "Sign in")).to_be_visible()
+    assert [url.rpartition("/")[2] for url in sent] == ["session"]
+    choose_password(page, "admin", password, then="admin")
+
+
+def test_a_reset_waits_for_what_is_under_way(site, signed_in, watch, hold):
+    """A key that is being made shows first, and the password once that is closed."""
+    page = signed_in("admin", "#/users/admin")
+    held = hold(page, API + "/users/admin/keys")
+    make_key(page)
+    held.wait()
+    sent = requests(page)
+    start_reset(page)
+    page.evaluate("new Promise(done => setTimeout(done))")
+    assert sent == []
+    held.release()
+    dialog = page.get_by_role("dialog")
+    expect(dialog.get_by_label("PowerShell lines")).to_be_visible()
+    until(lambda: account(site, "admin").must_change_password)
+    press(page, "Close")
+    watch.expect(401, SESSION)
+    one_time_password(page)
+    expect(heading(page, "Sign in")).to_be_visible()
+
+
+@pytest.mark.parametrize("button", ["Give same to another account", "Revoke same"])
+def test_a_double_click_opens_one_dialog(site, signed_in, button):
+    site.store.accounts.create_key("same", "anna")
+    page = signed_in("admin", "#/users/anna")
+    target = page.get_by_role("button", name=button)
+    target.evaluate("button => { button.click(); button.click() }")
+    dialog = page.get_by_role("dialog")
+    expect(dialog).to_be_visible()
+    page.evaluate("import('/page/api.js').then(api => api.call('GET', '/users'))")
+    expect(page.locator("dialog")).to_have_count(1)
+    dialog.get_by_role("button", name=re.compile("^(Close|No)$")).click()
+    expect(page.locator("dialog")).to_have_count(0)
+    target.click()  # and then it works again
+    expect(dialog).to_be_visible()
+
+
+@pytest.mark.parametrize("leave", [False, True])
+def test_give_does_not_open_over_a_password(site, signed_in, hold, leave):
+    site.store.accounts.create_key("same", "anna")
+    page = signed_in("admin", "#/users/anna")
+    button = page.get_by_role("button", name="Give same")
+    expect(button).to_be_visible()
+    held = hold(page, API + "/users", "GET")
+    button.click()
+    held.wait()
+    start_reset(page)
+    dialog = page.get_by_role("dialog")
+    expect(dialog.get_by_label(ONE_TIME, exact=True)).to_be_visible()
+    held.release()
+    expect(page.locator("dialog")).to_have_count(1)
+    one_time = dialog.get_by_label(ONE_TIME, exact=True)
+    expect(one_time).to_be_visible()
+    if leave:  # then what waits does not open in the next view
+        page.evaluate("location.hash = '#/account'")
+        expect(heading(page, "Account")).to_be_focused()
+        page.evaluate("new Promise(done => setTimeout(done))")
+        expect(page.locator("dialog")).to_have_count(0)
+    else:
+        press(page, "Close")
+        expect(dialog.get_by_label("Account")).to_be_visible()
+
+
+def test_a_late_give_leaves_other_dialogs_open(site, signed_in, hold):
+    accounts = site.store.accounts
+    accounts.create_key("same", "anna")
+    page = signed_in("admin", "#/users/anna")
+    press(page, "Give same to another account")
+    [key] = accounts.keys("anna")
+    held = hold(page, f"{API}/users/anna/keys/{key.id}/give")
+    press(page, "Give the key")
+    held.wait()
+    press(page, "Close")
+    start_reset(page)
+    password = page.get_by_role("dialog").get_by_label(ONE_TIME, exact=True)
+    expect(password).to_be_visible()
+    held.release()
+    expect(page.get_by_text("This account has no keys yet.")).to_have_count(1)
+    expect(password).to_be_visible()
+
+
+def test_a_key_to_give_that_is_gone(site, signed_in, watch):
+    accounts = site.store.accounts
+    accounts.create_key("same", "anna")
+    [key] = accounts.keys("anna")
+    page = signed_in("admin", "#/users/anna")
+    press(page, "Give same to another account")
+    expect(page.get_by_role("dialog")).to_be_visible()
+    accounts.revoke_key(key.id, "anna")
+    watch.expect(404, f"{API}/users/anna/keys/{key.id}/give")
+    press(page, "Give the key")
+    message(page, "there is no such key")
+    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.get_by_text("This account has no keys yet.")).to_be_visible()
+
+
+def test_a_revoke_whose_answer_is_lost(site, signed_in, watch, hold):
+    accounts = site.store.accounts
+    accounts.create_key("same", "anna")
+    [key] = accounts.keys("anna")
+    page = signed_in("admin", "#/users/anna")
+    path = f"{API}/users/anna/keys/{key.id}"
+    held = hold(page, path, "DELETE")
+    watch.expect(0, path)
+    press(page, "Revoke same")
+    answer(page, ["same"], "Revoke")
+    held.lose()
+    message(page, "may have been revoked all the same")
+    expect(page.get_by_text("This account has no keys yet.")).to_be_visible()
+
+
+def make_an_admin(page):
+    page.get_by_label("Admin", exact=True).check()
+    press(page, "Save")
+
+
+def revoke_same(page):
+    press(page, "Revoke same")
+    answer(page, ["same"], "Revoke")
+
+
+def open_give(page):
+    press(page, "Give same to another account")
+
+
+def give_same(page):
+    open_give(page)
+    press(page, "Give the key")
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "start"),
+    [
+        ("PATCH", "/users/anna", make_an_admin),
+        ("DELETE", "/users/anna/keys/{key}", revoke_same),
+        ("GET", "/users", open_give),
+        ("POST", "/users/anna/keys/{key}/give", give_same),
+    ],
+    ids=["change", "revoke", "list to give", "give"],
+)
+def test_a_late_answer_changes_nothing_in_another_view(site, signed_in, hold, method, path, start):
+    accounts = site.store.accounts
+    accounts.create_key("same", "anna")
+    page = signed_in("admin", "#/users/anna")
+    expect(page.get_by_role("button", name="Give same")).to_be_visible()
+    held = hold(page, API + path.format(key=accounts.keys("anna")[0].id), method)
+    start(page)
+    held.wait()
+    page.evaluate("location.hash = '#/account'")  # also from under a dialog
+    expect(heading(page, "Account")).to_be_focused()
+    sent = requests(page)
+    held.release()
+    ask(page)  # a whole request, so the page has long acted on the answer
+    assert page.get_by_role("status").inner_text() == ""  # a message would go by itself later
+    expect(page.locator("dialog")).to_have_count(0)
+    expect(heading(page, "Account")).to_be_focused()
+    assert [url for url in sent if not url.endswith(SESSION)] == []
+
+
+def test_an_account_that_loads_after_its_view_has_gone(signed_in, hold):
+    page = signed_in("admin", "#/account")
+    expect(heading(page, "Account")).to_be_visible()
+    held = hold(page, API + "/users", "GET")
+    page.evaluate("location.hash = '#/users/anna'")
+    held.wait()
+    page.evaluate("location.hash = '#/account'")
+    expect(heading(page, "Account")).to_be_focused()
+    expect(page.get_by_role("button", name="Revoke laptop")).to_be_visible()
+    sent = requests(page)
+    held.release()
+    ask(page)  # a whole request, so the page has long acted on the answer
+    assert [url for url in sent if not url.endswith(SESSION)] == []
+
+
+def test_overlapping_changes_are_sent_one_after_the_other(site, signed_in, hold):
+    """So that an older answer does not show the account as it was before the newer one."""
+    page = signed_in("admin", "#/users/anna")
+    page.get_by_label("Admin", exact=True).check()
+    held = hold(page, API + "/users/anna", "PATCH")
+    sent = []
+    page.on("request", lambda request: sent.append(request.method))
+    press(page, "Save")
+    held.wait()
+    press(page, "Disable the account")
+    answer(page, ["Disable anna?"], "Disable it")
+    page.evaluate("new Promise(done => setTimeout(done))")
+    assert sent.count("PATCH") == 1
+    held.release()
+    message(page, "anna is disabled.")
+    expect(page.get_by_role("button", name="Enable the account")).to_be_focused()
+    expect(page.locator("main p").filter(has_text="made on")).to_contain_text("Admin, made on")
 
 
 def test_a_user_has_no_users_page(signed_in):

@@ -1,18 +1,19 @@
 // The pages for admins: all accounts, and one of them.
 //
 // An answer may come when the same person has gone to another view: its heading is then no longer in
-// the page. So look at that after each answer, before anything shows or is sent. After the sign-in
-// has ended, call() sees to that.
+// the page. So look at that after each answer, before anything shows. After the sign-in has ended,
+// call() sees to that.
 
-import { ApiError, call, session } from "./api.js";
+import { ApiError, call, session, SIGNED_OUT } from "./api.js";
 import {
   ask,
-  closeDialogs,
+  closeDialogOf,
   day,
   el,
   field,
   form,
   newId,
+  oneAtATime,
   say,
   secret,
   section,
@@ -33,7 +34,10 @@ const addressOf = (name) => `#/users/${encodeURIComponent(name)}`;
 const sameName = (one, other) => one.toLowerCase() === other.toLowerCase(); // as the server does
 
 // The error for an answer that was lost, which tells what may have happened all the same.
-const unsure = (error, text) => new ApiError(0, `${error.message} ${text}`);
+function unsure(error, text) {
+  error.message += ` ${text}`;
+  return error;
+}
 
 // As refresh() of app.js, after a change that is done: a failure is no longer one of that change.
 async function lookAgain(refresh) {
@@ -46,10 +50,24 @@ async function lookAgain(refresh) {
   }
 }
 
-// call() for the view with this heading. If the caller is no longer an admin, the page goes on
-// with what they may still do.
+// Returns {send, alone} for the view with this heading. send() is call(), but sends nothing once the
+// view has gone. If the caller is no longer an admin, the page goes on with what they may still do.
+//
+// alone(work) is for what can end one's own sign-in. work(send) gets its own way to send, and nothing
+// else of the view is sent until it is done, nor is anything under way when it begins. Any other
+// request would be refused then, and the sign-in form would come in place of what work() has to show.
 function sender(heading, refresh) {
-  return async (method, path, body) => {
+  const going = new Set();
+  let gate = Promise.resolve(); // settled once nobody is alone
+
+  function check() {
+    if (!heading.isConnected) {
+      throw new ApiError(401, SIGNED_OUT); // as call() does, when nobody waits for the answer
+    }
+  }
+
+  async function sendNow(method, path, body) {
+    check();
     try {
       return await call(method, path, body);
     } catch (error) {
@@ -62,7 +80,33 @@ function sender(heading, refresh) {
       }
       throw error;
     }
-  };
+  }
+
+  async function send(...request) {
+    await gate;
+    const answer = sendNow(...request);
+    going.add(answer);
+    try {
+      return await answer;
+    } finally {
+      going.delete(answer);
+    }
+  }
+
+  function alone(work) {
+    const earlier = gate;
+    const result = earlier.then(async () => {
+      await Promise.allSettled(going);
+      return work(sendNow);
+    });
+    gate = result.then(
+      () => {},
+      () => {},
+    );
+    return result;
+  }
+
+  return { send, alone };
 }
 
 // Returns a function that puts what load() gives into a place. If that fails, it says why there,
@@ -106,24 +150,22 @@ function showPassword(name, password) {
   );
 }
 
-// The fields for a role and the projects, of which these can be ticked. Returns {row, fill, role,
-// ticked}: the row for form(), fill(role, projects) to set them, and two functions to read them.
+// The fields for a role and the projects, which are those of the configuration. Returns {row, fill,
+// role, ticked}: the row for form(), fill(role, projects) to set them, and two functions to read
+// them. A project that is allowed and not in the configuration is there too, and so can stay.
 function rightsFields(projects) {
   const group = newId();
   const radio = (value) => el("input", { type: "radio", name: group, value, onchange: draw });
   const user = radio("user");
   const admin = radio("admin");
-  const boxes = projects.map((name) => [name, el("input", { type: "checkbox" })]);
-  const choices = el(
-    "div",
-    null,
-    boxes.map(([name, box]) =>
-      el("label", { className: "check" }, box, el("span", { className: "long" }, name)),
-    ),
-    boxes.length === 0 && el("p", null, "The configuration has no projects yet."),
-  );
+  let boxes = []; // of [project, checkbox]
+  const choices = el("div");
   const all = el("p", null, ALL);
-  const gone = el("p", { className: "hint" });
+
+  function choice([name, box]) {
+    const text = projects.includes(name) ? name : `${name} (not in the configuration)`;
+    return el("label", { className: "check" }, box, el("span", { className: "long" }, text));
+  }
 
   function draw() {
     choices.hidden = admin.checked;
@@ -133,12 +175,15 @@ function rightsFields(projects) {
   function fill(role, allowed) {
     user.checked = role === "user";
     admin.checked = role === "admin";
-    for (const [name, box] of boxes) {
-      box.checked = allowed.includes(name);
-    }
-    const unknown = allowed.filter((name) => !projects.includes(name));
-    gone.hidden = unknown.length === 0;
-    gone.textContent = `Allowed, but no longer in the configuration: ${unknown.join(", ")}`;
+    boxes = [...new Set([...projects, ...allowed])].map((name) => [
+      name,
+      el("input", { type: "checkbox", checked: allowed.includes(name) }),
+    ]);
+    choices.replaceChildren(
+      ...(boxes.length
+        ? boxes.map(choice)
+        : [el("p", null, "The configuration has no projects yet.")]),
+    );
     draw();
   }
 
@@ -154,7 +199,7 @@ function rightsFields(projects) {
         el("label", { className: "check" }, user, "User"),
         el("label", { className: "check" }, admin, "Admin"),
       ),
-      el("fieldset", null, el("legend", null, "Projects"), choices, all, gone),
+      el("fieldset", null, el("legend", null, "Projects"), choices, all),
     ),
     fill,
     role: () => (admin.checked ? "admin" : "user"),
@@ -172,7 +217,7 @@ function stateOf(user) {
 // The view of all accounts. refresh asks again who is signed in, and shows what they may see.
 export function usersPage(main, { refresh }) {
   const heading = el("h1", null, "Users");
-  const send = sender(heading, refresh);
+  const { send } = sender(heading, refresh);
   const list = el("div", { className: "accounts" }, el("p", null, "Loading…"));
   const add = el("div", null, el("p", null, "Loading…"));
 
@@ -247,7 +292,7 @@ export function usersPage(main, { refresh }) {
 // The view of one account. The address may write its name with other capitals.
 export function userPage(main, who, name, { refresh }) {
   const heading = el("h1", { className: "long" }, name);
-  const send = sender(heading, refresh);
+  const { send, alone } = sender(heading, refresh);
   const place = el("div", null, el("p", null, "Loading…"));
 
   async function find() {
@@ -268,12 +313,12 @@ export function userPage(main, who, name, { refresh }) {
     heading.textContent = user.name;
     const names = projects.map((project) => project.name);
     const own = user.name === who.user;
-    return el("div", null, parts(user, names, { heading, own, send, find, refresh }));
+    return el("div", null, parts(user, names, { heading, own, send, alone, find, refresh }));
   })();
 }
 
 // All of one account. own is true for that of the signed-in admin, and find asks for it anew.
-function parts(user, projects, { heading, own, send, find, refresh }) {
+function parts(user, projects, { heading, own, send, alone, find, refresh }) {
   const { name } = user;
   const path = pathOf(name);
   const state = el("p");
@@ -281,10 +326,9 @@ function parts(user, projects, { heading, own, send, find, refresh }) {
   let shown; // the account as the page shows it
   let last = Promise.resolve();
 
-  // Do one thing after the other, so that an older answer never comes after a newer one. What
-  // waits when the view goes is not done: it would be in the name of who is signed in then.
+  // Do one thing after the other, so that an older answer never comes after a newer one.
   function inTurn(work) {
-    const turn = last.then(() => (heading.isConnected ? work() : undefined));
+    const turn = last.then(work);
     last = turn.catch(() => {});
     return turn;
   }
@@ -312,27 +356,57 @@ function parts(user, projects, { heading, own, send, find, refresh }) {
     }
   }
 
-  // Send a change, and show the account as it is then. True if it is still there to be seen.
-  async function change(body, message) {
-    let now;
-    try {
-      now = await send("PATCH", path, body);
-    } catch (error) {
-      if (heading.isConnected && [0, 422].includes(error.status)) {
-        await look(); // another admin may have changed it
+  // Send what ends one's own sign-in or rights, and call done() with the answer. If that is lost, the
+  // next request may lead to the sign-in form: so explain it before that, with maybe.
+  function sendAlone(method, address, body, maybe, done) {
+    return alone(async (sendNow) => {
+      let answer;
+      try {
+        answer = await sendNow(method, address, body);
+      } catch (error) {
+        if (error.status === 0 && heading.isConnected) {
+          unsure(error, maybe);
+          await show("It is not known what happened", el("p", null, error.message));
+          if (heading.isConnected) {
+            await lookAgain(refresh);
+          }
+        }
+        throw error;
       }
-      throw error.status === 0
-        ? unsure(error, "The change may have been made all the same.")
-        : error;
-    }
-    if (!heading.isConnected) {
-      return false;
-    }
-    if (own && (now.disabled || now.role !== "admin")) {
+      if (heading.isConnected) {
+        await done(answer);
+      }
+    });
+  }
+
+  function leave(body) {
+    const maybe = body.disabled
+      ? "Your account may have been disabled all the same. Then another admin can enable it again, " +
+        `or the command "localmason-admin user enable ${name}" on the server.`
+      : "You may no longer be an admin all the same. Then another admin can make you one again, " +
+        `or the command "localmason-admin user role ${name} admin" on the server.`;
+    return sendAlone("PATCH", path, body, maybe, async () => {
       await lookAgain(refresh);
-      if (!now.disabled) {
+      if (!body.disabled) {
         say("You are no longer an admin.");
       }
+    });
+  }
+
+  // Send a change, and show the account as it is then. True if it is still there to be seen.
+  async function change(body, message) {
+    const leaving = own && (body.disabled || body.role === "user");
+    let now = null;
+    try {
+      now = await (leaving ? leave(body) : send("PATCH", path, body));
+    } catch (error) {
+      const lost = error.status === 0 && !leaving;
+      if (heading.isConnected && (lost || error.status === 422)) {
+        await look(); // another admin may have changed it
+      }
+      throw lost ? unsure(error, "The change may have been made all the same.") : error;
+    }
+    if (leaving || !heading.isConnected) {
       return false;
     }
     fill(now);
@@ -344,9 +418,7 @@ function parts(user, projects, { heading, own, send, find, refresh }) {
     const role = rights.role();
     const ticked = role === "admin" ? shown.projects : rights.ticked();
     const added = ticked.filter((project) => !shown.projects.includes(project));
-    const taken = projects.filter(
-      (project) => shown.projects.includes(project) && !ticked.includes(project),
-    );
+    const taken = shown.projects.filter((project) => !ticked.includes(project));
     const body = role === shown.role ? {} : { role };
     if (!body.role && added.length + taken.length === 0) {
       say("There is nothing to save.");
@@ -355,9 +427,11 @@ function parts(user, projects, { heading, own, send, find, refresh }) {
     if (body.role === "user") {
       const question = own
         ? "Take away your own admin rights? You can no longer manage users or see the builds of " +
-          "others, and your queued builds of projects that are not ticked are cancelled."
+          "others. Your queued builds of projects that are not ticked are cancelled, and you no " +
+          "longer see the old ones."
         : `Make ${name} a user? They can no longer manage users or see the builds of others, ` +
-          "and their queued builds of projects that are not ticked are cancelled.";
+          "their queued builds of projects that are not ticked are cancelled, and they no longer " +
+          "see the old ones.";
       if (!(await ask(question, own ? "Take them away" : "Make them a user"))) {
         return;
       }
@@ -375,12 +449,7 @@ function parts(user, projects, { heading, own, send, find, refresh }) {
         // The server takes the whole list, so start from that of now: another admin may have
         // changed it.
         const now = (await find()) ?? shown;
-        if (!heading.isConnected) {
-          return;
-        }
-        const kept = now.projects.filter(
-          (project) => projects.includes(project) && !taken.includes(project),
-        );
+        const kept = now.projects.filter((project) => !taken.includes(project));
         body.projects = [...new Set([...kept, ...added])];
       }
       await change(body, `${name} is changed.`);
@@ -396,28 +465,34 @@ function parts(user, projects, { heading, own, send, find, refresh }) {
     if (!(await ask(question, "Reset it"))) {
       return;
     }
+    if (own) {
+      const maybe =
+        "Your password may have been reset all the same. Then you are signed out, and another " +
+        `admin can reset it again, or the command "localmason-admin user reset ${name}" on the ` +
+        "server.";
+      await sendAlone("POST", `${path}/reset`, undefined, maybe, async ({ password }) => {
+        await showPassword(name, password);
+        if (heading.isConnected) {
+          await lookAgain(refresh);
+        }
+      });
+      return;
+    }
     let made;
     try {
       made = await send("POST", `${path}/reset`);
     } catch (error) {
       if (error.status === 0) {
         await inTurn(look);
-        throw unsure(
+        unsure(
           error,
           "The password may have been reset all the same. Reset it again to get one that shows.",
         );
       }
       throw error;
     }
-    if (!heading.isConnected) {
-      return;
-    }
-    // Ask the server nothing before this is closed: one's own sign-in has ended, and the sign-in
-    // form would take its place.
-    await showPassword(name, made.password);
-    if (own && heading.isConnected) {
-      await lookAgain(refresh);
-    } else {
+    if (heading.isConnected) {
+      await showPassword(name, made.password);
       await inTurn(look);
     }
   }
@@ -425,7 +500,7 @@ function parts(user, projects, { heading, own, send, find, refresh }) {
   async function setDisabled(disabled) {
     const question = own
       ? "Disable your own account? You are signed out, your keys stop working, and your queued " +
-        "builds are cancelled. Only another admin can enable it again."
+        "builds are cancelled. Builds that run go on. Only another admin can enable it again."
       : `Disable ${name}? They are signed out, their keys stop working, and their queued builds ` +
         "are cancelled. Builds that run go on.";
     if (disabled && !(await ask(question, "Disable it"))) {
@@ -506,14 +581,14 @@ function giveButton(key, done, { heading, owner, send }) {
       try {
         await send("POST", `${pathOf(owner)}/keys/${key.id}/give`, { to });
       } catch (error) {
-        if (error.status !== 0) {
+        if (error.status === 0) {
+          unsure(error, "The key may have been given all the same.");
+        } else if (error.status !== 404) { // that one is gone, so the list is old
           throw error;
         }
-        message = unsure(error, "The key may have been given all the same.").message;
+        message = error.message;
       }
-      if (receiver.input.isConnected) { // else its dialog is closed, and another may be open
-        closeDialogs();
-      }
+      closeDialogOf(receiver.input);
       await done(message);
     }
 
@@ -535,7 +610,7 @@ function giveButton(key, done, { heading, owner, send }) {
       type: "button",
       className: "quiet",
       "aria-label": `Give ${key.name} to another account`,
-      onclick: give,
+      onclick: oneAtATime(give),
     },
     "Give",
   );
