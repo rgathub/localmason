@@ -33,11 +33,11 @@ localmason check HEAD --project example -- python -m pytest
 `Build N passed` is a pass.
 
 - `Build N failed: exit code ...` and nothing after the number, with `Step: the command` above it: the
-  command itself failed. Only this can be a result of the code, and not if the log shows that a download
-  failed, as when `mvn test` fetches a package. `localmason logs N` prints the whole log.
+  command itself failed. Only this can be a result of the code, and not if the log shows that it failed for a
+  reason outside the code, such as the network. `localmason logs N` prints the whole log.
 - Any other failure may have nothing to do with the code: "disk limit", which another build of the project can
   cause too, "out of memory", or `Step: setup command ...`, such as a download that failed. Read the reason and
-  the log first. Change no code for a download or limit problem. If it happens again, tell the user.
+  the log first. Change no code for a network or limit problem. If it happens again, tell the user.
 - 120: trouble with the server, or the build could not be run. It says nothing about the code, so do not
   change code because of it. If the last line is `Build N ended in error`, read its reason, which may ask you
   to send the build again. If the connection was lost, use `localmason watch N`. If no build number was printed,

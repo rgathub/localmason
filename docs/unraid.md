@@ -240,7 +240,9 @@ echo "STOPPED: do not start the new version"
 ```
 
 It stops at the first thing that fails, and if `before-0.2.0` is there already. After `STOPPED`, the old server
-can go on: `docker start localmason`. Before you try again, delete the folder `copying` if it is there.
+can go on: `docker start localmason`. If the new version runs already, the upgrade is done: leave it. Before you
+try again, delete the folder `copying` if it is there. If you upgrade again after going back, first rename
+`before-0.2.0` and `after-0.2.0`.
 
 After `DONE`, run the command of step 7 with the new version. Keys, builds and logs are in `data` and stay. Builds
 that run go on meanwhile.
@@ -254,7 +256,8 @@ uv tool install --reinstall .
 ### Go back
 
 This puts the whole of `data` and `config` aside as `after-0.2.0`, and a copy of `before-0.2.0` in their place.
-So no old database file ever gets beside a newer one, which could damage the database:
+So no old database file ever gets beside a newer one, which could damage the database. Wait until no build
+runs, as the workspaces are moved away too:
 
 ```text
 cd /mnt/cache/appdata/localmason &&
@@ -271,9 +274,14 @@ echo "DONE: start the old version" ||
 echo "STOPPED: do not start the old version"
 ```
 
-It stops at the first thing that fails, and changes nothing if the copy is not there or `after-0.2.0` is. Before
-you try again, delete the folder `restoring` if it is there. If there is no container `localmason`, leave out
-the line that stops it.
+It stops at the first thing that fails, and changes nothing if the copy is not there or `after-0.2.0` is. If there
+is no container `localmason`, leave out the line that stops it. After `STOPPED`, look for these folders:
+
+- Only `restoring` is there: delete it before you try again.
+- Both `restoring` and `after-0.2.0` are there: delete nothing, and do not run the block again. Move `data` and
+  `config` to `after-0.2.0`, each only if it is not in there yet. Then move `data` and `config` from `restoring` to
+  their place, and start the old version.
+- Only `after-0.2.0` is there: it is from an earlier time. Keep it, and rename it if you want to go back again.
 
 After `DONE`, run the command of step 7 with the old version. Then:
 
@@ -294,12 +302,15 @@ Back up these:
 | `data/logs` | The logs, if you want to keep them |
 
 Stop the server while you copy the database, so that its files fit together: `docker stop localmason`, copy,
-`docker start localmason`. Keep the folders `data` and `config` in the backup. To restore it, put it beside
-`data` as a folder such as `before-0.2.0`, and follow [Go back](#go-back).
+`docker start localmason`. Keep the folders `data` and `config` in the backup.
+
+To restore it, rename `before-0.2.0` and `after-0.2.0` if they are there. Put the backup's `data` and `config` into a
+new folder with exactly the name `before-0.2.0`, and follow [Go back](#go-back). Start the version that the backup
+was made with. Put `server.env` back separately.
 
 Leave out the rest of `data`. `workspaces` and `cache` can be very large and change all the time. `scratch`,
 `uploads` and `trash` are only for the moment, and `server.lock` is empty. If you use a backup tool for
-`appdata`, exclude these folders there.
+`appdata`, exclude these folders there, and also in `after-0.2.0/data`, or delete them in that one.
 
 The server deletes the records and logs of builds after 30 days (`keep_days`).
 
