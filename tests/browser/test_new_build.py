@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from conftest import account_is_shown
 from playwright.sync_api import expect
 from test_builds import BUILDS, sent
 from test_page_signin import heading, sign_in
@@ -140,6 +141,7 @@ def test_an_answer_after_the_form_was_left(signed_in, hold, next_one):
     press(page)
     held.wait()
     page.get_by_role("link", name="Account").click()
+    account_is_shown(page)
     if next_one:
         page.get_by_role("button", name="Sign out").click()
         sign_in(page, next_one)

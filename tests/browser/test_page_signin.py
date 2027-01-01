@@ -115,6 +115,7 @@ def test_the_focus_after_signing_in(start_site, page):
     page.keyboard.press("Enter")
     expect(heading(page, "Builds")).to_be_focused()
     page.get_by_role("link", name="Account").click()
+    account_is_shown(page)
     page.get_by_role("button", name="Sign out").click()
     expect(heading(page, "Sign in")).to_be_visible()
     sign_in(page, "dora", NEW)
