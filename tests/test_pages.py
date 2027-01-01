@@ -2,7 +2,9 @@
 
 # ruff: noqa: F811 - the fixtures are imported
 import logging
+import re
 from html.parser import HTMLParser
+from pathlib import Path
 
 import pytest
 from test_app import bearer, server, web  # noqa: F401 - fixtures
@@ -91,21 +93,64 @@ class Page(HTMLParser):
             self.tags[-1][2].append(data)
 
 
-def test_the_page_has_nothing_inline():
-    page = Page(text("index.html"))
-    for tag, attributes, content in page.tags:
-        assert tag != "style"
-        assert not [name for name in attributes if name == "style" or name.startswith("on")], tag
-        if tag == "script":
-            assert attributes.get("src") and not content
+# What could run text as code, make elements or styles from it, or load something from elsewhere.
+FORBIDDEN = {
+    ".js": [
+        *(r"innerHTML", r"outerHTML", r"insertAdjacentHTML", r"setHTMLUnsafe", r"srcdoc"),
+        *(r"createContextualFragment", r"DOMParser", r"document\s*\.\s*write"),
+        *(r"\beval\s*\(", r"\bFunction\s*\(", r"\bset(Timeout|Interval)\s*\(\s*[\"'`]"),
+        *(r"setAttribute\(\s*[\"'`](style|on)", r"javascript:", r"https?://", r"[\"'`]//"),
+    ],
+    ".css": [r"@import", r"https?://", r"url\(\s*[\"']?\s*//"],
+    ".html": [r"javascript:", r"https?://", r"srcdoc", r"(src|href)\s*=\s*[\"']?\s*//"],
+}
+FORBIDDEN[".svg"] = FORBIDDEN[".html"] + FORBIDDEN[".css"]
+
+
+def dangers(name, source):
+    """What a file has that the page must not have."""
+    kind = Path(name).suffix
+    if kind == ".svg":  # the namespace is only a name
+        source = source.replace('xmlns="http://www.w3.org/2000/svg"', "")
+    found = [pattern for pattern in FORBIDDEN[kind] if re.search(pattern, source, re.IGNORECASE)]
+    if kind in (".html", ".svg"):
+        for tag, attributes, content in Page(source).tags:
+            if tag == "style" or (tag == "script" and (content or not attributes.get("src"))):
+                found.append(tag)
+            found += [name for name in attributes if name == "style" or name.startswith("on")]
+    return found
+
+
+def test_the_page_has_nothing_inline_and_nothing_dangerous():
     for name, _ in FILES.values():
-        source = text(name)
-        if name.endswith(".js"):
-            for word in (
-                *("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("),
-                *("http://", "https://"),
-            ):
-                assert word not in source, (name, word)
-        else:  # nothing is loaded from elsewhere; the namespace of SVG is only a name
-            source = source.replace('xmlns="http://www.w3.org/2000/svg"', "")
-            assert "http://" not in source and "https://" not in source, name
+        assert dangers(name, text(name)) == [], name
+
+
+@pytest.mark.parametrize(
+    ("name", "source"),
+    [
+        ("a.js", "box.innerHTML = text"),
+        ("a.js", "eval (text)"),
+        ("a.js", "new Function(text)"),
+        ("a.js", "setTimeout( 'go()', 1)"),
+        ("a.js", 'box.setAttribute("style", text)'),
+        ("a.js", 'box.setAttribute("onclick", text)'),
+        ("a.js", "range.createContextualFragment(text)"),
+        ("a.js", "new DOMParser()"),
+        ("a.js", "box.setHTMLUnsafe(text)"),
+        ("a.js", "frame.srcdoc = text"),
+        ("a.js", 'link.href = "javascript:go()"'),
+        ("a.js", 'import "//elsewhere/a.js"'),
+        ("a.css", '@import "a.css";'),
+        ("a.css", "a { background: url( '//elsewhere/a.png') }"),
+        ("a.html", '<script src="//elsewhere/a.js"></script>'),
+        ("a.html", "<script>go()</script>"),
+        ("a.html", '<p onclick="go()">'),
+        ("a.svg", '<svg onload="go()"/>'),
+        ("a.svg", '<svg><rect style="fill: red"/></svg>'),
+        ("a.svg", "<svg><style>a {}</style></svg>"),
+        ("a.svg", "<svg><script>go()</script></svg>"),
+    ],
+)
+def test_what_the_page_must_not_have_is_found(name, source):
+    assert dangers(name, source)

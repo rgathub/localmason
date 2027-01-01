@@ -21,6 +21,11 @@
   box-sizing: border-box;
 }
 
+/* Also where a rule below sets another display. */
+[hidden] {
+  display: none !important;
+}
+
 body {
   margin: 0 auto;
   max-width: 70rem;
@@ -28,7 +33,19 @@ body {
   background: var(--background);
   color: var(--text);
   font: 100%/1.5 system-ui, sans-serif;
+  overflow-wrap: break-word;
+}
+
+/* For text that may be one very long word. Unlike above, a table gets narrower with it. */
+.long {
   overflow-wrap: anywhere;
+}
+
+/* Without JavaScript nothing is loading. */
+@media (scripting: none) {
+  #loading {
+    display: none;
+  }
 }
 
 header {
