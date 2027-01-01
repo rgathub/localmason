@@ -666,6 +666,16 @@ def test_the_default_admin_is_made_once(accounts):
     assert accounts.sign_in("admin", "localmason", False) is None
 
 
+def test_a_disabled_default_admin_is_no_danger(accounts):
+    accounts.create_default_admin()
+    accounts.create_user("anna", Role.ADMIN)
+    accounts.change_user("admin", disabled=True)
+    assert accounts.sign_in("admin", "localmason", False) is None
+    assert not accounts.has_default_password()
+    accounts.change_user("admin", disabled=False)
+    assert accounts.has_default_password()
+
+
 def test_an_admin_made_meanwhile_stays_the_only_one(path, accounts, monkeypatch):
     def hash_slowly(password, hash_password=passwords.hash_password):
         monkeypatch.setattr(accounts_module, "hash_password", hash_password)

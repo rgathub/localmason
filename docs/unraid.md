@@ -136,7 +136,7 @@ nano config/localmason.toml
   mounts as `/data`.
 - `network` is the network of builds. Set it to `"localmason"` if you made one in step 4.
 - `sign_in_from_host` stays `false` on Unraid and on other Linux machines. Docker Desktop and the like need
-  `true`: see [who can sign in](#who-can-sign-in).
+  `true`, but only after step 8: see [who can sign in](#who-can-sign-in).
 - `[limits]` says how much LocalMason may use in all. The example has 14 CPUs and 32 GB: change that to what
   your machine can spare.
 - `[projects.…]` are your projects. Delete the examples that you do not need. See [projects.md](projects.md).
@@ -181,9 +181,9 @@ docker run -d --init --name localmason --restart unless-stopped \
 Leave out the `--env-file` line if you have no token.
 
 If you use Docker Compose, [docker-compose.yml](../docker-compose.yml) does the same: run
-`docker compose up -d --build` in the folder `source`, after steps 1 to 6 and after each upgrade of the source. It
-builds the image under the version that the file names, and older images stay. It reads the token from `server.env`
-if that file is there.
+`docker compose up -d --build` in the folder `source`, after steps 1 to 6. It builds the image under the name in the
+line `image:`. For an [upgrade](#upgrade), that name has to be a new one, or the old image loses it. It reads the
+token from `server.env` if that file is there.
 
 - `--cpus` and `--memory` must not be more than `server_cpus` and `server_memory` in the configuration. The
   server refuses to start without these limits, because the limit for LocalMason as a whole counts on them.
@@ -219,6 +219,16 @@ The first command prints a new password, which you also have to change when you 
 key. Each is shown only this once. The server keeps no more than a hash of them. Keep the key for step 9. If you
 lose the password, run `user reset` again. As long as the default password works, the server writes a warning to
 its log at each start.
+
+Then make sure that nobody was there before you. A new password does not remove what somebody else has made:
+
+```text
+docker exec localmason localmason-admin user list
+docker exec localmason localmason-admin key list
+```
+
+A new server shows only the account `admin` and your own key. If there is anything else, somebody took the server
+over: stop and remove the container, empty the folder `data`, and go on from step 7.
 
 - A **user** may send builds to the projects that you allow, and sees, follows and cancels only their own
   builds.
@@ -329,7 +339,7 @@ builds would end in error, and their containers would stay and go on outside the
 ## Upgrade
 
 If your server has no accounts yet, also read [what is new for you](#from-a-server-without-accounts) before you
-begin. `docker exec localmason localmason-admin user list` then ends with an error.
+begin. `docker exec localmason localmason-admin user list` then ends with an error, or prints nothing.
 
 On your PC, make and copy the new `localmason.tar` as in step 2. Then, on the server, unpack it into an empty
 `source` folder and build the image under a name that the old one does not have. Here 0.2.0 stands for the new
@@ -363,8 +373,9 @@ can go on: `docker start localmason`. If the new version runs already, the upgra
 try again, delete the folder `copying` if it is there. If you upgrade again after going back, first rename
 `before-0.2.0` and `after-0.2.0`.
 
-After `DONE`, run the command of step 7 with the new version. Keys, builds and logs are in `data` and stay. Builds
-that run go on meanwhile.
+After `DONE`, run the command of step 7 with the new version. With Docker Compose, first put the new name into the
+line `image:` of `docker-compose.yml` in the new `source` folder, each time that you upgrade. Keys, builds and logs
+are in `data` and stay. Builds that run go on meanwhile.
 
 Update the client on each PC as well, in the same copy of the repository:
 
@@ -387,7 +398,9 @@ Do these once the new version runs:
 - Your keys go on working, and nothing has to change on your PCs. At its first start, the new version makes the
   account `admin`, which gets all keys and builds. From then on, a key sees only its owner's builds.
 - Replace the default password of that account at once, with the first command of
-  [step 8](#8-secure-the-admin-and-create-a-key), `user reset`. Skip the second, as you have keys.
+  [step 8](#8-secure-the-admin-and-create-a-key), `user reset`. Skip the second, as you have keys. Then look at
+  `user list` and `key list`, as it says there. If there is an account other than `admin`, or a key that you do not
+  know, somebody was there before you: [go back](#go-back), and upgrade again.
 - If some keys are used by other people, make an account for each person and give it their keys. Name after
   `--project` every project that they send builds to. Until you have done this, their key counts as yours.
 
@@ -494,7 +507,8 @@ memory = "4g"
 ```
 
 In the run command, change the name to `--name localmason-dev`, the port to `-p 8091:8090`, and the folders to
-those in `/mnt/cache/appdata/localmason-dev`. It has its own accounts and keys.
+those in `/mnt/cache/appdata/localmason-dev`. It has its own accounts and keys, and starts with the default password
+too: do step 8 for it as well, with `docker exec localmason-dev` in place of `docker exec localmason`.
 
 The instance name is part of the name and labels of its build containers, such as
 `localmason-build-7-1-dev`, so neither server touches the builds of the other. Never run two servers with the

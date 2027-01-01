@@ -269,9 +269,9 @@ class Accounts:
     def has_default_password(self) -> bool:
         """Whether anybody could still take over the default admin. Takes as long as a sign-in."""
         row = self._find(DEFAULT_ADMIN)
-        return bool(
-            row and row["must_change"] and check_password(DEFAULT_PASSWORD, row["password"])
-        )
+        if row is None or row["disabled"] or not row["must_change"]:
+            return False
+        return check_password(DEFAULT_PASSWORD, row["password"])
 
     def change_user(
         self,
