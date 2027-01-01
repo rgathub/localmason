@@ -134,9 +134,11 @@ def test_the_servers_gateway_only_if_it_is_allowed(address):
 def test_the_servers_gateway_if_it_is_on_the_network_of_the_builds():
     """As on Docker Desktop, where all are on the network "bridge"."""
     gateways = frozenset({"198.51.100.1"})
+    assert "sign_in_from_host" in refused_from("198.51.100.1", BUILDS, gateways, False)
     assert refused_from("198.51.100.1", BUILDS, gateways, True) is None
-    for address, from_host in (("198.51.100.1", False), ("198.51.100.7", True)):
-        assert "network of the builds" in refused_from(address, BUILDS, gateways, from_host)
+    for from_host in (False, True):
+        why = refused_from("198.51.100.7", BUILDS, gateways, from_host)
+        assert why == "nobody can sign in from the network of the builds"
 
 
 @pytest.mark.parametrize("address", [HOME, "203.0.113.1"])

@@ -101,14 +101,14 @@ def refused_from(
         return "Docker has not answered yet"
     if not network.subnets:
         return "Docker does not tell which addresses builds have"
-    is_gateway = str(source) in gateways
-    if is_gateway and from_host:  # also on the network of the builds, as on Docker Desktop
-        return None
-    if any(source in ip_network(subnet, strict=False) for subnet in network.subnets):
-        return "nobody can sign in from the network of the builds"
-    if is_gateway:
+    # Before the subnets: the gateway is in them if the server is on the network of the builds.
+    if str(source) in gateways:
+        if from_host:  # also on that network, as on Docker Desktop
+            return None
         return (
             "nobody can sign in from the Docker host, as builds look the same: "
             "sign_in_from_host in the server's configuration allows it"
         )
+    if any(source in ip_network(subnet, strict=False) for subnet in network.subnets):
+        return "nobody can sign in from the network of the builds"
     return None
