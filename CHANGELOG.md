@@ -14,6 +14,8 @@ says what is new for you.
 - A new server starts with the admin `admin` and the password `localmason`, which has to be changed at the first
   sign-in. Until then the server warns in its log.
 - A web page on the server to sign in, change the password, and make and revoke one's own keys.
+- On the page one can watch the queue and the builds with their logs, cancel builds, start them from GitHub and ask
+  whether a branch, tag or commit has passed. Admins can pause the queue and move a waiting build to its front there.
 - Signed-in admins can pause the queue, also over a restart, and move a waiting build to its front, over the API.
 - Signed-in admins can make keys for others and give a key to another account, over the API.
 - Over the API one can ask whether a branch, tag or commit on GitHub has passed, also if its files were uploaded.

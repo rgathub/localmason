@@ -57,6 +57,9 @@ RULES: dict[tuple[str, str], Who] = {
     ("GET", "/page/dom.js"): Who.ANYONE,
     ("GET", "/page/signin.js"): Who.ANYONE,
     ("GET", "/page/account.js"): Who.ANYONE,
+    ("GET", "/page/builds.js"): Who.ANYONE,
+    ("GET", "/page/build.js"): Who.ANYONE,
+    ("GET", "/page/newbuild.js"): Who.ANYONE,
     ("GET", "/page/style.css"): Who.ANYONE,
     ("GET", "/page/icon.svg"): Who.ANYONE,
 }

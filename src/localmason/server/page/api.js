@@ -2,6 +2,8 @@
 
 const TOKEN = "localmason-token";
 const PATIENCE = 60_000; // milliseconds: a question to GitHub can take long
+const REGULAR_PATIENCE = 15_000; // for what is asked again and again
+const AGAIN = 2000; // milliseconds after trouble
 
 // The one text for a server that cannot be reached. Add "Trying again…" only where that is true.
 export const AWAY = "The server does not answer.";
@@ -50,7 +52,7 @@ function end(sent) {
   }
 }
 
-async function send(method, path, body, sent) {
+async function send(method, path, body, sent, patience = PATIENCE) {
   const headers = {};
   if (sent) {
     headers.Authorization = `Bearer ${sent}`;
@@ -64,7 +66,7 @@ async function send(method, path, body, sent) {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(PATIENCE),
+      signal: AbortSignal.timeout(patience),
     });
     text = await response.text();
   } catch {
@@ -94,15 +96,15 @@ async function send(method, path, body, sent) {
 
 // Send a request and return the data of the answer, or null if it has none. The path is without
 // /api/v1, and body is anything that JSON can hold. Throws an ApiError.
-export async function call(method, path, body) {
+export async function call(method, path, body, patience) {
   const sent = token;
   try {
-    return await send(method, path, body, sent);
+    return await send(method, path, body, sent, patience);
   } catch (error) {
     if (error.status === 401) {
       await changing;
       if (sent && sent === replaced && token) {
-        return call(method, path, body); // it was under way while the password was changed
+        return call(method, path, body, patience); // it was under way while the password was changed
       }
       end(sent);
     }
@@ -153,4 +155,73 @@ export async function changePassword(old, password) {
     }
     throw error;
   }
+}
+
+// Get what repeat() asks for, without waiting long: a server that is gone should show soon.
+export function look(path) {
+  return call("GET", path, undefined, REGULAR_PATIENCE);
+}
+
+// Call ask at once and then again and again, each time so many milliseconds after its end as it
+// returns, until it returns null. Never twice at the same time, and not while the tab is hidden.
+// trouble gets a message while the server does not answer as it should, and "" once it does.
+// Returns {now, stop}: now() asks at once, or right after what is under way. After stop() an
+// answer may still come, which ask has to drop.
+export function repeat(ask, trouble) {
+  let timer, busy, again, over;
+
+  async function turn() {
+    clearTimeout(timer);
+    if (busy) {
+      again = true;
+      return;
+    }
+    if (over || document.hidden) {
+      return;
+    }
+    busy = true;
+    again = false;
+    let pause = null;
+    try {
+      pause = await ask();
+      if (!over) {
+        trouble("");
+      }
+    } catch (error) {
+      if (!over) {
+        if (error.status === undefined) { // a mistake of the page, for the console
+          trouble("This page has a problem and shows nothing new. Load it again.");
+          throw error;
+        }
+        trouble(`${error.message.replace(/\.$/, "")}. Trying again…`);
+        pause = error.retryAfter ? error.retryAfter * 1000 : AGAIN;
+      }
+    } finally {
+      busy = false;
+      if (pause === null) {
+        stop();
+      }
+    }
+    if (again) {
+      turn();
+    } else if (!over) {
+      timer = setTimeout(turn, pause);
+    }
+  }
+
+  function seen() {
+    if (!document.hidden) {
+      turn();
+    }
+  }
+
+  function stop() {
+    over = true;
+    clearTimeout(timer);
+    document.removeEventListener("visibilitychange", seen);
+  }
+
+  document.addEventListener("visibilitychange", seen);
+  turn();
+  return { now: turn, stop };
 }

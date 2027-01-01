@@ -2,7 +2,10 @@
 
 import { AWAY, onSignedOut, session, signOut } from "./api.js";
 import { account } from "./account.js";
+import { build } from "./build.js";
+import { builds } from "./builds.js";
 import { closeDialogs, el } from "./dom.js";
+import { newBuild } from "./newbuild.js";
 import { showFirstPassword, showSignIn } from "./signin.js";
 
 const RETRY = 2000; // milliseconds between tries to reach the server at the start
@@ -11,7 +14,7 @@ const HOME = "#/";
 const anybody = () => true;
 const admins = (who) => who.role === "admin";
 const MENU = [
-  ["Builds", HOME, /^#\/(builds\/.*)?$/, anybody],
+  ["Builds", HOME, /^#\/((builds|new)(\/.*)?)?$/, anybody],
   ["Users", "#/users", /^#\/users/, admins],
   ["Account", "#/account", /^#\/account$/, anybody],
 ];
@@ -120,8 +123,10 @@ async function goOut() {
 
 // Placeholders, until these views are made.
 const only = (title) => (place) => place.replaceChildren(el("h1", null, title));
-view(/^#\/$/, only("Builds"));
-view(/^#\/builds\/(\d{1,18})$/, (place, _, id) => only(`Build ${id}`)(place));
+view(/^#\/$/, builds);
+view(/^#\/builds\/(\d{1,18})$/, build);
+view(/^#\/new$/, newBuild);
+view(/^#\/new\/(\d{1,18})$/, newBuild); // filled as this build
 view(/^#\/users$/, only("Users"), admins);
 view(/^#\/users\/([^/]+)$/, only("Users"), admins);
 view(/^#\/account$/, (place, who) =>

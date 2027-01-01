@@ -168,6 +168,8 @@ def test_sign_out_while_the_server_is_away(signed_in):
 @pytest.mark.parametrize("how", ["request", "reload"])
 def test_a_sign_in_that_ends(site, signed_in, watch, how):
     page = signed_in("anna", "#/builds/1")
+    for status in (404, 401):  # there is no such build, and it is asked for on its own as well
+        watch.expect(status, "/api/v1/builds/1")
     expect(heading(page, "Build 1")).to_be_visible()
     watch.expect(401, SESSION)
     accounts = site.store.accounts
