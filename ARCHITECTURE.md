@@ -66,6 +66,7 @@ In `server/`:
   the limits and the form of errors, for every request. **`access.py`**: the table of who may do what.
 - **`account_api.py`**: the routes `/session`, `/keys` and `/users`: signing in, and managing keys and accounts.
   **`signin.py`**: waiting after wrong passwords, and where a sign-in may come from.
+- **`pages.py`**: the files of the web page, in `page/`, served without a key and with a strict content policy.
 - **`queue_api.py`**: the routes `/queue`, `/projects` and `/builds/{id}/first`: what the queue looks like, pausing it
   and moving a build to its front.
 - **`engine.py`**: the queue and the builds: scheduling, running, cancelling, recovery and cleaning up.

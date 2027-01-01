@@ -59,6 +59,7 @@ from localmason.server.http import (
     explain,
     no_build,
 )
+from localmason.server.pages import page_routes
 from localmason.server.queue_api import queue_routes
 from localmason.server.runner import DockerRunner
 from localmason.server.store import Store, unknown_project
@@ -479,6 +480,7 @@ def create_app(
 
     app.include_router(account_routes(config, store, engine, threads))
     app.include_router(queue_routes(config, store, engine, threads))
+    app.include_router(page_routes())
     return app
 
 

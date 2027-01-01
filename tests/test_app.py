@@ -256,7 +256,7 @@ ROUTES = [
     ("POST", f"{BUILDS}/1/cancel"),
     ("GET", f"{BUILDS}/1/events"),
     ("GET", f"/api/v1/passes?project=example&tree={TREE}&command=test"),
-    ("GET", "/"),
+    ("HEAD", "/"),
     ("GET", "/docs"),
     ("GET", "/openapi.json"),
     ("GET", "/nothing"),

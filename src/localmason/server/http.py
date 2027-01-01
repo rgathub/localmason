@@ -27,6 +27,7 @@ from localmason.server import access
 from localmason.server.accounts import Accounts, Caller
 from localmason.server.config import MIB
 from localmason.server.engine import INTERNAL_ERROR, Engine
+from localmason.server.pages import FILES as PAGE_FILES
 from localmason.server.store import Store
 
 API = "/api/v1"
@@ -433,7 +434,7 @@ def _is_regular(scope: Scope, status: int | None) -> bool:
     """Whether a request is one of very many, and went well, so that its line can be left out."""
     if status != 200:
         return False
-    if scope["path"] == HEALTH:
+    if scope["path"] == HEALTH or scope["path"] in PAGE_FILES:
         return True
     caller = scope.get("state", {}).get("caller")
     asks_as_page = scope["method"] == "GET" and caller is not None and caller.signed_in
