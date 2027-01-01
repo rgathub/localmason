@@ -40,6 +40,7 @@ from localmason.server.workspace import (
 )
 from localmason.source import Entry, SourceError, read_zip, unpack
 
+PAUSED = "the queue is paused"
 LOW_DISK = "low disk space on the server"
 NO_DOCKER = "waiting for Docker to answer"
 UNKNOWN_DISK = "the server cannot read its free disk space"
@@ -75,6 +76,17 @@ class Timing:
     sweep: float = 600  # between deletions of leftovers and old builds
     settle: float = 5  # for a shutdown of the whole machine to reach this server, too
     close: float = 3  # for threads to end when the server stops
+
+
+@dataclass(frozen=True)
+class Usage:
+    """What the builds that run have reserved, and all there is for builds. Sizes are in bytes."""
+
+    cpus: float
+    all_cpus: float
+    memory: int
+    all_memory: int
+    free_disk: int | None  # None if it cannot be read
 
 
 @dataclass(frozen=True)
@@ -285,6 +297,60 @@ class Engine:
                 self._stop(run, CANCELLED)
             return view
 
+    def move_first(self, build_id: int, check: Callable[[], object]) -> BuildView:
+        """Put a queued build before all others that wait.
+
+        Raises KeyError for an unknown build, and ConflictError for one that is not queued. As for
+        pause() and resume(), check is called in the transaction of the change, and raises if the
+        caller may not make it any more.
+        """
+        with self._lock, self._store.db.transaction():
+            check()
+            moved = self._store.move_first(build_id)
+            view = self._store.get(build_id)
+            if view is None:
+                raise KeyError(build_id)
+            if not moved:
+                raise ConflictError(f"build {build_id} is not queued any more: {view.state}")
+        self._wake.set()
+        return view
+
+    def pause(self, user: str, check: Callable[[], object]) -> bool:
+        """Start no more builds until resume(), also after a restart. Those that run go on.
+
+        Returns False if the queue was paused already.
+        """
+        with self._lock, self._store.db.transaction():
+            check()
+            changed = self._store.paused() is None
+            self._store.pause(user)
+        self._wake.set()
+        return changed
+
+    def resume(self, check: Callable[[], object]) -> bool:
+        """Returns False if the queue was not paused."""
+        with self._lock, self._store.db.transaction():
+            check()
+            changed = self._store.paused() is not None
+            self._store.resume()
+        self._wake.set()
+        return changed
+
+    def usage(self) -> Usage:
+        try:
+            free_disk = self._free_disk()
+        except Exception:  # which the scheduler logs
+            free_disk = None
+        with self._lock:
+            runs = list(self._runs.values())
+        return Usage(
+            cpus=sum(run.cpus for run in runs),
+            all_cpus=self._config.build_cpus,
+            memory=sum(run.memory for run in runs),
+            all_memory=self._config.build_memory,
+            free_disk=free_disk,
+        )
+
     def look_again(self) -> None:
         """Look at the queue now, as after an account was changed."""
         self._wake.set()
@@ -391,7 +457,7 @@ class Engine:
             self._wake.wait(self._timing.poll)
 
     def _start_ready(self) -> None:
-        """Start builds in the order received, up to the first that has to wait."""
+        """Start builds in the order of the queue, up to the first that has to wait."""
         no_disk = None
         try:
             if self.low_disk():
@@ -406,6 +472,7 @@ class Engine:
             # An admin may have changed an account, also from another process.
             for view, reason in self._store.unwelcome():
                 self._end_queued(view, _Outcome(State.CANCELLED, reason=reason))
+            held = PAUSED if self._store.paused() else no_disk  # what all of them wait for
             waiting = 0
             for view in self._store.queued():
                 try:
@@ -414,14 +481,14 @@ class Engine:
                     self._end_queued(view, _Outcome(State.ERROR, reason=str(error)))
                     continue
                 hold = self._cache_holds.get(project.name)
-                if not (waiting or no_disk or hold) and self._fits(view.id, project):
+                if not (waiting or held or hold) and self._fits(view.id, project):
                     self._launch(view, project)
                     continue
                 waiting += 1
-                reason = no_disk or _waiting_for(waiting)
-                if not (no_disk or self._containers_known):
+                reason = held or _waiting_for(waiting)
+                if not (held or self._containers_known):
                     reason = NO_DOCKER
-                elif hold and waiting == 1 and not no_disk:
+                elif hold and waiting == 1 and not held:
                     reason = hold.reason
                 if view.waiting_reason != reason:
                     self._store.update(view.id, waiting_reason=reason)
@@ -488,6 +555,7 @@ class Engine:
                 memory=project.memory,
                 timeout=project.timeout,
             )
+            logger.info("build %s of %s starts", view.id, view.user or view.client)
             self._spawn(f"build {run.id}", self._work, run, 0, 0)
         except Exception:
             del self._runs[view.id]
@@ -603,9 +671,27 @@ class Engine:
         # A stop during the start may have been too early to see the container.
         if self._interrupted(run):
             self._halt(run)
+        self._remove_steps_before(run, step)
         result = self._follow(run, step)
         self._settle_if_killed(run, result)
         return result
+
+    def _remove_steps_before(self, run: _Run, step: int) -> None:
+        """Else the containers of a build's steps would all be listed until it ends.
+
+        Not before this step is stored: until then a server that starts again needs the result of
+        the one before, which only its container has. Docker may take long, and the output of this
+        step should not wait for that.
+        """
+
+        def remove():
+            try:
+                self._runner.remove_before(run.id, step)
+            except Exception as error:  # they go at the next step, or at the end
+                logger.warning("build %s: %s", run.id, error)
+
+        if step > 1:
+            self._spawn(f"build {run.id}, steps before {step}", remove)
 
     def _follow(self, run: _Run, step: int) -> StepResult:
         """Copy the output of a step to the log until it ends, and return its result."""
@@ -664,6 +750,7 @@ class Engine:
         found = self._find(run, step)
         if found is None:
             raise _Unusable("the build's container was gone after a server restart")
+        self._remove_steps_before(run, step)
         run.clock_stopped = ended = found == "exited"
         with self._lock:
             self._check_open()

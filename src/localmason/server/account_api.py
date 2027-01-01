@@ -6,7 +6,6 @@ logged, with who did it, and never with a secret. Changes by localmason-admin ar
 
 import logging
 import math
-from collections import Counter
 from collections.abc import Callable, Iterable
 from datetime import date, datetime
 from typing import Annotated
@@ -16,11 +15,10 @@ from fastapi import Path as InPath
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException
 
-from localmason.server import access
-from localmason.server.accounts import AccountError, Accounts, Caller, Role, User
+from localmason.server.accounts import AccountError, Accounts, Caller, Key, Role, User
 from localmason.server.config import Config
 from localmason.server.engine import Engine
-from localmason.server.http import API, Threads, nobody, unavailable
+from localmason.server.http import API, Places, Rights, Threads
 from localmason.server.passwords import MOST, check_rules
 from localmason.server.signin import Patience, own_gateways, refused_from, same_address
 from localmason.server.store import Store
@@ -55,6 +53,10 @@ class NewPassword(_Body):
 
 class NewKey(_Body):
     name: Name
+
+
+class Receiver(_Body):
+    to: Name
 
 
 class NewUser(_Body):
@@ -115,23 +117,15 @@ class Passwords:
     def __init__(self, patience: Patience):
         self._patience = patience
         self._threads = Threads(AT_ONCE)
-        self._going: Counter[str] = Counter()  # by address, and those that wait, too
-
-    def _check_room(self, address: str) -> None:
-        if (
-            self._going.total() >= AT_ONCE + WAITING
-            or self._going[same_address(address)] >= FROM_ONE_ADDRESS
-        ):
-            raise unavailable("the server is checking other passwords: try again shortly", 5)
+        self._places = Places(
+            AT_ONCE + WAITING,
+            FROM_ONE_ADDRESS,
+            "the server is checking other passwords: try again shortly",
+        )
 
     async def run[T](self, address: str, call: Callable[..., T], *args) -> T:
-        self._check_room(address)
-        place = Counter([same_address(address)])
-        self._going += place
-        try:
+        with self._places.take(same_address(address)):
             return await self._threads.run(call, *args)
-        finally:
-            self._going -= place  # which also forgets an address that has none left
 
     async def check[T](self, name: str, address: str, call: Callable[..., T | None], *args) -> T:
         """Make a call that returns None if the password is wrong, unless it is too early."""
@@ -141,7 +135,7 @@ class Passwords:
                 f"too many wrong passwords: try again in {wait} seconds",
                 {"Retry-After": str(wait)},
             )
-        self._check_room(address)  # before it counts as a try
+        self._places.check(same_address(address))  # before it counts as a try
         self._patience.begin(name, address)
         try:
             found = await self.run(address, call, *args)
@@ -181,24 +175,11 @@ def account_routes(config: Config, store: Store, engine: Engine, threads: Thread
     accounts = store.accounts
     passwords = Passwords(Patience())
 
-    def as_now(request: Request) -> Caller:
-        """The caller, unless it has lost the right to this request since it was begun."""
-        caller = accounts.again(request.state.caller)
-        if caller is None:
-            raise nobody()
-        if why := access.refusal(access.rule(request.method, request.scope["path"]), caller):
-            raise HTTPException(403, why)
-        return caller
-
-    async def check_again(request: Request) -> None:
-        """Gate has checked the caller, but before the body came, which can take any time."""
-        if hasattr(request.state, "caller"):  # not for who signs in
-            request.state.caller = await threads.run(as_now, request)
-
-    # A change is made in another thread call, before which the caller may lose the right to it.
-    # So as_now() is called again in the transaction of the change. Only signing out and a new
-    # password do without: they look at the sign-in itself.
-    routes = APIRouter(prefix=API, dependencies=[Depends(check_again)])
+    rights = Rights(accounts, threads)
+    # Called again in the transaction of each change. Only signing out and a new password do
+    # without: they look at the sign-in itself.
+    as_now = rights.as_now
+    routes = APIRouter(prefix=API, dependencies=[Depends(rights.check_again)])
 
     def session_of(caller: Caller) -> Session:
         return Session(
@@ -266,27 +247,31 @@ def account_routes(config: Config, store: Store, engine: Engine, threads: Thread
     async def list_keys(request: Request) -> list[KeyView]:
         return await threads.run(_keys, accounts, request.state.caller.user)
 
-    @routes.post("/keys", status_code=201)
-    async def create_key(request: Request, body: NewKey) -> CreatedKey:
-        user = request.state.caller.user
+    def create(request: Request, user: str, name: str) -> CreatedKey:
+        with store.db.transaction():  # so that nobody revokes it before its ID is read
+            caller = as_now(request)
+            key = accounts.create_key(name, user)
+            [made] = [each for each in accounts.keys(user) if each.name == name]
+        logger.info("%s made the key %s of %s", caller.user, made.name, made.user)
+        return CreatedKey(id=made.id, name=made.name, key=key)
 
-        def create() -> CreatedKey:
-            with store.db.transaction():  # so that nobody revokes it before its ID is read
-                as_now(request)
-                key = accounts.create_key(body.name, user)
-                [key_id] = [each.id for each in accounts.keys(user) if each.name == body.name]
-            logger.info("%s made the key %s of %s", user, body.name, user)
-            return CreatedKey(id=key_id, name=body.name, key=key)
-
-        return await threads.run(create)
+    def key_of(user: str, key_id: int) -> Key:
+        """To be called in the transaction of a change, so that it is still that user's."""
+        for key in accounts.keys(user):
+            if key.id == key_id:
+                return key
+        raise HTTPException(404, "there is no such key")
 
     def revoke(request: Request, user: str, key_id: int) -> None:
         with store.db.transaction():
             caller = as_now(request)
-            found = [key for key in accounts.keys(user) if key.id == key_id]
-            if not (found and accounts.revoke_key(key_id, user)):
-                raise HTTPException(404, "there is no such key")
-        logger.info("%s revoked the key %s of %s", caller.user, found[0].name, found[0].user)
+            key = key_of(user, key_id)
+            accounts.revoke_key(key_id, user)
+        logger.info("%s revoked the key %s of %s", caller.user, key.name, key.user)
+
+    @routes.post("/keys", status_code=201)
+    async def create_key(request: Request, body: NewKey) -> CreatedKey:
+        return await threads.run(create, request, request.state.caller.user, body.name)
 
     @routes.delete("/keys/{key_id}", status_code=204)
     async def revoke_key(request: Request, key_id: KeyId) -> None:
@@ -320,10 +305,15 @@ def account_routes(config: Config, store: Store, engine: Engine, threads: Thread
         changes = body.model_dump(exclude_none=True)
         if not changes:
             raise HTTPException(422, "give a role, disabled or projects to change")
-        check_projects(body.projects or ())
+
+        def check() -> None:
+            as_now(request)
+            # Those that are no longer in the configuration may stay, as they may come back.
+            known = accounts.user(name).projects if body.projects else ()
+            check_projects(project for project in body.projects or () if project not in known)
 
         def change() -> User:
-            user = accounts.change_user(name, **changes, check=lambda: as_now(request))
+            user = accounts.change_user(name, **changes, check=check)
             engine.look_again()  # its queued builds may have to go
             logger.info(
                 "%s changed the account %s: %s", request.state.caller.user, user.name, _told(body)
@@ -346,8 +336,25 @@ def account_routes(config: Config, store: Store, engine: Engine, threads: Thread
     async def list_keys_of(name: str) -> list[KeyView]:
         return await threads.run(_keys, accounts, name)
 
+    @routes.post("/users/{name}/keys", status_code=201)
+    async def create_key_of(request: Request, name: str, body: NewKey) -> CreatedKey:
+        return await threads.run(create, request, name, body.name)
+
     @routes.delete("/users/{name}/keys/{key_id}", status_code=204)
     async def revoke_key_of(request: Request, name: str, key_id: KeyId) -> None:
         await threads.run(revoke, request, name, key_id)
+
+    @routes.post("/users/{name}/keys/{key_id}/give", status_code=204)
+    async def give_key_of(request: Request, name: str, key_id: KeyId, body: Receiver) -> None:
+        def give() -> None:
+            with store.db.transaction():
+                caller = as_now(request)
+                key = key_of(name, key_id)
+                accounts.give_key(key_id, body.to)
+                receiver = accounts.user(body.to).name  # as it is written
+            engine.look_again()  # the new owner may not be allowed what its queued builds need
+            logger.info("%s gave the key %s of %s to %s", caller.user, key.name, key.user, receiver)
+
+        await threads.run(give)
 
     return routes

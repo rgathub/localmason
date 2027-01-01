@@ -31,6 +31,7 @@ audit = [
 ]
 dev = [
     "localmason[server]",
+    "playwright>=1.66.1",
     "pytest",
     "ruff",
 ]
@@ -56,8 +57,12 @@ only-include = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-m 'not docker' --strict-markers"
-markers = ["docker: needs a Docker daemon (run on the build server)"]
+pythonpath = ["tests"]  # for the tests in its folders, which use what is beside them
+addopts = "-m 'not docker and not browser' --strict-markers"
+markers = [
+    "docker: needs a Docker daemon (run on the build server)",
+    "browser: needs a browser",
+]
 
 [tool.ruff]
 line-length = 100

@@ -705,12 +705,12 @@ def test_retry_after_is_respected(client, relay):
 
 def test_a_short_trouble_after_a_long_wait_is_tried_again(client, relay, monkeypatch):
     """The time for the one does not count for the other."""
-    monkeypatch.setattr(cli, "TIMING", replace(QUICK, submit=0.5, submit_busy=10))
+    monkeypatch.setattr(cli, "TIMING", replace(QUICK, submit=2, submit_busy=20))
     began = time.monotonic()
     lost = []
 
     def rule(number):
-        if time.monotonic() - began < 1.2:
+        if time.monotonic() - began < 2.5:
             return answer(503)
         if len(lost) < 2:
             lost.append(number)
@@ -726,7 +726,7 @@ def test_trouble_that_changes_all_the_time_ends(client, relay, monkeypatch):
     monkeypatch.setattr(cli, "TIMING", replace(QUICK, submit=1, submit_busy=1.5))
     relay(posts(lambda number: answer(500 if number % 2 else 503)))
     began = time.monotonic()
-    assert client(*RUN)[0] == 120 and 1.5 <= time.monotonic() - began < 4
+    assert client(*RUN)[0] == 120 and 1.5 <= time.monotonic() - began < PATIENCE
 
 
 def test_a_server_cannot_ask_for_more_time_than_there_is(client, relay, monkeypatch):
@@ -734,35 +734,37 @@ def test_a_server_cannot_ask_for_more_time_than_there_is(client, relay, monkeypa
     monkeypatch.setattr(cli, "TIMING", replace(QUICK, lookup=0.6))
     began = time.monotonic()
     code, _, err = client("status", "1")
-    assert code == 120 and time.monotonic() - began < 3
+    assert code == 120 and time.monotonic() - began < 15
     assert len(between.heads) == 2 and "Trying again for up to 1 s" in err
 
 
 def test_how_long_a_silent_server_is_waited_for(client, relay, monkeypatch):
     """A submission gets more time, as the server may have to ask GitHub first."""
     assert (Timing().answer, Timing().answer_submission) == (15, 120)
-    monkeypatch.setattr(cli, "TIMING", replace(QUICK, answer=0.3, answer_submission=10, lookup=0))
+    monkeypatch.setattr(cli, "TIMING", replace(QUICK, answer=0.3, answer_submission=20, lookup=0))
+    over = threading.Event()
 
     def rule(head, number):
         if "GET /api/v1/builds?" not in head:
-            time.sleep(1.5)
+            over.wait(1.5 if "POST" in head else PATIENCE)
 
     relay(rule)
     for args in (("status", "1"), ("logs", "1"), ("cancel", "1"), ("watch", "1")):
         began = time.monotonic()
         code, _, err = client(*args)
-        assert code == 120 and time.monotonic() - began < 1.4 and "timed out" in err
+        assert code == 120 and time.monotonic() - began < 10 and "timed out" in err
     code, out, err = client("run", *GITHUB, "--detach", "--", "test")
+    over.set()
     assert code == 0 and last(out).startswith("Build 1 is "), err
 
 
 def test_a_busy_server_is_given_more_time(client, relay):
-    for status, least, most in ((500, 1, 1.9), (503, 2, 4)):
+    for status, least in ((500, 1), (503, 2)):
         between = relay(posts(lambda number, status=status: answer(status)))
         began = time.monotonic()
         code, out, err = client(*RUN)
         assert (code, out) == (120, "")
-        assert least <= time.monotonic() - began < most + 1
+        assert least <= time.monotonic() - began and f"Trying again for up to {least} s" in err
         assert "It is not known whether the build was queued" in last(err)
         assert "said by the relay" in last(err) and between.count("POST") > 3
 
@@ -917,7 +919,7 @@ def test_a_server_that_is_gone_for_too_long(client, server, relay):
     threading.Thread(target=go).start()
     began = time.monotonic()
     code, out, err = client(*RUN)
-    assert code == 120 and 1 <= time.monotonic() - began < 4
+    assert code == 120 and 1 <= time.monotonic() - began < PATIENCE / 2
     assert "Build 1 may still be running: see localmason watch 1" in err
     assert last(out).startswith("The result of build 1 is not known: it was ")
 

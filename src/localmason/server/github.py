@@ -31,7 +31,7 @@ FETCH_TIMEOUT = 10 * 60
 STOP_POLL = 0.2  # seconds between looks at whether a fetch should stop
 LOG_WINDOW = 64 * 1024  # how much of the end of Git's error log is read
 LOG_SHOWN = 2000  # how much of that goes into a message
-COMMIT_ID = "[0-9a-fA-F]{40}"
+OBJECT_ID = "[0-9a-fA-F]{40}"
 
 NOT_FOUND = (
     "{what} was not found on GitHub: push it first, or use --files "
@@ -72,6 +72,14 @@ class GitHub:
 
     def resolve(self, repo: str, ref: str) -> str:
         """The full commit ID of a commit, branch or tag."""
+        return self._id(repo, ref, "commit", "sha")
+
+    def tree_of(self, repo: str, ref: str) -> str:
+        """The ID of the tree of a commit, branch or tag: of exactly its files."""
+        return self._id(repo, ref, "tree", "commit", "tree", "sha")
+
+    def _id(self, repo: str, ref: str, kind: str, *path: str) -> str:
+        """Ask GitHub for a commit, and return the ID that is at this place of its reply."""
         _check_repo(repo)
         _check_ref(ref)
         headers = {
@@ -94,12 +102,14 @@ class GitHub:
         if response.status_code != 200:
             raise SourceError(_api_problem(response, f"{repo}@{ref}"))
         try:
-            commit = response.json()["sha"]
+            found = response.json()
+            for name in path:
+                found = found[name]
         except (ValueError, KeyError, TypeError):
-            commit = None
-        if not isinstance(commit, str) or not re.fullmatch(COMMIT_ID, commit):
-            raise SourceError(f"GitHub's reply for {repo}@{ref} holds no commit ID")
-        return commit.lower()
+            found = None
+        if not isinstance(found, str) or not re.fullmatch(OBJECT_ID, found):
+            raise SourceError(f"GitHub's reply for {repo}@{ref} holds no {kind} ID")
+        return found.lower()
 
     def entries(
         self,
@@ -118,7 +128,7 @@ class GitHub:
         SourceError once it is true.
         """
         _check_repo(repo)
-        if not re.fullmatch(COMMIT_ID, commit):
+        if not re.fullmatch(OBJECT_ID, commit):
             raise SourceError(f"{commit!r} is not a commit ID of 40 hexadecimal digits")
         try:
             scratch.mkdir(parents=True, exist_ok=True)

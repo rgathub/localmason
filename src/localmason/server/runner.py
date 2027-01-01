@@ -118,6 +118,10 @@ class Runner(Protocol):
         gone once labelled() leaves the build out."""
         ...
 
+    def remove_before(self, build_id: int, step: int) -> None:
+        """Remove the containers of the build's steps before this one, as remove() does with all."""
+        ...
+
     def labelled(self) -> set[int]:
         """The builds that have containers."""
         ...
@@ -424,6 +428,12 @@ class DockerRunner(Runner):
     def remove(self, build_id: int) -> None:
         with _docker(f"remove the containers of build {build_id}"):
             self._each(build_id, self._delete)
+
+    def remove_before(self, build_id: int, step: int) -> None:
+        with _docker(f"remove the containers of build {build_id} before step {step}"):
+            for container in self._containers(build_id):
+                if int(container["Labels"][STEP_LABEL]) < step:
+                    self._delete(container["Id"])
 
     def labelled(self) -> set[int]:
         with _docker("list the containers"):

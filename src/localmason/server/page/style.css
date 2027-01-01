@@ -1,0 +1,745 @@
+:root {
+  color-scheme: light dark;
+  --background: #ffffff;
+  --raised: #f3f5f7; /* behind what is set apart */
+  --text: #1f2328;
+  --quiet: #59616b; /* text that explains */
+  --line: #757b83; /* around what can be used */
+  --rule: #d5d9de; /* between parts */
+  --accent: #8a3b12;
+  --on-accent: #ffffff;
+  --problem: #b3201a;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #16181c;
+    --raised: #20242a;
+    --text: #e6e6e6;
+    --quiet: #a3abb5;
+    --line: #7d848e;
+    --rule: #363b43;
+    --accent: #f0a070;
+    --on-accent: #16181c;
+    --problem: #ff9a90;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+/* Also where a rule below sets another display. */
+[hidden] {
+  display: none !important;
+}
+
+body {
+  margin: 0 auto;
+  max-width: 70rem;
+  padding: 0 1rem 2rem;
+  background: var(--background);
+  color: var(--text);
+  font: 100%/1.5 system-ui, sans-serif;
+  overflow-wrap: break-word;
+}
+
+/* For text that may be one very long word. Unlike above, a table gets narrower with it. */
+.long {
+  overflow-wrap: anywhere;
+}
+
+/* Without JavaScript nothing is loading. */
+@media (scripting: none) {
+  #loading {
+    display: none;
+  }
+}
+
+header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1.5rem;
+  border-bottom: 1px solid var(--rule);
+}
+
+.name {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.75rem 0;
+  font-weight: 650;
+}
+
+nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 1.25rem;
+}
+
+/* The line of the view that is shown lies on the line of the header. */
+nav a {
+  margin-bottom: -1px;
+  padding: 0.75rem 0;
+  border-bottom: 3px solid transparent;
+  color: var(--text);
+  text-decoration: none;
+}
+
+nav a:hover {
+  border-color: var(--line);
+}
+
+nav a[aria-current] {
+  border-color: var(--accent);
+  font-weight: 650;
+}
+
+h1,
+h2 {
+  margin: 0;
+  line-height: 1.25;
+  text-wrap: balance;
+}
+
+h1 {
+  margin: 1.75rem 0 1rem;
+  font-size: 1.6rem;
+  font-weight: 650;
+}
+
+h2 {
+  font-size: 1.1rem;
+  font-weight: 650;
+}
+
+/* It gets the focus only so that the keyboard goes on from there. */
+h1:focus,
+h2:focus {
+  outline: none;
+}
+
+p {
+  margin: 0 0 1rem;
+}
+
+a {
+  color: var(--accent);
+}
+
+:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
+button,
+input,
+select,
+textarea {
+  max-width: 100%;
+  font: inherit;
+  padding: 0.45rem 0.7rem;
+  border: 1px solid var(--line);
+  border-radius: 0.25rem;
+  background: var(--background);
+  color: var(--text);
+}
+
+button {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+  cursor: pointer;
+}
+
+button:hover {
+  filter: brightness(1.12);
+}
+
+/* For what is not the main thing to do here. */
+button.quiet {
+  border-color: var(--line);
+  background: var(--background);
+  color: var(--text);
+}
+
+button.quiet:hover {
+  background: var(--raised);
+  filter: none;
+}
+
+button:disabled,
+button[aria-disabled="true"] {
+  opacity: 0.6;
+  cursor: default;
+  filter: none;
+}
+
+input[type="checkbox"] {
+  width: 1.1rem;
+  height: 1.1rem;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+label {
+  display: block;
+  font-weight: 550;
+}
+
+label.check {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0 0 1.25rem;
+  font-weight: inherit;
+}
+
+.field {
+  max-width: 26rem;
+  margin: 0 0 1rem;
+}
+
+.field input,
+.field textarea {
+  display: block;
+  width: 100%;
+  margin-top: 0.25rem;
+}
+
+[aria-invalid="true"] {
+  border-color: var(--problem);
+  box-shadow: 0 0 0 1px var(--problem);
+}
+
+.hint {
+  margin: 0.25rem 0 0;
+  color: var(--quiet);
+  font-size: 0.9rem;
+}
+
+.hint span {
+  display: block;
+}
+
+.problem,
+.hint .problem {
+  color: var(--problem);
+  font-weight: 550;
+}
+
+.problem:empty,
+.message:empty {
+  display: none;
+}
+
+/* One form alone. */
+.narrow {
+  max-width: 24rem;
+  margin: 0 auto;
+}
+
+.narrow form button {
+  width: 100%;
+}
+
+.note {
+  margin: 1.5rem 0;
+  color: var(--quiet);
+  font-size: 0.9rem;
+}
+
+/* Why the form is there. */
+.message {
+  padding: 0.6rem 0.8rem;
+  border-left: 3px solid var(--accent);
+  background: var(--raised);
+}
+
+.who {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+  margin-bottom: 1.5rem;
+}
+
+.who p {
+  margin: 0;
+}
+
+/* What a part is for stands beside it, or above it on a narrow screen. */
+section {
+  display: grid;
+  grid-template-columns: minmax(0, 17rem) minmax(0, 1fr);
+  gap: 1rem 3rem;
+  padding: 1.75rem 0;
+  border-top: 1px solid var(--rule);
+}
+
+.about p {
+  margin: 0.4rem 0 0;
+  color: var(--quiet);
+  font-size: 0.9rem;
+}
+
+section table {
+  margin-bottom: 1.75rem;
+}
+
+@media (max-width: 799px) {
+  section {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+time {
+  white-space: nowrap;
+}
+
+dialog {
+  width: 42rem;
+  max-width: calc(100vw - 2rem);
+  max-height: calc(100vh - 2rem);
+  padding: 1.5rem;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--background);
+  color: var(--text);
+}
+
+dialog::backdrop {
+  background: rgb(0 0 0 / 50%);
+}
+
+dialog h2 {
+  margin-bottom: 1rem;
+  text-wrap: pretty;
+}
+
+dialog .field {
+  max-width: none;
+}
+
+.buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-top: 1.5rem;
+}
+
+.copied {
+  display: flex;
+  align-items: start;
+  gap: 0.5rem;
+  margin-top: 0.25rem;
+}
+
+.copied .secret {
+  flex: 1;
+  width: 0;
+  margin: 0;
+  background: var(--raised);
+  font: 0.9rem/1.5 ui-monospace, Consolas, monospace;
+  field-sizing: content; /* all lines show, where the browser knows this */
+  resize: none;
+  word-break: break-all;
+}
+
+/* Over the end of the page, so that nothing moves when a message comes. */
+#messages {
+  position: fixed;
+  right: 1rem;
+  bottom: 1rem;
+  left: 1rem;
+  pointer-events: none;
+}
+
+#messages p {
+  width: fit-content;
+  max-width: 36rem;
+  margin: 0 auto;
+  padding: 0.6rem 1rem;
+  border-radius: 0.25rem;
+  background: var(--text);
+  color: var(--background);
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+th,
+td {
+  padding: 0.5rem 1rem 0.5rem 0;
+  border-bottom: 1px solid var(--rule);
+  text-align: left;
+  vertical-align: baseline;
+}
+
+th {
+  color: var(--quiet);
+  font-size: 0.9rem;
+  font-weight: 550;
+}
+
+td[data-label="Actions"] {
+  width: 0; /* as narrow as its buttons */
+  padding-right: 0;
+  white-space: nowrap;
+}
+
+td button {
+  padding: 0.2rem 0.6rem;
+}
+
+/* On a narrow screen each row is a block, and each cell says what it is with its data-label. */
+@media (max-width: 599px) {
+  table,
+  tbody,
+  tr,
+  td {
+    display: block;
+  }
+
+  /* Not seen, but still there for a screen reader. */
+  thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  tr {
+    padding: 0.75rem 0;
+    border-bottom: 1px solid var(--rule);
+  }
+
+  td {
+    padding: 0.1rem 0;
+    border: 0;
+  }
+
+  td[data-label]::before {
+    content: attr(data-label) ": ";
+    color: var(--quiet);
+  }
+
+  td[data-label="Actions"] {
+    width: auto;
+    padding-top: 0.4rem;
+  }
+
+  td[data-label="Actions"]::before {
+    content: none;
+  }
+}
+
+/* The builds */
+
+:root {
+  --good: #1a6b34;
+  --busy: #1d5fa8;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --good: #7cc98f;
+    --busy: #8dbcf0;
+  }
+}
+
+/* A link that looks like a button, as it leads to another view. */
+a.button {
+  display: inline-block;
+  padding: 0.45rem 0.7rem;
+  border: 1px solid var(--accent);
+  border-radius: 0.25rem;
+  background: var(--accent);
+  color: var(--on-accent);
+  text-decoration: none;
+}
+
+a.button:hover {
+  filter: brightness(1.12);
+}
+
+.who h1 {
+  margin: 1.75rem 0 0;
+}
+
+.who .button {
+  align-self: end;
+}
+
+.usage {
+  color: var(--quiet);
+  font-variant-numeric: tabular-nums;
+}
+
+.list {
+  margin: 0 0 2.25rem;
+}
+
+.list h2 {
+  margin-bottom: 0.5rem;
+}
+
+.list table {
+  margin-bottom: 1rem;
+}
+
+.list p {
+  color: var(--quiet);
+}
+
+/* The same columns in all of them, whatever they hold. */
+@media (min-width: 600px) {
+  .list table {
+    table-layout: fixed;
+  }
+
+  .list th:nth-child(1) {
+    width: 6%;
+  }
+
+  .list th:nth-child(2) {
+    width: 12%;
+  }
+
+  .list th:nth-child(4) {
+    width: 27%;
+  }
+
+  .list th:nth-child(5) {
+    width: 11%;
+  }
+
+  .list th:nth-child(6) {
+    width: 19%;
+  }
+
+  .list th:nth-child(6):not(:last-child),
+  .list th:nth-child(7) {
+    width: 12%;
+  }
+}
+
+.list time {
+  white-space: normal;
+}
+
+.list td:first-child {
+  font-variant-numeric: tabular-nums;
+}
+
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 1rem;
+}
+
+.filters .field {
+  margin-bottom: 0.5rem;
+}
+
+.field select {
+  display: block;
+  width: 100%;
+  margin-top: 0.25rem;
+}
+
+code,
+.log,
+.arguments,
+.new textarea {
+  font: 0.9rem/1.5 ui-monospace, Consolas, monospace;
+}
+
+/* The word says it. The colour and the filled ground are for a quick look. */
+.state {
+  display: inline-block;
+  padding: 0 0.45rem;
+  border: 1px solid currentcolor;
+  border-radius: 0.25rem;
+  color: var(--quiet);
+  font-size: 0.9rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.state[data-state="passed"] {
+  color: var(--good);
+}
+
+.state[data-state="running"],
+.state[data-state="preparing"] {
+  color: var(--busy);
+}
+
+.state[data-state="failed"],
+.state[data-state="timed_out"],
+.state[data-state="error"] {
+  border-color: var(--problem);
+  background: var(--problem);
+  color: var(--background);
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+/* A long reason is whole in the view of its build. */
+.brief {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.facts {
+  margin: 0 0 1.5rem;
+}
+
+.facts div {
+  display: grid;
+  grid-template-columns: 6rem minmax(0, 1fr);
+  gap: 0 1rem;
+  padding: 0.3rem 0;
+}
+
+.facts dt {
+  color: var(--quiet);
+}
+
+.facts dd {
+  margin: 0;
+}
+
+.facts code {
+  white-space: pre-wrap;
+}
+
+.log-head {
+  margin: 1.75rem 0 0.75rem;
+}
+
+.log-head + .problem:empty + .hint {
+  margin: 0 0 0.75rem;
+}
+
+.log {
+  max-height: 75vh;
+  padding: 0.75rem;
+  overflow-y: auto;
+  border: 1px solid var(--rule);
+  border-radius: 0.25rem;
+  background: var(--raised);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.new .field {
+  max-width: 42rem;
+}
+
+.new textarea {
+  field-sizing: content;
+  min-height: 4.5rem;
+  resize: vertical;
+}
+
+.arguments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin: 0.25rem 0 1.25rem;
+  padding: 0;
+  list-style: none;
+}
+
+.arguments li {
+  min-width: 0;
+  padding: 0 0.4rem;
+  border: 1px solid var(--rule);
+  border-radius: 0.25rem;
+  background: var(--raised);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.arguments li:empty::before {
+  content: "empty";
+  color: var(--quiet);
+  font-style: italic;
+}
+
+.answer {
+  margin: 1rem 0 0;
+}
+
+/* Text of a build must not turn the direction of what stands beside it. */
+.long,
+code,
+.arguments li {
+  unicode-bidi: isolate;
+}
+
+/* Users */
+
+.back {
+  margin: 1.25rem 0 0;
+}
+
+.back + h1 {
+  margin-top: 0.25rem;
+}
+
+.accounts {
+  margin-bottom: 1.75rem;
+}
+
+/* A disabled account. The text says so as well. */
+.off {
+  color: var(--problem);
+}
+
+fieldset {
+  min-width: 0;
+  margin: 0 0 1.25rem;
+  padding: 0;
+  border: 0;
+}
+
+fieldset .check,
+fieldset p {
+  margin: 0.4rem 0 0;
+}
+
+legend {
+  padding: 0;
+  font-weight: 550;
+}
+
+input[type="radio"] {
+  width: 1.1rem;
+  height: 1.1rem;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+fieldset input {
+  flex: none;
+}
+
+/* Those of a key. In .actions the gap does it. */
+td > button + button {
+  margin-left: 0.5rem;
+}

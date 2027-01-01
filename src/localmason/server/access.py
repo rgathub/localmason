@@ -1,4 +1,4 @@
-"""Who may do what: one table for every address of the API.
+"""Who may do what: one table for every address of the API and of the web page.
 
 Gate checks each request against it. What has no entry is refused, so a route that is forgotten
 here cannot be reached. Which builds a caller sees is decided by the store.
@@ -42,7 +42,28 @@ RULES: dict[tuple[str, str], Who] = {
     ("PATCH", "/api/v1/users/{name}"): Who.ADMIN,
     ("POST", "/api/v1/users/{name}/reset"): Who.ADMIN,
     ("GET", "/api/v1/users/{name}/keys"): Who.ADMIN,
+    ("POST", "/api/v1/users/{name}/keys"): Who.ADMIN,
     ("DELETE", "/api/v1/users/{name}/keys/{key_id}"): Who.ADMIN,
+    ("POST", "/api/v1/users/{name}/keys/{key_id}/give"): Who.ADMIN,
+    ("GET", "/api/v1/queue"): Who.KNOWN,
+    ("POST", "/api/v1/queue/pause"): Who.ADMIN,
+    ("POST", "/api/v1/queue/resume"): Who.ADMIN,
+    ("POST", "/api/v1/builds/{build_id}/first"): Who.ADMIN,
+    ("GET", "/api/v1/projects"): Who.KNOWN,
+    # The files of the web page, which hold nothing secret.
+    ("GET", "/"): Who.ANYONE,
+    ("GET", "/page/app.js"): Who.ANYONE,
+    ("GET", "/page/api.js"): Who.ANYONE,
+    ("GET", "/page/dom.js"): Who.ANYONE,
+    ("GET", "/page/signin.js"): Who.ANYONE,
+    ("GET", "/page/account.js"): Who.ANYONE,
+    ("GET", "/page/builds.js"): Who.ANYONE,
+    ("GET", "/page/build.js"): Who.ANYONE,
+    ("GET", "/page/newbuild.js"): Who.ANYONE,
+    ("GET", "/page/keys.js"): Who.ANYONE,
+    ("GET", "/page/users.js"): Who.ANYONE,
+    ("GET", "/page/style.css"): Who.ANYONE,
+    ("GET", "/page/icon.svg"): Who.ANYONE,
 }
 # Compiled by Starlette, so that a path fits here exactly if it fits the route.
 _PATTERNS = [(method, compile_path(path)[0], who) for (method, path), who in RULES.items()]

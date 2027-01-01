@@ -42,8 +42,16 @@ from localmason.server import app as app_module
 from localmason.server import passwords, workspace
 from localmason.server import uploads as uploads_module
 from localmason.server.accounts import Role
-from localmason.server.app import WebServer, create_app, listen, web_config
+from localmason.server.app import (
+    REFS_AT_ONCE,
+    REFS_PER_USER,
+    WebServer,
+    create_app,
+    listen,
+    web_config,
+)
 from localmason.server.config import GIB, MIB
+from localmason.server.github import GitHub
 from localmason.server.http import Limits
 from localmason.server.logs import LogFile
 from localmason.server.store import Store
@@ -77,7 +85,13 @@ def bearer(key):
 
 
 def make_app(server, **limits):
-    return create_app(server.config, server.store, server.engine, limits=replace(LIMITS, **limits))
+    return create_app(
+        server.config,
+        server.store,
+        server.engine,
+        server.github,
+        limits=replace(LIMITS, **limits),
+    )
 
 
 def ask(server, method, path, app=None, **options):
@@ -242,7 +256,7 @@ ROUTES = [
     ("POST", f"{BUILDS}/1/cancel"),
     ("GET", f"{BUILDS}/1/events"),
     ("GET", f"/api/v1/passes?project=example&tree={TREE}&command=test"),
-    ("GET", "/"),
+    ("HEAD", "/"),
     ("GET", "/docs"),
     ("GET", "/openapi.json"),
     ("GET", "/nothing"),
@@ -836,7 +850,7 @@ def test_the_list_has_50_builds_unless_asked_for_more(server, monkeypatch):
     asked = []
     monkeypatch.setattr(server.store, "list", lambda *args: asked.append(args) or [])
     ask(server, "GET", BUILDS)
-    assert asked == [(server.caller, None, None, 50)]
+    assert asked == [(server.caller, None, None, 50, False, None)]
 
 
 @pytest.mark.parametrize(
@@ -944,6 +958,9 @@ def test_nothing_else_is_a_pass(server):
     [
         {"command": "test"},
         {"command": "test", "tree": TREE, "commit": "c" * 40},
+        {"command": "test", "tree": TREE, "ref": "main"},
+        {"command": "test", "commit": "c" * 40, "ref": "main"},
+        {"command": "test", "tree": TREE, "commit": "c" * 40, "ref": "main"},
         {"tree": TREE},
         {"tree": "short", "command": "test"},
         {"commit": "main", "command": "test"},
@@ -951,7 +968,47 @@ def test_nothing_else_is_a_pass(server):
     ],
 )
 def test_a_question_for_a_pass_that_is_not_right(server, query):
-    error_of(passes(server, **query), 422)
+    why = error_of(passes(server, **query), 422)
+    if len(query.keys() & {"tree", "commit", "ref"}) != 1:
+        assert why == "give either a tree, a commit or a ref"
+    assert server.github.resolved == []
+
+
+def test_a_pass_by_ref(server):
+    server.finished(server.submit())  # of uploaded files, which are those of the branch as well
+    assert passes(server, ref="feature/a", command="test").json()["id"] == 1
+    assert server.github.resolved == [("owner/name", "feature/a")]
+    error_of(passes(server, ref="feature/a", command="other"), 404)
+    server.github.files = FILES[:1]  # the branch moves on
+    error_of(passes(server, ref="feature/a", command="test"), 404)
+
+
+def test_a_pass_by_ref_without_a_repository(server):
+    server.project(github=None)
+    server.restart()
+    why = error_of(passes(server, ref="main", command="test"), 422)
+    assert why == "project example has no GitHub repository"
+    assert server.github.resolved == []
+
+
+def test_a_pass_by_ref_that_github_does_not_have(server, caplog):
+    """Asked with the real client, as it is the one that has the token."""
+    caplog.set_level(logging.DEBUG)
+    token, asked = "test-token-not-real", []
+
+    def answer(request):
+        asked.append(request.headers["authorization"])
+        return httpx.Response(404, json={"message": f"Not Found {token}"})
+
+    server.github = GitHub(token)
+    server.github._transport = httpx.MockTransport(answer)
+    response = passes(server, ref="gone", command="test")
+    why = error_of(response, 422)
+    assert why.startswith("owner/name@gone was not found on GitHub: push it first")
+    assert asked == [f"Bearer {token}"]  # only once
+    assert token not in response.text + str(response.headers) + caplog.text
+    error_of(passes(server, ref="a..b", command="test"), 422)
+    assert len(asked) == 1
 
 
 # Users
@@ -1011,6 +1068,128 @@ def test_a_project_that_may_not_be_used_over_the_api(server, people, tmp_path):
         assert error_of(ask(server, "GET", query, headers=bob), 422) == text
         assert ask(server, "GET", f"{BUILDS}?project={project}", headers=bob).json() == []
     assert uploads(server) == []
+
+
+def test_a_ref_is_only_for_projects_one_may_use(server, people):
+    bob = bearer(people["bob"])
+    for project in ("other", "nope"):
+        query = f"/api/v1/passes?project={project}&ref=main&command=test"
+        text = f"there is no project '{project}' on this server, or you may not use it"
+        assert error_of(ask(server, "GET", query, headers=bob), 422) == text
+    assert server.github.resolved == []
+
+
+@pytest.mark.parametrize(
+    ("change", "status", "why"),
+    [
+        ("given to eve", 404, "no build of these files passed with this command"),
+        ("given to fred", 422,
+         "there is no project 'example' on this server, or you may not use it"),
+        ("revoked", 401, None),
+        ("disabled", 401, None),
+        ("project taken away", 422,
+         "there is no project 'example' on this server, or you may not use it"),
+    ],
+)  # fmt: skip
+def test_who_loses_a_right_while_github_is_asked(server, people, monkeypatch, change, status, why):
+    accounts, tree_of = server.store.accounts, server.github.tree_of
+    accounts.create_user("eve", Role.USER, ["example"])
+    accounts.create_user("fred", Role.USER)
+    [key] = accounts.keys("bob")
+    other = accounts.identify(accounts.create_key("other", "bob"))  # its build stays bob's
+    server.finished(server.engine.submit(files_request(), other, server.zip())[0].id)
+    query = "/api/v1/passes?project=example&ref=main&command=test"
+    bob = bearer(people["bob"])
+    assert ask(server, "GET", query, headers=bob).json()["user"] == "bob"
+
+    def meanwhile(*args):
+        match change.split():
+            case ["given", "to", name]:
+                accounts.give_key(key.id, name)
+            case ["revoked"]:
+                accounts.revoke_key(key.id)
+            case ["disabled"]:
+                accounts.change_user("bob", disabled=True)
+            case _:
+                accounts.change_user("bob", projects=["other"])
+        return tree_of(*args)
+
+    monkeypatch.setattr(server.github, "tree_of", meanwhile)
+    error = error_of(ask(server, "GET", query, headers=bob), status)
+    assert why is None or error == why
+
+
+@contextmanager
+def asked_by_ref(server, web, monkeypatch, keys):
+    """Each of the keys asks with a GitHub that answers only at the end. Yields a function that
+    asks for another path, and checks at the end that all who waited were answered."""
+    go, started, tree_of = threading.Event(), [], server.github.tree_of
+
+    def slow(*args):
+        started.append(args)
+        assert go.wait(PATIENCE)
+        return tree_of(*args)
+
+    def get(key, path):
+        response = httpx.get(
+            f"http://127.0.0.1:{web.port}{path}", headers=bearer(key), timeout=10, trust_env=False
+        )
+        return response.status_code, response
+
+    def wait_for_github(key):
+        answers.append(
+            httpx.get(
+                f"http://127.0.0.1:{web.port}{BY_REF}",
+                headers=bearer(key),
+                timeout=PATIENCE,
+                trust_env=False,
+            ).status_code
+        )
+
+    monkeypatch.setattr(server.github, "tree_of", slow)
+    answers = []
+    waiting = [threading.Thread(target=wait_for_github, args=(key,)) for key in keys]
+    for thread in waiting:
+        thread.start()
+    try:
+        until(lambda: len(started) == len(keys))
+        yield get
+    finally:
+        go.set()
+        for thread in waiting:
+            thread.join()
+    assert answers == [404] * len(keys)
+
+
+BY_REF = "/api/v1/passes?project=example&ref=main&command=test"
+
+
+def test_one_user_cannot_take_all_questions_by_ref(server, people, web, monkeypatch):
+    bob, second = people["bob"], server.store.accounts.create_key("second", "bob")
+    with asked_by_ref(server, web, monkeypatch, [bob] * REFS_PER_USER) as get:
+        for key in (bob, second):
+            status, response = get(key, BY_REF)
+            assert status == 503 and int(response.headers["Retry-After"]) > 0
+            # What needs no GitHub is answered all the same.
+            assert get(key, BY_REF.replace("example", "nope"))[0] == 422
+            assert get(key, BUILDS)[0] == 200
+            assert get(key, f"/api/v1/passes?project=example&tree={TREE}&command=test")[0] == 404
+        monkeypatch.setattr(server.github, "tree_of", lambda repo, ref: TREE)
+        assert get(people["carl"], BY_REF)[0] == 404
+    assert get(bob, BY_REF)[0] == 404  # the places are free again
+
+
+def test_questions_by_ref_are_limited_in_all(server, people, web, monkeypatch):
+    accounts = server.store.accounts
+    users = [f"user-{number}" for number in range(REFS_AT_ONCE // REFS_PER_USER)]
+    for name in users:
+        accounts.create_user(name, Role.USER, ["example"])
+    keys = [accounts.create_key("pc", name) for name in users] * REFS_PER_USER
+    with asked_by_ref(server, web, monkeypatch, keys) as get:
+        status, response = get(people["carl"], BY_REF)
+        assert status == 503 and "GitHub" in response.json()["error"]
+        assert get(people["carl"], BUILDS)[0] == 200
+    assert get(people["carl"], BY_REF)[0] == 404
 
 
 # Cancelling
@@ -1317,7 +1496,7 @@ def test_nothing_is_sent_once_a_check_has_found_the_build_hidden(server, people,
     """Also if the answer to a look, which was asked before, comes at the same moment."""
     finished_build(server, b"secret")
     accounts = server.store.accounts
-    reader = app_module.Reader(server.config, server.store, server.engine)
+    reader = app_module.Reader(server.config, server.store, server.engine, server.github)
     sent, answers = [], []
 
     class Threads:

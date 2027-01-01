@@ -16,7 +16,7 @@ from localmason.server.runner import (
     StepResult,
     container_options,
 )
-from localmason.source import Entry, SourceError
+from localmason.source import Entry, SourceError, tree_id
 
 PATIENCE = 30  # seconds: a test that forgets to release a step fails and does not hang
 STOPPED = 143  # the exit code of a command ended by the stop signal
@@ -178,6 +178,12 @@ class FakeRunner(Runner):
         for key in self._of(build_id):
             self._remove(self._containers.pop(key))
 
+    def remove_before(self, build_id: int, step: int) -> None:
+        self._check("remove_before")
+        for key in self._of(build_id):
+            if key[1] < step and (container := self._containers.pop(key, None)):
+                self._remove(container)
+
     def labelled(self) -> set[int]:
         self._check("labelled")
         return {build_id for build_id, _ in list(self._containers)}
@@ -207,6 +213,10 @@ class FakeGitHub:
         if self.failure:
             raise SourceError(self.failure)
         return self.commit
+
+    def tree_of(self, repo: str, ref: str) -> str:
+        self.resolve(repo, ref)  # the same question to GitHub
+        return tree_id(self.files)
 
     def entries(
         self,

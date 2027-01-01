@@ -1,4 +1,4 @@
-"""Builds, kept in the database.
+"""Builds, and whether their queue is paused, kept in the database.
 
 What a client asks for is always asked for a Caller, who sees only some of the builds. The other
 methods, which see all, are for the engine.
@@ -23,11 +23,15 @@ _UPDATABLE = frozenset(
     ).split()
 )
 _FINAL_SQL = ", ".join(f"'{state}'" for state in sorted(FINAL))
-# position counts the queue from 1, the next build to run.
+# position counts the queue from 1, the next build to run. It takes two counts, as SQLite would use
+# only the rank of the index for (rank, id) <= (...).
 _SELECT = """
 SELECT *, (SELECT name FROM users WHERE users.id = builds.user_id) AS user,
 CASE WHEN state = 'queued' THEN
-    (SELECT COUNT(*) FROM builds AS other WHERE other.state = 'queued' AND other.id <= builds.id)
+    (SELECT COUNT(*) FROM builds AS other WHERE other.state = 'queued'
+        AND other.rank < builds.rank)
+    + (SELECT COUNT(*) FROM builds AS other WHERE other.state = 'queued'
+        AND other.rank = builds.rank AND other.id <= builds.id)
 END AS position FROM builds
 """
 
@@ -75,6 +79,12 @@ class InternalRow:
     stop_cause: str | None = None
     # Whether a step was about to be stopped for it, so that how it exited says nothing.
     stopping: bool = False
+
+
+@dataclass(frozen=True)
+class Pause:
+    user: str  # the name of who paused the queue
+    since: datetime
 
 
 class Store:
@@ -189,22 +199,69 @@ class Store:
         project: str | None = None,
         state: State | None = None,
         limit: int = 20,
+        finished: bool = False,
+        user: str | None = None,
     ) -> builtins.list[BuildView]:
-        """Those that the caller may see, newest first."""
+        """Those that the caller may see, newest first.
+
+        finished leaves out those that have not ended, and user those of all others.
+        """
         filters = {"project": project, "state": state}
         wanted = {name: value for name, value in filters.items() if value is not None}
         seen, params = _seen_by(caller)
-        where = " AND ".join([seen, *(f"{name} = ?" for name in wanted)])
-        return self._views(
-            f"WHERE {where} ORDER BY id DESC LIMIT ?", (*params, *wanted.values(), limit)
+        conditions = [seen, *(f"{name} = ?" for name in wanted)]
+        params = (*params, *wanted.values())
+        if finished:
+            conditions.append(f"state IN ({_FINAL_SQL})")
+        if user is not None:
+            conditions.append("user_id = (SELECT id FROM users WHERE name = ?)")
+            params = (*params, user)
+        where = " AND ".join(conditions)
+        return self._views(f"WHERE {where} ORDER BY id DESC LIMIT ?", (*params, limit))
+
+    def queue(self, caller: Caller) -> tuple[builtins.list[BuildView], builtins.list[BuildView]]:
+        """The builds that run and the queued ones, in their order, that the caller may see.
+
+        From one query, so that a build which starts meanwhile is in exactly one of the two.
+        """
+        seen, params = _seen_by(caller)
+        views = self._views(
+            f"WHERE {seen} AND state IN ('queued', 'preparing', 'running') ORDER BY rank, id",
+            params,
         )
+        queued = [view for view in views if view.state is State.QUEUED]
+        running = [view for view in views if view.state is not State.QUEUED]
+        return sorted(running, key=lambda view: view.id), queued
 
     def queued(self) -> builtins.list[BuildView]:
-        """In the order received."""
-        return self._views("WHERE state = 'queued' ORDER BY id")
+        """In the order in which they are to start."""
+        return self._views("WHERE state = 'queued' ORDER BY rank, id")
+
+    def move_first(self, build_id: int) -> bool:
+        """Put a queued build before all others. False if it is not queued."""
+        changed = self.db.execute(
+            "UPDATE builds SET rank = (SELECT MIN(rank) FROM builds WHERE state = 'queued') - 1 "
+            "WHERE id = ? AND state = 'queued'",
+            (build_id,),
+        )
+        return changed == 1
+
+    def pause(self, user: str) -> None:
+        """Pause the queue. One that is paused already keeps its first pause."""
+        self.db.execute(
+            "INSERT INTO pause (id, user, since) VALUES (1, ?, ?) ON CONFLICT (id) DO NOTHING",
+            (user, utc(datetime.now(UTC))),
+        )
+
+    def resume(self) -> None:
+        self.db.execute("DELETE FROM pause")
+
+    def paused(self) -> Pause | None:
+        rows = self.db.rows("SELECT user, since FROM pause")
+        return Pause(rows[0]["user"], datetime.fromisoformat(rows[0]["since"])) if rows else None
 
     def unwelcome(self) -> builtins.list[tuple[BuildView, str]]:
-        """Queued builds whose owner may not send them any more, and why, in the order received."""
+        """Queued builds whose owner may not send them any more, and why, in their order."""
         reasons = {
             row["id"]: (
                 f"the account {row['name']} is disabled"

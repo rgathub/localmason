@@ -20,7 +20,6 @@ from typing import Annotated
 
 import uvicorn
 from fastapi import FastAPI, Query, Request, Response, WebSocket
-from fastapi import Path as InPath
 from fastapi.exceptions import RequestValidationError, WebSocketRequestValidationError
 from starlette.exceptions import HTTPException
 from starlette.websockets import WebSocketDisconnect, WebSocketState
@@ -42,7 +41,7 @@ from localmason.protocol import (
 from localmason.server.account_api import account_routes
 from localmason.server.accounts import DEFAULT_ADMIN, AccountError, Caller, NoSuchUser
 from localmason.server.admin import DEFAULT_CONFIG
-from localmason.server.config import Config, ConfigError, check_own_limits, load_config
+from localmason.server.config import Config, ConfigError, Project, check_own_limits, load_config
 from localmason.server.database import DATABASE_NAME
 from localmason.server.engine import ConflictError, Engine, RequestError
 from localmason.server.github import GitHub
@@ -50,24 +49,32 @@ from localmason.server.http import (
     API,
     BUILDS,
     HEALTH,
+    BuildId,
     Gate,
     Limits,
+    Places,
+    Rights,
     Threads,
     error_response,
     explain,
+    no_build,
 )
+from localmason.server.pages import page_routes
+from localmason.server.queue_api import queue_routes
 from localmason.server.runner import DockerRunner
 from localmason.server.store import Store, unknown_project
 from localmason.server.uploads import FRAMING, Submissions
+from localmason.source import SourceError
 
 CONNECTIONS = 500  # at once, so that they cannot use up the server's memory and open files
+REFS_AT_ONCE = 16  # questions to GitHub about a ref, as each may wait for it
+REFS_PER_USER = 4  # of these, so that one user cannot keep out the others
 IDLE_PATIENCE = 60  # seconds for a connection to send a request, or to take the last answer
 HEADER_LIMIT = 64 * 1024  # bytes: a long command is part of the address of /passes
 CLOSE_PATIENCE = 3  # seconds for a WebSocket's last message to go out before it is closed
 FINISH_CLOSE_PATIENCE = 60  # the same after the whole log, which a slow client is still reading
 FINISH_PATIENCE = 4  # seconds for open requests to finish when the server stops
 
-BuildId = Annotated[int, InPath(ge=0, le=2**63 - 1)]
 Offset = Annotated[int, Query(ge=0, le=2**63 - 1)]
 ObjectId = Annotated[str | None, Query(pattern=r"^[0-9a-f]{40}$")]
 
@@ -111,10 +118,11 @@ class DockerHealth:
 class Reader:
     """What the store and the logs tell a caller about builds. Its methods block."""
 
-    def __init__(self, config: Config, store: Store, engine: Engine):
+    def __init__(self, config: Config, store: Store, engine: Engine, github: GitHub):
         self._config = config
         self._store = store
         self._engine = engine
+        self._github = github
 
     def detail(self, caller: Caller, build_id: int) -> BuildDetail | None:
         view = self._store.visible(build_id, caller)
@@ -139,14 +147,40 @@ class Reader:
         return view, LogChunk(offset=offset, next_offset=after, text=text, complete=complete)
 
     def find_pass(
-        self, caller: Caller, project: str, tree: str | None, commit: str | None, command: list[str]
+        self,
+        caller: Caller,
+        project: str,
+        command: list[str],
+        *,
+        tree: str | None = None,
+        commit: str | None = None,
     ) -> BuildView | None:
-        settings = self._config.projects.get(project)
-        if settings is None or not caller.may_use(project):
-            raise RequestError(unknown_project(project))
+        """By one of tree and commit."""
+        settings = self._project(caller, project)
         # By its tree, so that a pass of the same files counts however they were sent.
-        tree = tree or self._store.tree_of_commit(caller, commit)
+        if commit is not None:
+            tree = self._store.tree_of_commit(caller, commit)
         return tree and self._store.find_pass(caller, project, tree, command, settings.version)
+
+    def _project(self, caller: Caller, name: str) -> Project:
+        settings = self._config.projects.get(name)
+        if settings is None or not caller.may_use(name):
+            raise RequestError(unknown_project(name))
+        return settings
+
+    def repository(self, caller: Caller, project: str) -> str:
+        """The project's repository on GitHub. The only method here that does not block."""
+        repo = self._project(caller, project).github
+        if repo is None:
+            raise RequestError(f"project {project} has no GitHub repository")
+        return repo
+
+    def tree_of_ref(self, repo: str, ref: str) -> str:
+        """Ask GitHub."""
+        try:
+            return self._github.tree_of(repo, ref)
+        except SourceError as error:
+            raise RequestError(str(error)) from error
 
 
 # Following
@@ -299,14 +333,24 @@ def create_app(
     config: Config,
     store: Store,
     engine: Engine,
+    github: GitHub,
     *,
     limits: Limits = Limits(),  # noqa: B008 - it is immutable
 ) -> FastAPI:
     # Without the interactive pages and the description they are made from.
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, redirect_slashes=False)
     threads = Threads(40)
+    # Apart from the others, as each may wait for GitHub. As many as there are places, so that no
+    # question waits for its turn, perhaps for a client that is gone.
+    asking = Threads(REFS_AT_ONCE)
+    asked = Places(
+        REFS_AT_ONCE,
+        REFS_PER_USER,
+        "the server is asking GitHub about other refs: try again shortly",
+    )
+    rights = Rights(store.accounts, threads)
     submissions = Submissions(config, engine, threads, limits)
-    reader = Reader(config, store, engine)
+    reader = Reader(config, store, engine, github)
     docker = DockerHealth(engine, limits)
     app.add_middleware(
         Gate,
@@ -319,7 +363,7 @@ def create_app(
 
     def found[T](value: T | None, build_id: int) -> T:
         if value is None:
-            raise HTTPException(404, f"there is no build {build_id}")
+            raise no_build(build_id)
         return value
 
     @app.exception_handler(HTTPException)  # Starlette's own, so for unknown paths as well
@@ -366,8 +410,12 @@ def create_app(
         project: str | None = None,
         state: State | None = None,
         limit: Annotated[int, Query(ge=1, le=200)] = 50,
+        finished: bool = False,
+        user: str | None = None,
     ) -> list[BuildView]:
-        return await threads.run(store.list, request.state.caller, project, state, limit)
+        return await threads.run(
+            store.list, request.state.caller, project, state, limit, finished, user
+        )
 
     @app.get(BUILDS + "/{build_id}")
     async def get_build(request: Request, build_id: BuildId) -> BuildDetail:
@@ -409,17 +457,30 @@ def create_app(
         command: Annotated[list[str], Query(min_length=1, max_length=COMMAND_ARGUMENTS)],
         tree: ObjectId = None,
         commit: ObjectId = None,
+        ref: str | None = None,
     ) -> BuildView:
-        if (tree is None) == (commit is None):
-            raise HTTPException(422, "give either a tree or a commit")
-        view = await threads.run(
-            reader.find_pass, request.state.caller, project, tree, commit, command
-        )
+        if [tree, commit, ref].count(None) != 2:
+            raise HTTPException(422, "give either a tree, a commit or a ref")
+
+        caller = request.state.caller
+        if ref is not None:
+            repo = reader.repository(caller, project)
+            with asked.take(caller.user_id):
+                tree = await asking.run(reader.tree_of_ref, repo, ref)
+
+        def find() -> BuildView | None:
+            # GitHub may have taken long, and the caller may have lost its rights meanwhile.
+            now = caller if ref is None else rights.as_now(request)
+            return reader.find_pass(now, project, command, tree=tree, commit=commit)
+
+        view = await threads.run(find)
         if view is None:
             raise HTTPException(404, "no build of these files passed with this command")
         return view
 
     app.include_router(account_routes(config, store, engine, threads))
+    app.include_router(queue_routes(config, store, engine, threads))
+    app.include_router(page_routes())
     return app
 
 
@@ -612,7 +673,7 @@ def _run() -> None:
             github,
             lambda: shutil.disk_usage(config.data_dir).free,
         )
-        WebServer(web_config(create_app(config, store, engine)), engine).run([sock])
+        WebServer(web_config(create_app(config, store, engine, github)), engine).run([sock])
 
 
 def main() -> int:

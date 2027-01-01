@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import random
 import threading
@@ -20,7 +21,7 @@ from localmason.server import engine as engine_module
 from localmason.server import passwords, workspace
 from localmason.server.accounts import Role
 from localmason.server.config import GIB, MIB
-from localmason.server.engine import ConflictError, Engine, RequestError, Timing
+from localmason.server.engine import ConflictError, Engine, RequestError, Timing, Usage
 from localmason.server.runner import BuildNetwork, RunnerError
 from localmason.server.store import Store
 from localmason.source import Entry
@@ -43,6 +44,40 @@ def until(condition):
         assert time.monotonic() < deadline, "it did not happen in time"
         time.sleep(0.005)
     return value
+
+
+class _Closing:
+    """The times of an engine that is about to be closed.
+
+    Whether a step holds its worker is found out when the engine asks how long to wait for its
+    threads. It has begun to close then, so no other step can begin. One that was already stored
+    as begun still gets its container.
+    """
+
+    def __init__(self, server):
+        self._server = server
+        self._timing = server.engine._timing
+        self.held = None  # not asked yet
+
+    def __getattr__(self, name):
+        return getattr(self._timing, name)
+
+    @property
+    def close(self):
+        runner, engine = self._server.runner, self._server.engine
+        assert engine.closing
+
+        def starting():
+            working = {thread.name for thread in engine._threads if thread.is_alive()}
+            return any(
+                run.step and (run.id, run.step) not in runner._containers
+                for run in list(engine._runs.values())
+                if f"build {run.id}" in working
+            )
+
+        until(lambda: not starting())
+        self.held = any(runner.find(s.build_id, s.step) == "running" for s in runner.started)
+        return 0.2 if self.held else PATIENCE
 
 
 class Server:
@@ -106,12 +141,9 @@ class Server:
     def close(self):
         """As when the server is stopped. A worker held by a blocked step is given up."""
         if self.engine:
-            held = any(
-                self.runner.find(s.build_id, s.step) == "running" for s in self.runner.started
-            )
-            self.engine._timing = replace(self.engine._timing, close=0.2 if held else PATIENCE)
+            timing = self.engine._timing = _Closing(self)
             asyncio.run(self.engine.close())
-            assert held or not any(t.is_alive() for t in self.engine._threads)
+            assert timing.held or not any(t.is_alive() for t in self.engine._threads)
             self.store.close()
             self.engine = None
 
@@ -152,7 +184,8 @@ class Server:
         until(lambda: self.view(build_id).state in FINAL)
         name = f"build {build_id}"
         until(lambda: not any(t.name == name and t.is_alive() for t in self.engine._threads))
-        return self.view(build_id)
+        with self.engine._lock:  # which is held while a queued build is ended
+            return self.view(build_id)
 
     def result(self, build_id):
         view = self.finished(build_id)
@@ -405,6 +438,149 @@ def test_the_scheduler_survives_trouble(server, monkeypatch, caplog):
     build_id = server.submit()
     assert server.finished(build_id).state == State.PASSED
     assert "disk trouble" in caplog.text
+
+
+# Moving builds to the front, and pausing
+
+
+PAUSED = "the queue is paused"
+
+
+def allow():
+    pass
+
+
+class Refused(Exception):
+    pass
+
+
+def refuse():
+    raise Refused
+
+
+def test_the_moved_build_starts_next(idle, caplog):
+    caplog.set_level(logging.INFO)
+    idle.limits(max_running=1)
+    idle.start()
+    idle.runner.script(1, 1, block=True)
+    for _ in range(3):
+        idle.submit()
+    idle.until_started(1)
+    assert idle.engine.move_first(3, allow).position == 1
+    idle.until_waiting(3)
+    idle.until_waiting(2, "waiting for 2 builds ahead or free CPU and memory")
+    idle.runner.release(1, 1)
+    for build_id in (2, 3):
+        assert idle.finished(build_id).state == State.PASSED
+    assert [s.build_id for s in idle.runner.started] == [1, 3, 2]
+    starts = [message for message in caplog.messages if message.endswith("starts")]
+    assert starts == [f"build {n} of laptop starts" for n in (1, 3, 2)]  # the key, without a user
+
+
+def test_only_a_queued_build_can_be_moved(server):
+    server.runner.script(1, 1, block=True)
+    server.submit()
+    server.until_started(1)
+    with pytest.raises(ConflictError, match="build 1 is not queued any more: running"):
+        server.engine.move_first(1, allow)
+    with pytest.raises(KeyError):
+        server.engine.move_first(9, allow)
+    server.runner.release(1, 1)
+    server.finished(1)
+    with pytest.raises(ConflictError, match="passed"):
+        server.engine.move_first(1, allow)
+
+
+def test_a_paused_queue_starts_nothing(idle):
+    idle.limits(max_running=1)
+    idle.start()
+    idle.runner.script(1, 1, block=True)
+    idle.submit()
+    idle.submit()
+    idle.until_started(1)
+    assert idle.engine.pause("anna", allow) is True
+    assert idle.engine.pause("eve", allow) is False
+    idle.until_waiting(2, PAUSED)
+    idle.runner.release(1, 1)
+    assert idle.finished(1).state == State.PASSED
+    idle.submit()
+    idle.until_waiting(3, PAUSED)
+    idle.until_waiting(2, PAUSED)
+    assert idle.started(2) == idle.started(3) == []
+    assert idle.engine.resume(allow) is True
+    assert idle.engine.resume(allow) is False
+    for build_id in (2, 3):
+        assert idle.finished(build_id).state == State.PASSED
+    assert [s.build_id for s in idle.runner.started] == [1, 2, 3]
+
+
+def test_a_pause_survives_a_restart(server):
+    server.engine.pause("anna", allow)
+    server.submit()
+    server.restart()
+    server.until_waiting(1, PAUSED)
+    server.submit()
+    server.until_waiting(2, PAUSED)
+    assert server.runner.started == [] and server.store.paused().user == "anna"
+    server.engine.resume(allow)
+    assert server.finished(2).state == State.PASSED
+
+
+def test_the_pause_comes_before_other_reasons_to_wait(idle):
+    idle.free = 0
+    idle.runner.failing.add("labelled")
+    idle.start()
+    idle.submit()
+    idle.until_waiting(1, LOW_DISK)
+    idle.engine.pause("anna", allow)
+    idle.until_waiting(1, PAUSED)
+    idle.free = 100 * GIB
+    idle.engine.resume(allow)
+    idle.until_waiting(1, NO_DOCKER)
+    idle.engine.pause("anna", allow)
+    idle.until_waiting(1, PAUSED)
+    idle.runner.failing.clear()
+
+
+def test_a_paused_queue_still_drops_builds(idle, people):
+    idle.engine.pause("anna", allow)
+    view, _ = idle.engine.submit(files_request(), people["bob"], idle.zip())
+    idle.until_waiting(view.id, PAUSED)
+    idle.store.accounts.change_user("bob", disabled=True)
+    state, _, reason = idle.result(view.id)
+    assert (state, reason) == (State.CANCELLED, "the account bob is disabled")
+
+
+def test_a_refused_change_of_the_queue_changes_nothing(server):
+    server.engine.pause("anna", allow)
+    server.submit()
+    server.submit()
+    with pytest.raises(Refused):
+        server.engine.move_first(2, refuse)
+    with pytest.raises(Refused):
+        server.engine.move_first(9, refuse)  # nor is it told that there is none
+    with pytest.raises(Refused):
+        server.engine.resume(refuse)
+    assert [view.id for view in server.store.queued()] == [1, 2]
+    assert server.store.paused().user == "anna"
+    server.engine.resume(allow)
+    with pytest.raises(Refused):
+        server.engine.pause("anna", refuse)
+    assert server.store.paused() is None
+
+
+def test_what_the_running_builds_use(server):
+    config, project = server.config, server.config.projects["example"]
+    server.runner.script(1, 1, block=True)
+    server.submit()
+    server.until_started(1)
+    used = Usage(project.cpus, config.build_cpus, project.memory, config.build_memory, 100 * GIB)
+    assert server.engine.usage() == used
+    server.free = OSError("stale file handle")
+    assert server.engine.usage() == replace(used, free_disk=None)
+    server.runner.release(1, 1)
+    server.finished(1)
+    assert server.engine.usage() == replace(used, cpus=0, memory=0, free_disk=None)
 
 
 # Submitting
@@ -769,6 +945,85 @@ def test_a_build_with_setup(idle):
     assert view.log_size == 14 and view.started_at == idle.now
 
 
+def test_the_container_of_a_step_goes_once_the_next_one_runs(idle):
+    idle.project(setup=(("install",), ("more",)))
+    idle.runner.script(1, 2, block=True)
+    idle.runner.script(1, 3, block=True)
+    idle.start()
+    idle.submit()
+    for step in 2, 3:
+        idle.until_started(1, step)
+        until(lambda before=step - 1: idle.runner.find(1, before) is None)
+        assert idle.runner.find(1, step) == "running"
+        idle.runner.release(1, step)
+    assert idle.finished(1).state is State.PASSED
+
+
+def test_the_container_of_a_step_stays_until_the_next_one_is_stored(idle, monkeypatch):
+    """Without it, a server that starts again would not know how the step ended."""
+    idle.project(setup=(("install",),))
+    found = []
+    start = idle.runner.start
+
+    def look(build_id, step, project, command):
+        found.append((idle.view(1).step, idle.runner.find(1, 1)))
+        start(build_id, step, project, command)
+
+    monkeypatch.setattr(idle.runner, "start", look)
+    idle.start()
+    assert idle.result(idle.submit()) == (State.PASSED, 0, None)
+    assert found == [("setup 1", None), ("command", "exited")]
+
+
+def test_a_container_that_could_not_be_removed_goes_at_the_next_step(idle, caplog):
+    idle.project(setup=(("install",), ("more",)))
+    idle.runner.failing.add("remove_before")
+    idle.runner.script(1, 2, block=True)
+    idle.runner.script(1, 3, block=True)
+    idle.start()
+    idle.submit()
+    idle.until_started(1, 2)
+    until(lambda: "told to fail: remove_before" in caplog.text)
+    assert idle.runner.find(1, 1) == "exited"
+    idle.runner.failing.clear()
+    idle.runner.release(1, 2)
+    idle.until_started(1, 3)
+    until(lambda: not idle.runner.find(1, 1) and not idle.runner.find(1, 2))
+    idle.runner.release(1, 3)
+    assert idle.result(1) == (State.PASSED, 0, None)
+
+
+def test_a_container_left_by_a_server_that_stopped_goes_with_the_next_server(idle):
+    idle.project(setup=(("install",),))
+    idle.runner.failing.add("remove_before")
+    idle.runner.script(1, 2, block=True)
+    idle.start()
+    idle.submit()
+    idle.until_started(1, 2)
+    idle.close()
+    idle.runner.failing.clear()
+    idle.start()
+    until(lambda: idle.runner.find(1, 1) is None)
+    assert idle.runner.find(1, 2) == "running"
+    idle.runner.release(1, 2)
+    assert idle.result(1) == (State.PASSED, 0, None)
+
+
+def test_a_slow_removal_does_not_hold_back_the_next_step(idle, monkeypatch):
+    idle.project(setup=(("install",),))
+    idle.runner.script(1, 2, output=[b"two\n"], block=True)
+    go = threading.Event()
+    monkeypatch.setattr(idle.runner, "remove_before", lambda *args: go.wait(PATIENCE))
+    idle.start()
+    try:
+        idle.submit()
+        until(lambda: "two" in idle.text(1))
+        idle.runner.release(1, 2)
+        assert idle.result(1) == (State.PASSED, 0, None)
+    finally:
+        go.set()
+
+
 def test_setup_failure(idle):
     idle.project(setup=(("install",), ("more",)))
     idle.runner.script(1, 1, output=[b"no such package\n"], exit_code=4)
@@ -1120,6 +1375,34 @@ def test_recovery_running(idle):
     assert idle.result(1) == (State.PASSED, 0, None)
     assert idle.text(1) == "installed\none €\ntwo\n"
     assert idle.started(1) == [1, 2]
+
+
+@pytest.mark.parametrize("start", ["right before", "after"])
+def test_recovery_of_a_step_that_starts_as_the_server_stops(idle, monkeypatch, start):
+    """It was stored as started, so the next server looks for its container."""
+    idle.runner.script(1, 1, block=True)
+    idle.start()
+    engine, start_step, go = idle.engine, idle.runner.start, threading.Event()
+    close = engine.close
+
+    def late(*args):
+        assert (go if start == "right before" else engine._closed).wait(PATIENCE)
+        start_step(*args)
+
+    async def closing():
+        if start == "right before":
+            go.set()
+            idle.until_started(1)
+        await close()
+
+    monkeypatch.setattr(idle.runner, "start", late)
+    monkeypatch.setattr(engine, "close", closing)
+    idle.submit()
+    idle.until_state(1, State.RUNNING)
+    idle.restart()
+    idle.runner.release(1, 1)
+    assert idle.result(1) == (State.PASSED, 0, None)
+    assert idle.started(1) == [1]
 
 
 def test_recovery_missing_container(idle):
@@ -2311,6 +2594,7 @@ def test_the_cache_that_holds_up_the_queue_is_measured_first(idle, monkeypatch):
     idle.start()
     until(lambda: not idle.engine._cache_holds)
     order, measure = [], engine_module.over_limit
+    ask, asking, go = idle.engine._caches_by_urgency, threading.Event(), threading.Event()
 
     def noted(folders, *args):
         folders = list(folders)
@@ -2318,11 +2602,19 @@ def test_the_cache_that_holds_up_the_queue_is_measured_first(idle, monkeypatch):
             order.append(folders[0].name)
         return measure(folders, *args)
 
-    with idle.engine._lock:  # so that no measurement ends before all are waiting
-        monkeypatch.setattr(engine_module, "over_limit", noted)
-        for name in ("p6", "p3"):
-            idle.submit(name)
-        idle.engine._cache_holds = {n: engine_module._CacheHold() for n in ("p1", "p3", "p6")}
+    def held():
+        asking.set()
+        assert go.wait(PATIENCE)
+        return ask()
+
+    # The thread stands still before it reads the queue, so that it sees all that is set here.
+    monkeypatch.setattr(idle.engine, "_caches_by_urgency", held)
+    assert asking.wait(PATIENCE)
+    monkeypatch.setattr(engine_module, "over_limit", noted)
+    for name in ("p6", "p3"):
+        idle.submit(name)
+    idle.engine._cache_holds = {n: engine_module._CacheHold() for n in ("p1", "p3", "p6")}
+    go.set()
     until(lambda: {"p6", "p3", "p1"} <= set(order))
     assert order[:3] == ["p6", "p3", "p1"]
 
