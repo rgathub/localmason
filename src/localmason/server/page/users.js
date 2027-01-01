@@ -4,7 +4,7 @@
 // the page. So look at that after each answer, before anything shows. After the sign-in has ended,
 // call() sees to that.
 
-import { ApiError, call, session, SIGNED_OUT } from "./api.js";
+import { ApiError, call, explainEnd, session, SIGNED_OUT } from "./api.js";
 import {
   ask,
   closeDialogOf,
@@ -14,6 +14,7 @@ import {
   form,
   newId,
   oneAtATime,
+  refill,
   say,
   secret,
   section,
@@ -117,18 +118,17 @@ function loader(place, button, load) {
     asked += 1;
     const number = asked;
     let content;
+    let again = null;
     let mistake = null;
     try {
       content = [await load()];
     } catch (error) {
-      content = [
-        el("p", { className: "problem" }, error.message),
-        el("button", { type: "button", className: "quiet", onclick: fill }, button),
-      ];
+      again = el("button", { type: "button", className: "quiet", onclick: fill }, button);
+      content = [el("p", { className: "problem" }, error.message), again];
       mistake = error.status === undefined ? error : null; // one of the page, for the console
     }
     if (number === asked) {
-      place.replaceChildren(...content);
+      refill(place, content, again);
     }
     if (mistake) {
       throw mistake;
@@ -216,7 +216,7 @@ function stateOf(user) {
 
 // The view of all accounts. refresh asks again who is signed in, and shows what they may see.
 export function usersPage(main, { refresh }) {
-  const heading = el("h1", null, "Users");
+  const heading = el("h1", { tabIndex: -1 }, "Users");
   const { send } = sender(heading, refresh);
   const list = el("div", { className: "accounts" }, el("p", null, "Loading…"));
   const add = el("div", null, el("p", null, "Loading…"));
@@ -291,7 +291,7 @@ export function usersPage(main, { refresh }) {
 
 // The view of one account. The address may write its name with other capitals.
 export function userPage(main, who, name, { refresh }) {
-  const heading = el("h1", { className: "long" }, name);
+  const heading = el("h1", { className: "long", tabIndex: -1 }, name);
   const { send, alone } = sender(heading, refresh);
   const place = el("div", null, el("p", null, "Loading…"));
 
@@ -325,6 +325,17 @@ function parts(user, projects, { heading, own, send, alone, find, refresh }) {
   const rights = rightsFields(projects);
   let shown; // the account as the page shows it
   let last = Promise.resolve();
+  let settled = Promise.resolve(); // once nothing that began with firstOfAll() is under way
+
+  // For what may end one's own sign-in, with its question. No other dialog may open before its end:
+  // it would stand before a new password, and whoever leaves the page then never sees that.
+  function firstOfAll(work) {
+    return async () => {
+      const result = work();
+      settled = Promise.allSettled([settled, result]);
+      await result;
+    };
+  }
 
   // Do one thing after the other, so that an older answer never comes after a newer one.
   function inTurn(work) {
@@ -357,8 +368,9 @@ function parts(user, projects, { heading, own, send, alone, find, refresh }) {
   }
 
   // Send what ends one's own sign-in or rights, and call done() with the answer. If that is lost, the
-  // next request may lead to the sign-in form: so explain it before that, with maybe.
-  function sendAlone(method, address, body, maybe, done) {
+  // next request may lead to the sign-in form: so explain it before that, with maybe. late() is called
+  // in place of done() if the view has gone.
+  function sendAlone(method, address, body, maybe, done, late = () => {}) {
     return alone(async (sendNow) => {
       let answer;
       try {
@@ -375,6 +387,8 @@ function parts(user, projects, { heading, own, send, alone, find, refresh }) {
       }
       if (heading.isConnected) {
         await done(answer);
+      } else {
+        late();
       }
     });
   }
@@ -466,16 +480,22 @@ function parts(user, projects, { heading, own, send, alone, find, refresh }) {
       return;
     }
     if (own) {
+      const way =
+        "another admin can reset it again, or the command " +
+        `"localmason-admin user reset ${name}" on the server.`;
       const maybe =
-        "Your password may have been reset all the same. Then you are signed out, and another " +
-        `admin can reset it again, or the command "localmason-admin user reset ${name}" on the ` +
-        "server.";
-      await sendAlone("POST", `${path}/reset`, undefined, maybe, async ({ password }) => {
+        "Your password may have been reset all the same. Then you are signed out, and " + way;
+      const done = async ({ password }) => {
         await showPassword(name, password);
         if (heading.isConnected) {
           await lookAgain(refresh);
         }
-      });
+      };
+      await sendAlone("POST", `${path}/reset`, undefined, maybe, done, () =>
+        explainEnd(
+          `${SIGNED_OUT} Your password was reset, and you left before the new one showed: ${way}`,
+        ),
+      );
       return;
     }
     let made;
@@ -512,17 +532,17 @@ function parts(user, projects, { heading, own, send, alone, find, refresh }) {
     }
   }
 
-  const disable = quietForm("Disable the account", () => setDisabled(true));
+  const disable = quietForm("Disable the account", firstOfAll(() => setDisabled(true)));
   const enable = quietForm("Enable the account", () => setDisabled(false));
   fill(user);
   return [
     state,
-    section("Role and projects", ABOUT_ROLES, form([rights], "Save", save)),
+    section("Role and projects", ABOUT_ROLES, form([rights], "Save", firstOfAll(save))),
     section(
       "Password",
       "If it is forgotten, a one-time password takes its place. That ends all sign-ins of the " +
         "account.",
-      quietForm("Reset the password", reset),
+      quietForm("Reset the password", own ? firstOfAll(reset) : reset),
     ),
     section(
       "Access",
@@ -539,7 +559,12 @@ function parts(user, projects, { heading, own, send, alone, find, refresh }) {
       title: `Keys of ${name}`,
       none: "This account has no keys yet.",
       send,
-      more: (key, done) => giveButton(key, done, { heading, owner: name, send }),
+      more: (key, done) => giveButton(key, done, {
+          heading,
+          owner: name,
+          send,
+          settled: () => settled,
+        }),
     }),
   ];
 }
@@ -551,7 +576,7 @@ function quietForm(button, submit) {
   return made;
 }
 
-function giveButton(key, done, { heading, owner, send }) {
+function giveButton(key, done, { heading, owner, send, settled }) {
   async function give() {
     let users;
     try {
@@ -562,6 +587,7 @@ function giveButton(key, done, { heading, owner, send }) {
       }
       return;
     }
+    await settled();
     if (!heading.isConnected) {
       return;
     }

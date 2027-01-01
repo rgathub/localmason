@@ -267,6 +267,10 @@ def test_a_project_without_github(signed_in):
     expect(page.get_by_label("For PowerShell")).to_be_visible()
     expect(page.get_by_label("For Git Bash, Linux and macOS")).to_be_visible()
     expect(line).to_have_count(0)
+    expect(page.get_by_text("not for the Command Prompt")).to_be_visible()
+    command.fill("""a 'b\\"'""")
+    expect(page.get_by_label("For PowerShell")).to_have_count(0)
+    expect(page.get_by_text("PowerShell cannot pass this command on")).to_be_visible()
     page.get_by_label("Project").select_option("example")
     expect(page.locator(".secret")).to_have_count(0)
     expect(page.get_by_role("button", name="Start the build")).to_be_visible()
@@ -275,9 +279,24 @@ def test_a_project_without_github(signed_in):
 COMMANDS = [
     ["a", "&&", "echo", "$HOME", "$(x)", "`x`", "*", "a\\b", "x;y|z>w", "%PATH%", "#a", "~", "@a"],
     ["python", "-c", "-a.b", "--x:y", "a,b", "1.50", "{1}", "(2)", "a b", "!x", "ü"],
+    [
+        "a",
+        "",
+        "it's",
+        'say "x"',
+        'it\'s "x" \\',
+        'x" y z',
+        '" ',
+        ' "" b "c" d',
+        '{"a b": "c"}',
+        '"',
+    ],
+    ["a b\\", "\\\\", "", "--", "a\\b c"],
     ["a", "", "it's", 'say "x"', 'it\'s "x" \\', 'a\\"b c\\', "a b\\", "\\\\", "", "--"],
     ["a", 'x" y z', '" ', ' "" b "c" d\\\\" e', '{"a b": "c"}', '"'],
     ["python", "-c", "print('a')\nprint(\"$b\")\n"],
+    ["--%", "a b", "%PATH%", "a | echo X"],
+    ["=a", "a=b"],
     ["a", "\u2018x\u2019 b", "/work/venv/bin/python", "--a=/b c"],
 ]
 
@@ -310,6 +329,9 @@ def test_shells_read_the_line_as_it_is_meant(signed_in, tmp_path, command):
     )
     assert shells()
     for name, program, is_powershell in shells():
+        if is_powershell and any('\\"' in argument for argument in command):
+            assert list(lines) == ["For Git Bash, Linux and macOS"]
+            continue
         line = (
             lines.get("Command to copy")
             or lines["For PowerShell" if is_powershell else "For Git Bash, Linux and macOS"]
@@ -351,3 +373,4 @@ def test_the_projects_cannot_be_loaded(signed_in, watch):
     page.unroute("**/api/v1/projects")
     again.click()
     expect(page.get_by_label("Project").locator("option")).to_have_count(3)
+    expect(heading(page, "New build")).to_be_focused()

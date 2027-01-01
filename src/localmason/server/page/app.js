@@ -119,6 +119,7 @@ function draw() {
 function askToSignIn(message) {
   current = null;
   leave();
+  document.getElementById("messages").replaceChildren(); // it is not for the next person
   const tell = showSignIn(main, message, enter);
   drawMenu();
   setTitle();
@@ -138,7 +139,7 @@ function goOut() {
   );
 }
 
-view(/^#\/$/, builds);
+view(/^#\/$/, (place, who) => builds(place, who, { refresh }));
 view(/^#\/builds\/(\d{1,18})$/, build);
 view(/^#\/new$/, newBuild);
 view(/^#\/new\/(\d{1,18})$/, newBuild); // filled as this build

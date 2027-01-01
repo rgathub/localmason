@@ -626,6 +626,49 @@ def test_give_does_not_open_over_a_password(site, signed_in, hold, leave):
         expect(dialog.get_by_label("Account")).to_be_visible()
 
 
+@pytest.mark.parametrize("when", ["before the question", "after it", "no reset"])
+def test_give_does_not_hide_ones_own_new_password(site, signed_in, hold, watch, when):
+    site.store.accounts.create_key("same", "admin")
+    page = signed_in("admin", "#/users/admin")
+    button = page.get_by_role("button", name="Give same")
+    expect(button).to_be_visible()
+    held = hold(page, API + "/users", "GET")
+    button.click()
+    held.wait()
+    press(page, "Reset the password")
+    if when != "after it":
+        held.release()
+    answer_and_keep_open(page, "No" if when == "no reset" else "Reset it")
+    if when == "after it":
+        held.release()
+    dialog = page.get_by_role("dialog")
+    if when == "no reset":
+        expect(dialog.get_by_label("Account")).to_be_visible()
+        return
+    expect(dialog.get_by_label(ONE_TIME, exact=True)).to_be_visible()
+    watch.expect(401, SESSION)
+    one_time = one_time_password(page)
+    expect(heading(page, "Sign in")).to_be_visible()
+    choose_password(page, "admin", one_time, then="admin")
+
+
+def test_leaving_while_ones_own_password_is_reset(signed_in, watch):
+    page = signed_in("admin", "#/users/admin")
+    path = f"{API}/users/admin/reset"
+    held = []
+    page.route(f"**{path}", held.append)
+    with page.expect_request(f"**{path}"):
+        start_reset(page)
+    page.evaluate("location.hash = '#/account'")
+    expect(page.get_by_role("table", name="Your keys")).to_be_visible()
+    with page.expect_event("requestfinished", lambda request: request.url.endswith(path)):
+        held[0].continue_()
+    watch.expect(401, SESSION)
+    ask(page)
+    expect(heading(page, "Sign in")).to_be_visible()
+    expect(page.get_by_role("alert")).to_contain_text("another admin can reset it again")
+
+
 def test_a_late_give_leaves_other_dialogs_open(site, signed_in, hold):
     accounts = site.store.accounts
     accounts.create_key("same", "anna")
@@ -786,9 +829,13 @@ def test_the_accounts_cannot_be_loaded(signed_in):
         page.evaluate("address => { location.hash = address }", address)
         expect(heading(page, title)).to_be_visible()
         expect(page.get_by_text("The server does not answer.")).to_be_visible()
+    with page.expect_response("**/api/v1/users"):
+        press(page, "Load the account again")
+    expect(page.get_by_role("button", name="Load the account again")).to_be_focused()
     page.unroute("**/api/v1/users")
     press(page, "Load the account again")
     expect(page.get_by_label("example", exact=True)).to_be_checked()
+    expect(heading(page, "anna")).to_be_focused()
 
 
 @pytest.mark.parametrize("width", [375, 1280])

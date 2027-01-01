@@ -10,7 +10,7 @@ import pytest
 from localmason.protocol import FINAL, BuildRequest, State
 from localmason.server import passwords
 from localmason.server.accounts import Caller, Role
-from localmason.server.store import InternalRow, NotAllowed, RequestTaken, Store
+from localmason.server.store import _SELECT, InternalRow, NotAllowed, RequestTaken, Store
 
 
 @pytest.fixture
@@ -182,6 +182,22 @@ def test_queue_positions(store):
 
 def order(store):
     return [(build.id, build.position) for build in store.queued()]
+
+
+def test_positions_among_equal_ranks(store):
+    ids = [add(store).id for _ in range(6)]
+    for build_id, rank in zip(ids, [0, -2, 0, -2, -1, 0], strict=True):
+        store.db.execute("UPDATE builds SET rank = ? WHERE id = ?", (rank, build_id))
+    expected = [(ids[i], place) for place, i in enumerate([1, 3, 4, 0, 2, 5], 1)]
+    assert order(store) == expected
+    assert sorted((i, store.get(i).position) for i in ids) == sorted(expected)
+
+
+def test_the_position_is_found_with_the_whole_index(store):
+    """Else each waiting build looks at all others of its rank."""
+    plan = [row["detail"] for row in store.db.rows(f"EXPLAIN QUERY PLAN {_SELECT}")]
+    used = [detail.partition("builds_queue ")[2] for detail in plan if "builds_queue" in detail]
+    assert sorted(used) == ["(state=? AND rank<?)", "(state=? AND rank=? AND id<?)"]
 
 
 def test_a_build_moved_to_the_front(store):

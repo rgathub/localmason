@@ -8,6 +8,7 @@ import {
   field,
   form,
   oneAtATime,
+  refill,
   say,
   secret,
   section,
@@ -37,6 +38,13 @@ function showKey({ name, key }) {
       "Then start again the programs that are to use it, such as the terminal. On Linux and " +
         "macOS, set the same two names in your shell's profile.",
     ),
+    location.protocol === "https:" &&
+      el(
+        "p",
+        null,
+        "If you made the certificate of this page yourself, the command does not accept it. Then " +
+          "LOCALMASON_URL has to be the http address of the server.",
+      ),
   );
 }
 
@@ -54,17 +62,20 @@ export function keysSection({ path, about, title, none, send = call, more = () =
     asked += 1;
     const number = asked;
     let content;
+    let again = null;
     try {
       const found = await send("GET", path);
       content = [found.length ? table(title, COLUMNS, found.map(row)) : el("p", null, none)];
     } catch (error) {
-      content = [
-        el("p", { className: "problem" }, error.message),
-        el("button", { type: "button", className: "quiet", onclick: load }, "Load the keys again"),
-      ];
+      again = el(
+        "button",
+        { type: "button", className: "quiet", onclick: load },
+        "Load the keys again",
+      );
+      content = [el("p", { className: "problem" }, error.message), again];
     }
     if (number === asked) {
-      list.replaceChildren(...content);
+      refill(list, content, again);
     }
   }
 

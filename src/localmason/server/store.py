@@ -23,12 +23,15 @@ _UPDATABLE = frozenset(
     ).split()
 )
 _FINAL_SQL = ", ".join(f"'{state}'" for state in sorted(FINAL))
-# position counts the queue from 1, the next build to run.
+# position counts the queue from 1, the next build to run. It takes two counts, as SQLite would use
+# only the rank of the index for (rank, id) <= (...).
 _SELECT = """
 SELECT *, (SELECT name FROM users WHERE users.id = builds.user_id) AS user,
 CASE WHEN state = 'queued' THEN
     (SELECT COUNT(*) FROM builds AS other WHERE other.state = 'queued'
-        AND (other.rank, other.id) <= (builds.rank, builds.id))
+        AND other.rank < builds.rank)
+    + (SELECT COUNT(*) FROM builds AS other WHERE other.state = 'queued'
+        AND other.rank = builds.rank AND other.id <= builds.id)
 END AS position FROM builds
 """
 

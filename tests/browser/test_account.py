@@ -3,7 +3,7 @@
 import re
 
 import pytest
-from conftest import PASSWORDS, SESSION
+from conftest import PASSWORDS, SESSION, TOKEN
 from playwright.sync_api import expect
 from test_engine import until
 from test_page_signin import NEW, SIGNED_OUT, WRONG, ask, heading, sign_in, stored
@@ -119,6 +119,69 @@ def test_a_change_does_not_undo_the_sign_out_of_another_tab(site, page, watch, h
     expect(page.get_by_role("alert")).to_have_text(SIGNED_OUT)
     assert stored(page) == [None, None]
     until(lambda: not sessions(site))
+
+
+def test_signing_out_ends_the_other_tabs_as_well(site, page, signed_in, watch):
+    page.goto(f"{site.url}/#/account")
+    sign_in(page, "anna", remember=True)
+    expect(heading(page, "Account")).to_be_visible()
+    other = page.context.new_page()
+    watch.follow(other)
+    other.goto(f"{site.url}/#/account")
+    expect(heading(other, "Account")).to_be_visible()
+    alone = page.context.new_page()  # with a sign-in of its own, which is not remembered
+    watch.follow(alone)
+    token, _ = site.store.accounts.sign_in("admin", PASSWORDS["admin"], False)
+    alone.add_init_script(f"sessionStorage.setItem('{TOKEN}', '{token}')")
+    alone.goto(f"{site.url}/#/account")
+    expect(heading(alone, "Account")).to_be_visible()
+    page.get_by_role("button", name="Sign out").click()
+    expect(heading(page, "Sign in")).to_be_visible()
+    expect(heading(other, "Sign in")).to_be_visible()
+    expect(other.get_by_role("alert")).to_have_text(SIGNED_OUT)
+    expect(heading(alone, "Account")).to_be_visible()
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_a_new_key_with_https(site, page, encrypted):
+    """As behind a proxy, which the test stands in for."""
+    address = "https://build.test" if encrypted else site.url
+
+    def forward(route):
+        path = route.request.url.removeprefix(address)
+        route.fulfill(response=route.fetch(url=site.url + path))
+
+    page.route("https://build.test/**", forward)
+    page.goto(f"{address}/#/account")
+    sign_in(page, "anna")
+    page.get_by_label("Name of the new key").fill("laptop")
+    page.get_by_role("button", name="Make the key").click()
+    dialog = page.get_by_role("dialog")
+    expect(dialog.get_by_label("PowerShell lines")).to_have_value(re.compile(address))
+    note = dialog.get_by_text("has to be the http address of the server")
+    expect(note).to_have_count(1 if encrypted else 0)
+
+
+def test_a_message_goes_with_the_sign_in(signed_in):
+    page = signed_in("anna", "#/account")
+    change(page, PASSWORDS["anna"], NEW)
+    expect(page.get_by_role("status")).to_contain_text(CHANGED)
+    page.get_by_role("button", name="Sign out").click()
+    expect(heading(page, "Sign in")).to_be_visible()
+    expect(page.get_by_role("status")).to_have_text("")
+
+
+def test_the_keys_cannot_be_loaded(signed_in):
+    page = signed_in("anna", "#/")
+    expect(heading(page, "Builds")).to_be_visible()
+    page.route("**/api/v1/keys", lambda route: route.fulfill(status=200, body="{"))
+    page.get_by_role("link", name="Account").click()
+    again = page.get_by_role("button", name="Load the keys again")
+    expect(again).to_be_visible()
+    page.unroute("**/api/v1/keys")
+    again.click()
+    expect(page.get_by_text("You have no keys yet.")).to_be_visible()
+    expect(heading(page, "Keys")).to_be_focused()
 
 
 def test_a_request_during_the_change_does_not_sign_out(signed_in, watch):

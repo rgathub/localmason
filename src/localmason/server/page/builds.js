@@ -58,7 +58,7 @@ export function details(build) {
   const progress =
     build.progress === null ? "" : oneLine(`${build.progress}% ${build.progress_message ?? ""}`);
   const parts = {
-    queued: [`place ${build.position}`, build.waiting_reason],
+    queued: [build.waiting_reason || `place ${build.position}`],
     preparing: [build.step && stepOf(build), progress],
     running: [progress],
     passed: [],
@@ -78,7 +78,7 @@ export function took(build) {
 }
 
 // Who sent a build, and with which key.
-export function sender(build) {
+export function sentBy(build) {
   return [build.user, build.client === "page" ? "on the page" : build.client]
     .filter(Boolean)
     .join(", ");
@@ -93,10 +93,15 @@ export function cancelButton(build, isGone, then) {
     "Cancel",
   );
   button.addEventListener("click", async () => {
-    if (
-      button.getAttribute("aria-disabled") === "true" ||
-      !(await ask(`Cancel build ${build.id} of ${build.project}?`, "Cancel the build"))
-    ) {
+    if (button.getAttribute("aria-disabled") === "true") {
+      return;
+    }
+    const heading = button.closest("[role=region], main").querySelector("h2");
+    const sure = await ask(`Cancel build ${build.id} of ${build.project}?`, "Cancel the build");
+    if (!button.isConnected) {
+      heading.focus({ preventScroll: true }); // the build has ended meanwhile
+    }
+    if (!sure) {
       return;
     }
     button.setAttribute("aria-disabled", "true"); // one that runs takes a moment to stop
@@ -174,7 +179,7 @@ function goingRow(build, isGone, then, moveFirst) {
     el("span", { className: "long" }, build.project),
     commandOf(build),
     [state.element, " ", more, " ", time],
-    el("span", { className: "long" }, sender(build)),
+    el("span", { className: "long" }, sentBy(build)),
     el("span", { className: "actions" }, first, cancelButton(build, isGone, then)),
   ]);
   return {
@@ -204,22 +209,21 @@ function endedRow(build) {
       [state.element, " ", el("span", { className: "long brief" }, details(build))],
       took(build) || "did not run",
       time,
-      el("span", { className: "long" }, sender(build)),
+      el("span", { className: "long" }, sentBy(build)),
     ]),
     set: () => setTime(time, build.finished_at, `${age(build.finished_at)} ago`),
   };
 }
 
-// A part of the page with a table of builds, and a text in its place while there are none.
-function list(title, columns, empty, ...above) {
+// A part of the page with a table of builds, or a text in its place.
+function list(title, columns, ...above) {
   const id = newId();
   const heading = el("h2", { id, tabIndex: -1 }, title);
   const builds = table(title, columns, []);
-  const none = el("p", null, empty);
+  const none = el("p", null, "Loading…");
   builds.hidden = true;
   return {
     heading,
-    none,
     element: el(
       "div",
       { className: "list", role: "region", "aria-labelledby": id },
@@ -228,7 +232,9 @@ function list(title, columns, empty, ...above) {
       none,
       builds,
     ),
-    show(rows) {
+    // empty is the text for no rows.
+    show(rows, empty) {
+      setText(none, empty);
       // Seen first, as what is hidden cannot keep the focus.
       builds.hidden = !rows.length;
       none.hidden = rows.length > 0;
@@ -249,8 +255,8 @@ function rowsOf(known, builds, make, ...values) {
   return new Map([...left].map(([id, { row }]) => [id, row]));
 }
 
-// The view.
-export function builds(main, session) {
+// The view. refresh asks again who is signed in, and shows what they may see.
+export function builds(main, session, { refresh }) {
   const isAdmin = session.role === "admin";
   const going = new Map();
   const ended = new Map();
@@ -282,12 +288,11 @@ export function builds(main, session) {
   const result = filter("Result", RESULTS.map((state) => [state, word(state)]));
   const user = filter("User", []);
 
-  const running = list("Running", GOING, "Nothing runs.");
-  const queue = list("Queue", GOING, "Nothing waits.");
+  const running = list("Running", GOING);
+  const queue = list("Queue", GOING);
   const recent = list(
     "Recent",
     ENDED,
-    "Loading…",
     el("div", { className: "filters" }, project.row, result.row, isAdmin && user.row),
   );
   const more = el(
@@ -317,10 +322,18 @@ export function builds(main, session) {
     return `/builds?${wanted}`;
   }
 
+  // Who is no longer an admin still has the list, and news() sees to the rest.
+  function notAllowed(error) {
+    if (error.status !== 403) {
+      throw error;
+    }
+    return [];
+  }
+
   async function fill() {
     const [projects, users] = await Promise.all([
       look("/projects"),
-      isAdmin ? look("/users") : [],
+      isAdmin ? look("/users").catch(notAllowed) : [],
     ]);
     if (!gone && !filled) {
       filled = true;
@@ -376,15 +389,14 @@ export function builds(main, session) {
       (build) => goingRow(build, () => gone, poll, moveFirst),
       Boolean(now.server),
     );
-    running.show(runs.map(({ id }) => rows.get(id)));
-    queue.show(waits.map(({ id }) => rows.get(id)));
+    running.show(runs.map(({ id }) => rows.get(id)), "Nothing runs.");
+    queue.show(waits.map(({ id }) => rows.get(id)), "Nothing waits.");
     if (asked === query()) { // else the next answer is the right one
       const filtered = [project, result, user].some(({ input }) => input.value);
-      setText(
-        recent.none,
+      recent.show(
+        [...rowsOf(ended, over, endedRow).values()],
         filtered ? "No build fits this choice." : "No build has ended yet.",
       );
-      recent.show([...rowsOf(ended, over, endedRow).values()]);
       more.hidden = limit === MANY || over.length < limit;
       last.hidden = limit !== MANY || over.length < limit;
     }
@@ -401,6 +413,10 @@ export function builds(main, session) {
     }
     const now = gone ? null : await look("/queue");
     if (gone) {
+      return null;
+    }
+    if (isAdmin && !now.server) { // another admin has made them a user
+      await refresh(); // which ends this view
       return null;
     }
     const asked = query();

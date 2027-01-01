@@ -2,7 +2,7 @@
 
 import { call, look, repeat } from "./api.js";
 import { age, clean, el, setText, setTime } from "./dom.js";
-import { badge, cancelButton, details, isOver, sender, stepOf, took } from "./builds.js";
+import { badge, cancelButton, details, isOver, sentBy, stepOf, took } from "./builds.js";
 import { join } from "./newbuild.js";
 
 const PAUSE = 2000; // milliseconds between two looks
@@ -10,7 +10,6 @@ const START = 256 * 1024; // bytes of the end of the log that are shown at first
 const BLOCK = 64 * 1024; // characters in one element, as a new text lays out all of its element
 const LINE = 4 * BLOCK; // characters after which a line without an end is broken all the same
 const KEPT = 3_000_000; // characters in the page, before the oldest go
-const TOLD = 1500; // milliseconds after which the server has stored how long the log is
 const SEQUENCE_LIMIT = 4096; // characters: anything longer is not a control sequence
 
 // The end of a text that may be the beginning of a control code, or of a line break.
@@ -132,7 +131,7 @@ export function build(main, session, id) {
     fact("Command", el("code", null, clean(join(build.command))));
     fact("Source", sourceOf(build));
     const sent = el("time");
-    fact("Sent", sent, ` by ${sender(build)}`);
+    fact("Sent", sent, ` by ${sentBy(build)}`);
     const time = el("time");
     const ran = fact("Took", time);
     const step = fact("Step");
@@ -201,15 +200,15 @@ export function build(main, session, id) {
 
   let offset = null; // of the next output, in bytes
   let codes = cleaner();
-  let readAt = 0; // when the log was read last
+  let stored = 0; // how long the log was at the last look, which may lag behind
   let partial = false; // whether what comes next begins in the middle of a line
 
   async function readLog(now) {
     // After a restart the server may fetch the source again, and begin the log anew.
-    const shorter =
-      now.log_size < offset && (isOver(now) || performance.now() - readAt > TOLD);
+    const anew = now.log_size < stored;
+    stored = now.log_size;
     // At first, and if the tab was hidden while very much came.
-    if (offset === null || shorter || now.log_size - offset > KEPT) {
+    if (offset === null || anew || now.log_size - offset > KEPT) {
       offset = Math.max(0, now.log_size - START - 1); // one more, which may be a line break
       partial = offset > 0;
       codes = cleaner();
@@ -222,7 +221,6 @@ export function build(main, session, id) {
         return true;
       }
       offset = part.next_offset;
-      readAt = performance.now();
       let text = part.text;
       if (partial && text) {
         text = text.slice(text.indexOf("\n") + 1) || text; // there may be only one very long line

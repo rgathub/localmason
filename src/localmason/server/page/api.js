@@ -35,9 +35,8 @@ let ahead = 0; // milliseconds that the clock of the server is ahead of the one 
 let current = {}; // another object for each sign-in, and for each time without one
 
 // Returns a function that tells whether the sign-in of now still lasts, which it also does after a
-// new password. Nothing of one sign-in may show in the next, which can be another person's. call()
-// sees to that for its answers; this is for anything else that a view waits for.
-export function thisSignIn() {
+// new password. Nothing of one sign-in may show in the next, which can be another person's.
+function thisSignIn() {
   const then = current;
   return () => then === current;
 }
@@ -82,6 +81,18 @@ function end(sent) {
     another();
     signedOut(reason);
   }
+}
+
+// Another tab has signed out, which is for all that share the sign-in.
+addEventListener("storage", ({ key, oldValue, newValue }) => {
+  if (key === TOKEN && newValue === null) {
+    end(oldValue);
+  }
+});
+
+// What to tell if the sign-in ends next, in place of SIGNED_OUT. A request that succeeds ends this.
+export function explainEnd(reason) {
+  why = reason;
 }
 
 async function send(method, path, body, sent, patience = PATIENCE) {

@@ -1,7 +1,7 @@
 // Starting a build from GitHub, and asking whether its files have passed already.
 
 import { call } from "./api.js";
-import { age, el, field, form, newId, secret } from "./dom.js";
+import { age, el, field, form, newId, refill, secret } from "./dom.js";
 
 // The arguments of a command, as a list. Blanks separate them. Single and double quotes keep
 // blanks; in double quotes \" and \\ stand for " and \, and any other backslash is itself. Throws
@@ -53,29 +53,31 @@ export function join(command) {
     .join(" ");
 }
 
-// An argument that a program on Windows reads as it is from its command line, with "" or \" for a
-// double quote.
-function forWindows(argument, quote) {
-  return `"${argument.replace(/(\\*)"/g, `$1$1${quote}`).replace(/(\\+)$/, "$1$1")}"`;
+// An argument that a program on Windows reads as it is from its command line. Double quotes are
+// doubled: with \" the older PowerShell takes a blank after one to be outside of the quotes.
+function forWindows(argument) {
+  return `"${argument.replaceAll('"', '""').replace(/(\\+)$/, "$1$1")}"`;
 }
 
 // The lines that send a build of files, as [label, line], to paste into a shell. One line is right
-// in PowerShell and in sh if it can be. None if the command has characters that cannot be pasted.
+// in PowerShell and in sh if it can be. None if the command has characters that cannot be pasted,
+// and none for PowerShell if there is a backslash before a double quote: its versions differ there.
 export function toCopy(project, command) {
   if (command.some((argument) => /[\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(argument))) {
     return [];
   }
-  // PowerShell splits a bare -a.b and -a:b in two.
-  const isPlain = (argument) => /^(?!-.*[.:])[\w.\/:=+-]+$/.test(argument);
+  // PowerShell splits a bare -a.b and -a:b in two, and zsh looks for a program named a at =a.
+  const isPlain = (argument) => /^(?!=|-.*[.:])[\w.\/:=+-]+$/.test(argument);
   const line = (quote, start = "localmason") =>
     [
       `${start} run --project ${project} --files . --`,
       ...command.map((argument) => (isPlain(argument) ? argument : quote(argument))),
     ].join(" ");
   // PowerShell takes these curly quotes for single ones as well. Its older versions lose an empty
-  // argument and double quotes, and end one wrongly that has blanks and a backslash at its end.
+  // argument and double quotes, and end one wrongly that has blanks and a backslash at its end. All
+  // obey --% also in quotes.
   const isHard = command.some(
-    (argument) => !argument || /["'\u2018-\u201b\n]|\s.*\\$/.test(argument),
+    (argument) => !argument || argument === "--%" || /["'\u2018-\u201b\n]|\s.*\\$/.test(argument),
   );
   // Git Bash makes a path of Windows from one that begins with a slash.
   const hasPath = command.some((argument) => /(^|[^\w.-])\//.test(argument));
@@ -89,22 +91,33 @@ export function toCopy(project, command) {
   // All versions of PowerShell pass on what is quoted for Windows already, if the newer ones are
   // told to do as the older ones do.
   const quoted = (argument) => `'${argument.replace(/['\u2018-\u201b]/g, "$&$&")}'`;
-  const hard = (argument) => {
-    const doubled = quoted(forWindows(argument, '""'));
-    // Each version counts quotes in its own way to see whether a blank is inside of them. Only
-    // after a backslash there is no form that is right for both ways.
-    return /\\"/.test(argument)
-      ? `$(if ($PSVersionTable.PSVersion.Major -gt 5) { ${quoted(forWindows(argument, '\\"'))} } ` +
-          `else { ${doubled} })`
-      : doubled;
-  };
   const inPowerShell = isHard
-    ? `& { $PSNativeCommandArgumentPassing = 'Legacy'; ${line(hard)} }`
+    ? `& { $PSNativeCommandArgumentPassing = 'Legacy'; ${line((a) => quoted(forWindows(a)))} }`
     : line(quoted);
-  return [
-    ["For PowerShell", inPowerShell],
-    ["For Git Bash, Linux and macOS", inSh],
-  ];
+  const others = ["For Git Bash, Linux and macOS", inSh];
+  return command.some((argument) => argument.includes('\\"'))
+    ? [others]
+    : [["For PowerShell", inPowerShell], others];
+}
+
+// What to do with the lines of toCopy().
+function howToRun(command, lines) {
+  if (!command[0]) {
+    return "Type the command, and the line to run there shows here.";
+  }
+  if (!lines.length) {
+    return "This command has characters that cannot be pasted into a shell.";
+  }
+  if (lines.length === 1 && command.some((argument) => argument.includes('\\"'))) {
+    return (
+      "Run this in the project's folder. PowerShell cannot pass this command on simply: use Git " +
+      "Bash, or put the command into a script in the project and run that."
+    );
+  }
+  return (
+    "Run this in the project's folder, in PowerShell, Git Bash, or a shell of Linux or macOS. " +
+    "It is not for the Command Prompt."
+  );
 }
 
 // A text of the server as it is true here: the client can send files, and the page cannot.
@@ -139,20 +152,26 @@ export function newBuild(main, session, id) {
         id ? call("GET", `/builds/${id}`) : null,
       ]);
       if (!gone) {
-        place.replaceChildren(...content(projects, like, () => gone));
+        refill(place, content(projects, like, () => gone));
       }
     } catch (error) {
       if (error.status === undefined) {
         throw error;
       }
-      place.replaceChildren(
-        el("p", { className: "problem", role: "alert" }, error.message),
-        el("button", { type: "button", className: "quiet", onclick: load }, "Load the form again"),
+      const again = el(
+        "button",
+        { type: "button", className: "quiet", onclick: load },
+        "Load the form again",
+      );
+      refill(
+        place,
+        [el("p", { className: "problem", role: "alert" }, error.message), again],
+        again,
       );
     }
   }
 
-  main.replaceChildren(el("h1", null, "New build"), place);
+  main.replaceChildren(el("h1", { tabIndex: -1 }, "New build"), place);
   load();
   return () => {
     gone = true;
@@ -316,15 +335,7 @@ function content(projects, like, isGone) {
           `The project ${chosen().name} has no GitHub repository, so the page has no files to ` +
             "build. Send them from a computer that has them.",
         ),
-        el(
-          "p",
-          null,
-          lines.length
-            ? "Run this in the project's folder:"
-            : found[0]
-              ? "This command has characters that cannot be pasted into a shell."
-              : "Type the command, and the line to run there shows here.",
-        ),
+        el("p", null, howToRun(found, lines)),
         ...boxes,
       );
     } else {

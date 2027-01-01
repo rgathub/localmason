@@ -34,6 +34,17 @@ export function newId() {
   return `id-${names}`;
 }
 
+// Put new content into a place. A focus that was in the old one goes to next, or else to the
+// heading above.
+export function refill(place, content, next = null) {
+  const hadFocus = place.contains(document.activeElement);
+  place.replaceChildren(...content);
+  if (hadFocus) {
+    const heading = place.closest("section")?.querySelector("h2") ?? document.querySelector("h1");
+    (next ?? heading).focus({ preventScroll: true });
+  }
+}
+
 const SHOWN = 10_000; // milliseconds
 let clearing;
 

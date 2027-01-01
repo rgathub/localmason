@@ -80,6 +80,7 @@ def test_the_list_follows_the_builds(site, builds, signed_in):
     waiting = row(page, "Queue", third)
     expect(waiting).to_contain_text("queued")
     expect(waiting).to_contain_text("waiting for 1 build ahead or free CPU and memory")
+    expect(waiting).not_to_contain_text("place")
     expect(waiting).to_contain_text("""python -c "print('a b')\"""")
     expect(part(page, "Recent")).to_contain_text("No build has ended yet.")
     page.evaluate("window.same = true")
@@ -170,6 +171,54 @@ def test_cancel(site, builds, signed_in):
         expect(row(page, "Recent", build_id)).to_contain_text("cancelled")
     assert site.server.finished(running).state == State.CANCELLED
     assert posts == [f"{BUILDS}/{queued}/cancel", f"{BUILDS}/{running}/cancel"]
+
+
+@pytest.mark.parametrize("where", ["list", "build"])
+def test_the_focus_if_a_build_ends_during_the_question(builds, signed_in, where):
+    build_id = builds.start()
+    page = signed_in("anna", "#/" if where == "list" else f"#/builds/{build_id}")
+    press(page, f"Cancel build {build_id}")
+    expect(page.get_by_role("dialog")).to_be_visible()
+    builds.end(build_id)
+    expect(page.locator("main [data-state=passed]")).to_have_count(1)
+    answer(page, "No")
+    expect(heading(page, "Running" if where == "list" else "Log")).to_be_focused()
+
+
+@pytest.mark.parametrize("seen", [False, True], ids=["before the list", "during the list"])
+def test_an_admin_who_became_a_user(site, builds, signed_in, watch, seen):
+    site.store.accounts.create_user("boss", Role.ADMIN)
+    build_id = builds.start("admin", project="example")
+    site.store.accounts.change_user("admin", projects=["example"])
+    page = signed_in("admin", "#/" if seen else "#/account")
+    users = page.get_by_role("link", name="Users")
+    expect(users).to_be_visible()
+    if seen:
+        expect(row(page, "Running", build_id)).to_be_visible()
+    site.store.accounts.change_user("admin", role=Role.USER, projects=["example"])
+    watch.expect(403, "/api/v1/users")
+    if seen:
+        look(page)
+    else:
+        page.get_by_role("link", name="Builds").click()
+    expect(users).to_have_count(0)
+    expect(row(page, "Running", build_id)).to_be_visible()
+    expect(page.get_by_label("User", exact=True)).to_have_count(0)
+    expect(page.get_by_text("only an admin")).to_have_count(0)
+    expect(page.get_by_role("button", name="Pause queue")).to_be_hidden()
+
+
+def test_nothing_is_said_before_it_is_known(signed_in, hold):
+    page = signed_in("anna", "#/account")
+    expect(heading(page, "Account")).to_be_visible()
+    held = hold(page, QUEUE, "GET")
+    page.get_by_role("link", name="Builds").click()
+    held.wait()
+    for name in ("Running", "Queue", "Recent"):
+        expect(part(page, name).locator("p", has_text="Loading…")).to_be_visible()
+    held.release()
+    expect(part(page, "Running")).to_contain_text("Nothing runs.")
+    expect(part(page, "Queue")).to_contain_text("Nothing waits.")
 
 
 def test_cancel_what_has_ended(site, builds, signed_in, watch):
@@ -537,6 +586,21 @@ def test_a_reason_is_one_clean_line(site, builds, signed_in):
     expect(fact(page, "State")).to_have_text("error no result of the command: it broke here")
     page.goto(f"{site.url}/#/")
     expect(row(page, "Recent", build_id)).to_contain_text("it broke here")
+
+
+def test_a_log_whose_stored_size_lags_behind(site, builds, signed_in, monkeypatch):
+    """As while the server measures a large workspace."""
+    monkeypatch.setattr(site.engine, "_store_log_state", lambda run: None)
+    build_id = builds.start(output=[b"some output\n" * 20])
+    page = signed_in("anna", f"#/builds/{build_id}")
+    expect(log(page)).to_contain_text("some output")
+    page.evaluate("document.querySelector('.log div').id = 'same'")
+    for _ in range(3):
+        with page.expect_response(f"**{BUILDS}/{build_id}/logs?*"):
+            pass
+    write(site, build_id, "more\n")
+    expect(log(page)).to_contain_text("more")
+    expect(page.locator(".log #same")).to_have_count(1)
 
 
 def test_a_log_that_begins_anew(site, builds, signed_in):
