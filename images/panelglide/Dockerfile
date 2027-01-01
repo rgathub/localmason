@@ -5,7 +5,7 @@
 # Nothing here may depend on a user or a home folder: builds run as 64000:64000, which has no entry in
 # /etc/passwd, with a read-only root and with HOME=/work/home.
 # Base images are named by tag, so a rebuild can get newer ones.
-FROM node:24-trixie-slim AS node
+FROM node:26-trixie-slim AS node
 
 FROM python:3.13-slim-trixie
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
