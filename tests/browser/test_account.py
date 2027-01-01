@@ -5,7 +5,8 @@ import re
 import pytest
 from conftest import PASSWORDS, SESSION
 from playwright.sync_api import expect
-from test_signin import NEW, WRONG, ask, heading, sign_in
+from test_engine import until
+from test_page_signin import NEW, SIGNED_OUT, WRONG, ask, heading, sign_in, stored
 
 pytestmark = pytest.mark.browser
 
@@ -33,9 +34,54 @@ def test_change_the_password(site, signed_in, new_page, watch):
     ask(other)
     expect(other.get_by_text("You were signed out.")).to_be_visible()
     sign_in(other, "anna", PASSWORDS["anna"])
-    expect(other.get_by_role("alert")).to_have_text(WRONG)
+    expect(other.get_by_role("alert")).to_have_text([SIGNED_OUT, WRONG])
     sign_in(other, "anna", NEW)
     expect(heading(other, "Builds")).to_be_visible()
+
+
+def sessions(site):
+    return site.store.accounts._db.rows("SELECT * FROM sessions")
+
+
+@pytest.mark.parametrize("next_one", [None, "admin"])
+def test_a_change_that_is_answered_after_signing_out(site, signed_in, watch, hold, next_one):
+    page = signed_in("anna", "#/account")
+    held = hold(page, CHANGE)
+    change(page, PASSWORDS["anna"], NEW)
+    held.wait()
+    watch.expect(401, SESSION)  # the change has ended the sign-in
+    page.get_by_role("button", name="Sign out").click()
+    expect(heading(page, "Sign in")).to_be_visible()
+    if next_one:
+        sign_in(page, next_one)
+        expect(heading(page, "Builds")).to_be_visible()
+    before = stored(page)
+    held.release()
+    until(lambda: len(sessions(site)) == (1 if next_one else 0))  # the late one is ended
+    assert stored(page) == before
+    expect(heading(page, "Builds" if next_one else "Sign in")).to_be_visible()
+    expect(page.get_by_role("status")).to_be_empty()
+    page.reload()
+    expect(heading(page, "Builds" if next_one else "Sign in")).to_be_visible()
+
+
+def test_a_change_whose_answer_is_lost(signed_in, watch, hold):
+    page = signed_in("anna", "#/account")
+    held = hold(page, CHANGE)
+    watch.expect(0, CHANGE)
+    watch.expect(401, CHANGE)
+    watch.expect(401, SESSION)
+    change(page, PASSWORDS["anna"], NEW)
+    held.lose()
+    maybe = re.compile("does not answer. Your password may have been changed.*with the new one")
+    expect(page.get_by_role("alert")).to_have_text(maybe)
+    page.get_by_role("button", name="Change the password").click()
+    expect(heading(page, "Sign in")).to_be_visible()
+    expect(page.get_by_role("alert")).to_have_text(maybe)
+    sign_in(page, "anna")
+    expect(page.get_by_role("alert")).to_have_text([maybe, WRONG])
+    sign_in(page, "anna", NEW)
+    expect(heading(page, "Account")).to_be_visible()
 
 
 def test_a_request_during_the_change_does_not_sign_out(signed_in, watch):
@@ -136,6 +182,52 @@ def test_make_and_revoke_a_key(site, signed_in):
     expect(page.get_by_text("You have no keys yet.")).to_be_visible()
     expect(page.get_by_role("status")).to_contain_text("The key main-pc is revoked.")
     assert site.store.accounts.identify(key) is None
+
+
+def make_key(page, name):
+    page.get_by_label("Name of the new key").fill(name)
+    page.get_by_role("button", name="Make the key").click()
+
+
+@pytest.mark.parametrize("next_one", [None, "admin", "anna"])
+def test_a_key_that_is_answered_after_signing_out(signed_in, hold, next_one):
+    page = signed_in("anna", "#/account")
+    held = hold(page, "/api/v1/keys")
+    make_key(page, "main-pc")
+    held.wait()
+    page.get_by_role("button", name="Sign out").click()
+    expect(heading(page, "Sign in")).to_be_visible()
+    if next_one:
+        sign_in(page, next_one)
+        expect(heading(page, "Builds")).to_be_visible()
+    held.release()
+    expect(page.locator("dialog")).to_have_count(0)
+    expect(heading(page, "Builds" if next_one else "Sign in")).to_be_visible()
+
+
+def test_a_key_whose_answer_is_lost(signed_in, watch, hold):
+    page = signed_in("anna", "#/account")
+    expect(page.get_by_text("You have no keys yet.")).to_be_visible()
+    held = hold(page, "/api/v1/keys")
+    watch.expect(0, "/api/v1/keys")
+    make_key(page, "main-pc")
+    held.lose()
+    expect(page.get_by_role("alert")).to_contain_text("The key may have been made")
+    expect(page.get_by_role("button", name="Revoke main-pc")).to_be_visible()
+
+
+def test_an_older_list_does_not_replace_a_newer_one(signed_in, hold):
+    page = signed_in("anna", "#/account")
+    expect(page.get_by_text("You have no keys yet.")).to_be_visible()
+    held = hold(page, "/api/v1/keys", "GET")
+    make_key(page, "one")
+    held.wait()
+    page.get_by_role("dialog").get_by_role("button", name="Close").click()
+    make_key(page, "two")
+    page.get_by_role("dialog").get_by_role("button", name="Close").click()
+    expect(page.get_by_role("row")).to_have_count(3)
+    held.release()
+    expect(page.get_by_role("row")).to_have_count(3)
 
 
 def test_a_key_that_the_server_refuses(signed_in, watch):

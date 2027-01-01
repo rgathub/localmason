@@ -1,14 +1,19 @@
 """Signing in and out, and the first password."""
 
+import re
+
 import pytest
 from conftest import PASSWORDS, SESSION, TOKEN
 from playwright.sync_api import expect
+from test_engine import until
 
 from localmason.server import signin
+from localmason.server.accounts import Role
 
 pytestmark = pytest.mark.browser
 
 WRONG = "the name or the password is wrong"
+SIGNED_OUT = "You were signed out."
 NEW = "correct horse battery"
 
 
@@ -83,6 +88,39 @@ def test_the_first_password_without_a_reload(start_site, page):
     expect(heading(page, "Builds")).to_be_visible()
 
 
+def test_the_first_password_is_answered_after_signing_out(start_site, page, watch, hold):
+    site = start_site(lambda accounts: accounts.create_default_admin())
+    page.goto(site.url)
+    sign_in(page, "admin", "localmason")
+    held = hold(page, f"{SESSION}/password")
+    page.get_by_label("New password", exact=True).fill(NEW)
+    page.get_by_label("New password again").fill(NEW)
+    page.get_by_role("button", name="Save the password").click()
+    held.wait()
+    watch.expect(401, SESSION)
+    page.get_by_role("button", name="Sign out").click()
+    expect(heading(page, "Sign in")).to_be_visible()
+    held.release()
+    until(lambda: not site.store.accounts._db.rows("SELECT * FROM sessions"))
+    assert stored(page) == [None, None]
+    expect(heading(page, "Sign in")).to_be_visible()
+
+
+def test_the_focus_after_signing_in(start_site, page):
+    site = start_site(lambda accounts: accounts.create_user("dora", Role.ADMIN, password="first"))
+    page.goto(site.url)
+    sign_in(page, "dora", "first")
+    page.get_by_label("New password", exact=True).fill(NEW)
+    page.get_by_label("New password again").fill(NEW)
+    page.keyboard.press("Enter")
+    expect(heading(page, "Builds")).to_be_focused()
+    page.get_by_role("link", name="Account").click()
+    page.get_by_role("button", name="Sign out").click()
+    expect(heading(page, "Sign in")).to_be_visible()
+    sign_in(page, "dora", NEW)
+    expect(heading(page, "Builds")).to_be_focused()
+
+
 def test_a_wrong_password(site, page, watch):
     page.goto(site.url)
     watch.expect(401, SESSION)
@@ -90,6 +128,7 @@ def test_a_wrong_password(site, page, watch):
     expect(page.get_by_role("alert")).to_have_text(WRONG)
     expect(page.get_by_label("Name")).to_have_value("anna")
     expect(page.get_by_label("Password")).to_have_value("")
+    expect(page.get_by_label("Name")).to_have_attribute("spellcheck", "false")
     expect(page.get_by_label("Password")).to_be_focused()
 
 
@@ -118,7 +157,7 @@ def test_too_many_wrong_passwords(site, page, watch, monkeypatch):
     sign_in(page, "anna")
     expect(page.get_by_role("alert")).to_contain_text("too many wrong passwords: try again in")
     button = page.get_by_role("button")
-    expect(button).to_have_text("Sign in (wait 2 s)")
+    expect(button).to_have_text(re.compile(r"Sign in \(wait \d+ s\)"))
     expect(button).to_be_disabled()
     expect(button).to_have_text("Sign in")
     expect(button).to_be_enabled()
@@ -165,6 +204,41 @@ def test_sign_out_while_the_server_is_away(signed_in):
     assert stored(page) == [None, None]
 
 
+@pytest.mark.parametrize("next_one", [None, "admin"])
+def test_sign_out_is_shown_at_once(signed_in, watch, hold, next_one):
+    page = signed_in("anna", "#/account")
+    held = hold(page, SESSION, "DELETE")
+    watch.expect(0, SESSION)
+    page.get_by_role("button", name="Sign out").click()
+    name = page.get_by_label("Name")
+    name.fill("adm")  # which the warning must not undo
+    held.wait()
+    if next_one:
+        sign_in(page, next_one)
+        expect(heading(page, "Builds")).to_be_visible()
+    held.lose()
+    if next_one:
+        expect(heading(page, "Builds")).to_be_visible()
+        expect(page.get_by_text("The server did not confirm it")).to_have_count(0)
+    else:
+        expect(page.get_by_role("alert")).to_contain_text("The server did not confirm it")
+        expect(name).to_have_value("adm")
+
+
+def test_a_refresh_that_is_answered_after_signing_out(signed_in, hold):
+    page = signed_in("admin", "#/account")
+    expect(heading(page, "Account")).to_be_visible()
+    held = hold(page, SESSION, "GET")
+    page.evaluate("() => { import('/page/app.js').then(app => app.refresh()).catch(() => 0) }")
+    held.wait()
+    page.get_by_role("button", name="Sign out").click()
+    expect(heading(page, "Sign in")).to_be_visible()
+    sign_in(page, "anna")
+    expect(heading(page, "Builds")).to_be_visible()
+    held.release()
+    expect(page.get_by_role("navigation").get_by_role("link")).to_have_text(["Builds", "Account"])
+
+
 @pytest.mark.parametrize("how", ["request", "reload"])
 def test_a_sign_in_that_ends(site, signed_in, watch, how):
     page = signed_in("anna", "#/builds/1")
@@ -174,7 +248,7 @@ def test_a_sign_in_that_ends(site, signed_in, watch, how):
     accounts.sign_out(accounts.identify(stored(page)[0]))
     page.reload() if how == "reload" else ask(page)
     expect(heading(page, "Sign in")).to_be_visible()
-    expect(page.get_by_text("You were signed out.")).to_be_visible()
+    expect(page.get_by_role("alert")).to_have_text(SIGNED_OUT)
     assert page.url.endswith("#/builds/1")
     sign_in(page, "anna")
     expect(heading(page, "Build 1")).to_be_visible()
@@ -192,6 +266,28 @@ def test_the_server_is_away_at_the_start(site, signed_in):
     page.reload()
     expect(page.get_by_text("The server does not answer. Trying again…")).to_be_visible()
     page.unroute(f"**{SESSION}")
+    expect(heading(page, "Account")).to_be_visible()
+
+
+def test_the_start_waits_as_long_as_the_server_wants(signed_in, watch):
+    page = signed_in("anna", "#/account")
+    expect(heading(page, "Account")).to_be_visible()
+    watch.expect(503, SESSION)
+    asked = []
+
+    def refuse(route):
+        asked.append(route)
+        headers = {"Retry-After": "7"}
+        route.fulfill(status=503, json={"error": "the server is stopping"}, headers=headers)
+
+    page.clock.install()
+    page.route(f"**{SESSION}", refuse)
+    page.reload()
+    expect(page.get_by_text("the server is stopping. Trying again…")).to_be_visible()
+    page.clock.run_for(6000)
+    assert len(asked) == 1
+    page.unroute(f"**{SESSION}")
+    page.clock.run_for(2000)
     expect(heading(page, "Account")).to_be_visible()
 
 

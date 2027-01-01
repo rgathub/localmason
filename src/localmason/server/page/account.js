@@ -41,15 +41,25 @@ function section(title, text, ...content) {
 export function account(main, session, { signOut, changed }) {
   const list = el("div", null, el("p", null, "Loading…"));
 
+  let loads = 0;
+
   async function load() {
+    loads += 1;
+    const mine = loads; // an older answer must not replace a newer one
     try {
       const keys = await call("GET", "/keys");
+      if (mine !== loads) {
+        return;
+      }
       list.replaceChildren(
         keys.length
           ? table("Your keys", COLUMNS, keys.map(row))
           : el("p", null, "You have no keys yet."),
       );
     } catch (error) {
+      if (mine !== loads) {
+        return;
+      }
       list.replaceChildren(
         el("p", { className: "problem" }, error.message),
         el("button", { type: "button", className: "quiet", onclick: load }, "Load the keys again"),
@@ -109,7 +119,18 @@ export function account(main, session, { signOut, changed }) {
       "each computer, so that you can revoke it alone.",
     list,
     form([name], "Make the key", async () => {
-      const made = await call("POST", "/keys", { name: name.input.value.trim() });
+      let made;
+      try {
+        made = await call("POST", "/keys", { name: name.input.value.trim() });
+      } catch (error) {
+        if (error.status === 0) {
+          load();
+          error.message +=
+            " The key may have been made all the same. Then it is in the list: revoke it there, " +
+            "as nobody has seen it.";
+        }
+        throw error;
+      }
       name.input.value = "";
       load();
       await showKey(made);

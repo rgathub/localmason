@@ -21,8 +21,10 @@ export function notEncrypted() {
   );
 }
 
-// Show the sign-in form, with a message above it if there is one. done gets the Session.
+// Show the sign-in form, with a message above it if there is one. done gets the Session. Returns a
+// function that puts another message there, which does nothing once the form is gone.
 export function showSignIn(main, message, done) {
+  typed = null;
   const name = field(
     "Name",
     { autocomplete: "username", autocapitalize: "none", spellcheck: false, name: "username" },
@@ -49,12 +51,13 @@ export function showSignIn(main, message, done) {
     }
   }
 
+  const place = el("p", { className: "message", role: "alert" });
   main.replaceChildren(
     el(
       "div",
       { className: "narrow" },
       el("h1", null, "Sign in"),
-      message && el("p", { className: "message" }, message),
+      place,
       form(
         [
           name,
@@ -68,6 +71,11 @@ export function showSignIn(main, message, done) {
     ),
   );
   name.input.focus();
+  const tell = (text) => {
+    place.textContent = text;
+  };
+  tell(message); // once it is in the page, so that a screen reader says it
+  return tell;
 }
 
 // A form for a new password. user is who signs in with it, and known the old password if it need

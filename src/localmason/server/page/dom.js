@@ -1,12 +1,13 @@
 // Helpers that build what the page shows. All text becomes text nodes, never HTML.
 
 // Make an element. A property is set as such if the element has it, else as an attribute; one that
-// is null or false is left out. A function named on… listens to that event. Children are elements,
+// is null is left out, and so is false, except for a property that is true or false. A function named on… listens to that event. Children are elements,
 // strings, numbers or lists of them; null and false are left out.
 export function el(tag, properties, ...children) {
   const element = document.createElement(tag);
   for (const [name, value] of Object.entries(properties ?? {})) {
-    if (value === null || value === undefined || value === false) {
+    const missing = value === false && typeof element[name] !== "boolean";
+    if (value === null || value === undefined || missing) {
       continue;
     }
     if (name.startsWith("on")) {

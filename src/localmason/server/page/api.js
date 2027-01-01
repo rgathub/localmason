@@ -6,6 +6,13 @@ const PATIENCE = 60_000; // milliseconds: a question to GitHub can take long
 // The one text for a server that cannot be reached. Add "Trying again…" only where that is true.
 export const AWAY = "The server does not answer.";
 
+// Why the sign-in form is there, if nobody pressed "Sign out".
+export const SIGNED_OUT = "You were signed out.";
+
+const MAYBE_CHANGED =
+  `${AWAY} Your password may have been changed already: if the old one is refused, sign in with ` +
+  "the new one.";
+
 // Every failed request throws this. The message is for the person.
 export class ApiError extends Error {
   // status: the HTTP status, or 0 if no answer came. retryAfter: seconds to wait, or null.
@@ -21,8 +28,25 @@ let token = sessionStorage.getItem(TOKEN) ?? localStorage.getItem(TOKEN);
 let replaced = null; // the token before the last change of the password
 let changing = Promise.resolve(); // settled once no change of the password is under way
 let signedOut = () => {};
+let why = SIGNED_OUT; // what to tell if the sign-in ends now
+let current = {}; // another object for each sign-in, and for each time without one
+
+// Returns a function that tells whether the sign-in of now still lasts, which it also does after a
+// new password. Nothing of one sign-in may show in the next, which can be another person's. call()
+// sees to that for its answers; this is for anything else that a view waits for.
+export function thisSignIn() {
+  const then = current;
+  return () => then === current;
+}
+
+function another() {
+  current = {};
+  changing = Promise.resolve();
+  why = SIGNED_OUT;
+}
 
 // What to do when the sign-in has ended without signOut(): after a time, or as the server says so.
+// The handler gets the text that says why.
 export function onSignedOut(handler) {
   signedOut = handler;
 }
@@ -45,8 +69,10 @@ function forget() {
 
 function end(sent) {
   if (sent && sent === token) {
+    const reason = why;
     forget();
-    signedOut();
+    another();
+    signedOut(reason);
   }
 }
 
@@ -93,21 +119,36 @@ async function send(method, path, body, sent) {
 }
 
 // Send a request and return the data of the answer, or null if it has none. The path is without
-// /api/v1, and body is anything that JSON can hold. Throws an ApiError.
+// /api/v1, and body is anything that JSON can hold. Throws an ApiError. An answer that comes after
+// the sign-in has ended is never returned: then it throws one with status 401, as for every request
+// that the server refuses for that reason. The sign-in form, or the next person's view, is there
+// already, so a view that gets a 401 has nothing left to do.
 export async function call(method, path, body) {
   const sent = token;
+  const same = thisSignIn();
+  let data = null;
+  let failure = null;
   try {
-    return await send(method, path, body, sent);
+    data = await send(method, path, body, sent);
   } catch (error) {
-    if (error.status === 401) {
-      await changing;
-      if (sent && sent === replaced && token) {
-        return call(method, path, body); // it was under way while the password was changed
-      }
+    failure = error;
+  }
+  if (failure?.status === 401 && same()) {
+    await changing;
+    if (same() && sent && sent === replaced) {
+      return call(method, path, body); // it was under way while the password was changed
+    }
+    if (same()) {
       end(sent);
     }
-    throw error;
   }
+  if (!same()) {
+    throw new ApiError(401, SIGNED_OUT);
+  }
+  if (failure) {
+    throw failure;
+  }
+  return data;
 }
 
 // Who is signed in, asked of the server: its Session, or null if nobody is.
@@ -119,13 +160,15 @@ export async function session() {
 export async function signIn(name, password, remember) {
   const answer = await send("POST", "/session", { name, password, remember });
   keep(answer.token, remember);
+  another();
   return answer.session;
 }
 
-// Sign out. This browser forgets the sign-in in any case; throws if the server did not confirm.
+// Sign out. This browser forgets the sign-in at once; throws later if the server did not confirm.
 export async function signOut() {
   const sent = token;
   forget();
+  another();
   try {
     await send("DELETE", "/session", undefined, sent);
   } catch (error) {
@@ -135,12 +178,20 @@ export async function signOut() {
   }
 }
 
-// Change one's own password and return the Session. All other sign-ins of the user end.
+// Change one's own password and return the Session. All other sign-ins of the user end. As with
+// call(), a 401 is thrown if the sign-in has ended meanwhile.
 export async function changePassword(old, password) {
   const sent = token;
   const remember = localStorage.getItem(TOKEN) === sent;
+  const same = thisSignIn();
   const change = send("POST", "/session/password", { old, new: password }, sent).then((answer) => {
+    if (!same()) {
+      // Nobody waits for the new sign-in any more, so it must not stay valid either.
+      send("DELETE", "/session", undefined, answer.token).catch(() => {});
+      throw new ApiError(401, SIGNED_OUT);
+    }
     replaced = sent;
+    why = SIGNED_OUT;
     keep(answer.token, remember);
     return answer.session;
   });
@@ -148,8 +199,11 @@ export async function changePassword(old, password) {
   try {
     return await change;
   } catch (error) {
-    if (error.notSignedIn) {
+    if (same() && error.notSignedIn) {
       end(sent);
+    } else if (same() && error.status === 0) {
+      why = MAYBE_CHANGED; // the next request tells, as a change ends this sign-in
+      throw new ApiError(0, MAYBE_CHANGED);
     }
     throw error;
   }

@@ -1,12 +1,14 @@
 """The page in a real browser, against a real server.
 
 The browser is Playwright's Chromium, or an installed one that LOCALMASON_TEST_BROWSER names, such
-as msedge. Nothing is imported from Playwright before a test needs it, so that the other tests
-also run where it is missing.
+as msedge. Without Playwright itself these tests are not collected, and all others still are.
+
+A file here must not have the name of one in the folder above, as pytest imports both by it.
 """
 
 import os
 from concurrent.futures import ThreadPoolExecutor
+from importlib.util import find_spec
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +17,9 @@ from test_engine import Server
 
 from localmason.server import passwords, workspace
 from localmason.server.accounts import Role
+
+if find_spec("playwright") is None:
+    collect_ignore_glob = ["*"]
 
 PASSWORDS = {"admin": "a password of admin", "anna": "a password of anna"}
 TOKEN = "localmason-token"  # where the page keeps its sign-in
@@ -92,6 +97,54 @@ def site(start_site):
     return start_site(prepare)
 
 
+class Held:
+    """The answer to the next request of a kind: the server has done it, and the page waits."""
+
+    def __init__(self, page, path, method="POST"):
+        self._method = method
+        self._request = None
+        self._answer = None
+        self._page = page
+        page.route(f"**{path}", self._take)
+
+    def _take(self, route):
+        if route.request.method == self._method and self._request is None:
+            self._request = route.request
+            self._answer = (route, route.fetch())
+        else:
+            route.fallback()
+
+    def wait(self):
+        """Until the server has answered."""
+        while self._answer is None:
+            self._page.wait_for_timeout(5)
+
+    def release(self):
+        """Let the page have the answer, and act on it."""
+        self.wait()
+        route, answer = self._answer
+        with self._page.expect_event("requestfinished", lambda r: r == self._request):
+            route.fulfill(response=answer)
+        self._settle()
+
+    def lose(self):
+        """As when the connection breaks. Needs watch.expect(0, path)."""
+        self.wait()
+        route, _ = self._answer
+        with self._page.expect_event("requestfailed", lambda r: r == self._request):
+            route.abort()
+        self._settle()
+
+    def _settle(self):
+        self._page.evaluate("new Promise(done => requestAnimationFrame(() => setTimeout(done)))")
+
+
+@pytest.fixture
+def hold():
+    """hold(page, path, method="POST") keeps back the answer to the next such request."""
+    return Held
+
+
 class Watch:
     """Collects what goes wrong in pages and is not expected."""
 
@@ -100,6 +153,7 @@ class Watch:
         self.problems = []
 
     def expect(self, status, path):
+        """Status 0 is for an answer that does not come."""
         self.expected.add((status, path))
 
     def follow(self, page):
@@ -111,7 +165,7 @@ class Watch:
             return
         path = "/" + message.location["url"].partition("://")[2].partition("/")[2]
         if message.text.startswith("Failed to load resource") and any(
-            f"status of {status} " in message.text and path == known
+            (f"status of {status} " if status else "net::") in message.text and path == known
             for status, known in self.expected
         ):
             return
