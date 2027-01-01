@@ -1,4 +1,5 @@
-"""What every request passes on its way to the API: the key, the limits, and the form of errors.
+"""What every request passes on its way to the API: who may do what, the limits, and the form of
+errors.
 
 This is ASGI middleware and no dependency of the routes, because FastAPI reads an upload before
 it runs those, and because it has to cover WebSockets and unknown paths as well.
@@ -6,6 +7,7 @@ it runs those, and because it has to cover WebSockets and unknown paths as well.
 
 import asyncio
 import logging
+import math
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -17,6 +19,8 @@ from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from localmason.server import access
+from localmason.server.accounts import Caller
 from localmason.server.config import MIB
 from localmason.server.engine import INTERNAL_ERROR, Engine
 from localmason.server.store import Store
@@ -25,6 +29,7 @@ API = "/api/v1"
 HEALTH = f"{API}/health"
 BUILDS = f"{API}/builds"
 MESSAGE_LIMIT = 1000  # characters of an error, which may quote the request
+BODY_WITHOUT_KEY = 64 * 1024  # bytes, which is plenty for a name and a password
 PATH_LIMIT = 200  # characters of a path in the log
 CLOSING_CHECK = 0.5  # seconds between looks at whether the server stops
 STOPPING = "the server is stopping"
@@ -39,6 +44,7 @@ class Limits:
     body: int = MIB  # besides an uploaded zip
     uploads: int = 2  # received at once
     body_patience: float = 60  # without anything more of a body
+    body_time_without_key: float = 10  # for all of a body that anybody may send
     write: int = MIB  # of an upload that are gathered before they are written
     linger: float = 2  # reading on after a refusal, so that the client gets to see it
     linger_with_key: float = 30  # long enough for a client that first sends all of a large zip
@@ -98,17 +104,35 @@ def error_response(
 
 def explain(errors: Iterable[dict]) -> str:
     """What pydantic found wrong, without the input it was found in."""
-    first = [
-        f"{'.'.join(map(str, error['loc'])) or 'the request'}: {error['msg']}"
-        for error, _ in zip(errors, range(5), strict=False)
-    ]
-    return "; ".join(first)
+    return "; ".join(_problem(error) for error, _ in zip(errors, range(5), strict=False))
+
+
+def _problem(error: dict) -> str:
+    """Two of pydantic's own messages quote the input, which may be a secret by mistake."""
+    place, message = error["loc"], error["msg"]
+    if error["type"] == "extra_forbidden":
+        place = place[:-1]  # the last part is the name of the field
+        message = "it has a field that this server does not know"
+    elif error["type"] == "union_tag_invalid":
+        message = (
+            f"its {error['ctx']['discriminator']} must be one of " + (error["ctx"]["expected_tags"])
+        )
+    return f"{'.'.join(map(str, place)) or 'the request'}: {message}"
 
 
 def unavailable(message: str, retry_after: int = 10) -> HTTPException:
     """Only for a request that is turned away before anything was done: the client takes a
     Retry-After to mean that."""
     return HTTPException(503, message, {"Retry-After": str(retry_after)})
+
+
+def nobody() -> HTTPException:
+    """For a request without a key or sign-in that is valid."""
+    return HTTPException(
+        401,
+        "a valid key is needed, in the header 'Authorization: Bearer <key>'",
+        {"WWW-Authenticate": "Bearer"},
+    )
 
 
 def _key(scope: Scope) -> str | None:
@@ -128,18 +152,28 @@ def _header(scope: Scope, wanted: bytes) -> str | None:
 class _Body:
     """The body of a request, limited while it is read."""
 
-    def __init__(self, receive: Receive, engine: Engine, length: int, limit: int, patience: float):
+    def __init__(
+        self,
+        receive: Receive,
+        engine: Engine,
+        length: int,
+        limit: int,
+        patience: float,
+        total: float = math.inf,
+    ):
+        """Patience is for each part of the body, and total for all of it, both in seconds."""
         self._receive = receive
         self._engine = engine
         self._limit = limit
         self._patience = patience
+        self._deadline = time.monotonic() + total
         self._size = 0
         self.unread = length > 0
 
     async def receive(self) -> Message:
         if not self.unread:
             return await self._receive()
-        message = await self._next(self._patience)
+        message = await self._next(min(self._patience, self._deadline - time.monotonic()))
         if self._engine.closing:
             raise unavailable(STOPPING)
         if message is None:
@@ -179,7 +213,7 @@ class Gate:
         form_limit: int,
     ):
         self._app = app
-        self._store = store
+        self._accounts = store.accounts
         self._engine = engine
         self._threads = threads
         self._limits = limits
@@ -194,22 +228,26 @@ class Gate:
             await self._app(scope, receive, send)
 
     async def _admit(self, scope: Scope) -> None:
-        """Let a request with a valid key pass, and leave whose it is in its state."""
+        """Let a request pass if its caller may send it, and leave the caller in its state."""
         if self._engine.closing:
             raise unavailable(STOPPING)
-        # As it was sent, so that no other spelling of a path passes for this one.
-        path = scope.get("raw_path") or scope["path"].encode()
-        if scope["type"] == "http" and scope["method"] == "GET" and path == HEALTH.encode():
+        path = scope["path"]  # decoded, as Starlette routes by it
+        is_http = scope["type"] == "http"
+        who = access.rule(scope["method"] if is_http else "WEBSOCKET", path)
+        # Without a key only as it was sent, so that no other spelling passes for this one.
+        if who is access.Who.ANYONE and scope.get("raw_path", b"") == path.encode():
             return
         key = _key(scope)
-        client = await self._threads.run(self._store.key_name, key) if key else None
-        if client is None:
-            raise HTTPException(
-                401,
-                "a valid key is needed, in the header 'Authorization: Bearer <key>'",
-                {"WWW-Authenticate": "Bearer"},
-            )
-        scope.setdefault("state", {}).update(client=client, key=key)
+        caller = await self._threads.run(self._accounts.identify, key) if key else None
+        if caller is None:
+            raise nobody()
+        scope.setdefault("state", {})["caller"] = caller
+        if who is None:
+            if is_http and (allowed := access.methods(path)):
+                raise HTTPException(405, headers={"Allow": ", ".join(allowed)})
+            raise HTTPException(404)
+        if why := access.refusal(who, caller):
+            raise HTTPException(403, why)
 
     def _measure(self, scope: Scope) -> tuple[int, int]:
         """The length of a request's body and the limit for it."""
@@ -224,6 +262,8 @@ class Gate:
         if not (text.isascii() and text.isdecimal()):
             raise HTTPException(400, "the Content-Length is not a number")
         limit = self._form_limit if submits and is_form(scope) else self._limits.body
+        if not _is_known(scope):  # anybody, who could fill the memory
+            limit = min(limit, BODY_WITHOUT_KEY)
         # Compared by its digits first, as Python does not read numbers of any length.
         if len(text.lstrip("0")) > 18 or int(text) > limit:
             raise HTTPException(413, f"the request is larger than {limit} bytes")
@@ -249,8 +289,7 @@ class Gate:
                     message["headers"].append((b"connection", b"close"))
             elif body.unread and not message.get("more_body", False):
                 await send(message | {"more_body": True})
-                known = "client" in scope.get("state", {})
-                await body.skip(limits.linger_with_key if known else limits.linger)
+                await body.skip(limits.linger_with_key if _is_known(scope) else limits.linger)
                 message = {"type": "http.response.body", "body": b""}
             await send(message)
 
@@ -258,7 +297,8 @@ class Gate:
             try:
                 await self._admit(scope)
                 length, limit = self._measure(scope)
-                body = _Body(receive, self._engine, length, limit, limits.body_patience)
+                total = math.inf if _is_known(scope) else limits.body_time_without_key
+                body = _Body(receive, self._engine, length, limit, limits.body_patience, total)
                 await self._app(scope, body.receive, reply)
             except HTTPException as error:
                 await error_response(error.status_code, error.detail, error.headers)(
@@ -319,6 +359,11 @@ class Gate:
             logger.info("%s closed: %s, %.2f s", _name(scope), outcome or "lost", seconds)
 
 
+def _is_known(scope: Scope) -> bool:
+    """Whether the request came with a valid key or sign-in."""
+    return "caller" in scope.get("state", {})
+
+
 def is_form(scope: Scope) -> bool:
     kind = _header(scope, b"content-type") or ""
     return kind.partition(";")[0].strip().lower() == "multipart/form-data"
@@ -328,9 +373,15 @@ def _name(scope: Scope) -> str:
     """A request in the log: without its query and headers, which may hold a key by mistake."""
     # As it was sent, where what is special is encoded, so that it cannot forge a line.
     path = scope.get("raw_path") or b"?"
-    client = scope.get("state", {}).get("client")
     host = (scope.get("client") or ["unknown"])[0]
+    caller = scope.get("state", {}).get("caller")
     return (
-        f"{host}{f' ({client})' if client else ''} {scope.get('method', 'WebSocket')} "
+        f"{host}{f' {_caller_name(caller)}' if caller else ''} {scope.get('method', 'WebSocket')} "
         f"{path.decode('ascii', 'backslashreplace')[:PATH_LIMIT]}"
     )
+
+
+def _caller_name(caller: Caller) -> str:
+    if caller.signed_in:
+        return caller.user
+    return f"{caller.client} ({caller.user})" if caller.user else caller.client

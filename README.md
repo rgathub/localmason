@@ -21,8 +21,10 @@ localmason client  -- HTTP -->  localmason server  -- Docker -->  one container 
 - **Results you can trust.** Every build records the Git tree ID of its files. Later you can ask whether
   exactly the files of a commit have passed.
 - **Any language.** A project is a Docker image and a few lines of configuration.
+- **Accounts.** Each person has their own keys. A user sends builds only to the projects that an admin allows,
+  and sees only their own builds.
 
-Version 1 gives you the result and the log. It does not give you files that a build made, build Docker
+This version gives you the result and the log. It does not give you files that a build made, build Docker
 images, run Windows or GPU jobs, or have a web page.
 
 ## Quick start
@@ -30,8 +32,8 @@ images, run Windows or GPU jobs, or have a web page.
 You need a Linux machine with Docker and cgroup version 2, and Git on your PC.
 
 1. **Set up the server.** [docs/unraid.md](docs/unraid.md) has every step. It is written for Unraid, and
-   only the folders differ elsewhere. At the end you have an address, such as `http://server:8090`, and
-   a key.
+   only the folders differ elsewhere. At the end you have an address, such as `http://server:8090`, an
+   admin account and a key.
 2. **Add a project** to the server's configuration: [docs/projects.md](docs/projects.md).
 3. **Install the client** on your PC with [uv](https://docs.astral.sh/uv/):
 
@@ -69,6 +71,10 @@ localmason check HEAD --project example -- python -m pytest
 | `cancel` | Cancels a queued or running build |
 | `list` | Lists the latest builds |
 | `check` | Asks whether a command has passed on exactly the files of a commit, with the project's present settings |
+
+A key belongs to an account, and these commands know only the builds of that account, also `check`. The build
+of another user is like one that does not exist. Until the first admin is made, keys have
+no account and see all builds.
 
 Everything after the first `--` is the command, and it is passed on unchanged. No shell reads it on the
 server. For shell features, run a shell: `-- sh -c "make && make test"`.
@@ -114,13 +120,15 @@ Read this before you install it.
   cannot choose images, mounts, privileges or limits, and builds never get the socket.
 - **Builds are not for untrusted code.** They run without root and with limits, but they can use the
   internet and reach every device on your network, the host and its guest shares included. On Docker's
-  default network they also reach your other containers there, even on ports that were never published:
+  default network they also reach each other, and your other containers there, even on ports that were never
+  published:
   [give builds a network of their own](docs/unraid.md#4-make-a-network-for-builds).
-- **Traffic is not encrypted.** Keys, files and logs travel as plain HTTP. Use LocalMason on a network you
-  trust, and never make it reachable from the internet.
-- **Every key can do everything**: see, start and cancel all builds of all projects. So it can
-  also read the files of the private repositories that the server may build.
-- **Builds of one project share a package cache**, so one build can change what the next one finds there.
+- **Traffic is not encrypted.** Keys, passwords, files and logs travel as plain HTTP. Use LocalMason on a
+  network you trust, and never make it reachable from the internet.
+- **Whoever may send builds to a project can read what its builds get**, such as the files of its private
+  repository. Allow each user only the projects that they may see.
+- **Builds of one project share a package cache**, so one build can change what the next one finds there, also
+  the build of another user. Users of one project have to trust each other.
 - **A shutdown can falsify a result.** If the machine or its Docker service shuts down or restarts during a
   build, and its command answers the stop signal with exit code 0, the build can be recorded as passed. If
   only Docker restarts, it can also be recorded as failed. Neither counts: run the build again.

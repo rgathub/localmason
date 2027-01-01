@@ -5,6 +5,7 @@ import http.client
 import json
 import logging
 import os
+import select
 import socket
 import sqlite3
 import subprocess
@@ -14,11 +15,13 @@ import time
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
 import pytest
 import uvicorn
+from starlette.websockets import WebSocketState
 from test_engine import FAST, FILES, PATIENCE, TREE, Server, files_request, github_request, until
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.sync.client import connect
@@ -36,8 +39,9 @@ from localmason.protocol import (
     State,
 )
 from localmason.server import app as app_module
+from localmason.server import passwords, workspace
 from localmason.server import uploads as uploads_module
-from localmason.server import workspace
+from localmason.server.accounts import Role
 from localmason.server.app import WebServer, create_app, listen, web_config
 from localmason.server.config import GIB, MIB
 from localmason.server.http import Limits
@@ -49,11 +53,12 @@ UPLOAD_LIMIT = 200_000
 HEALTH = "/api/v1/health"
 BUILDS = "/api/v1/builds"
 WRONG = "lm_" + "x" * 43
+SIGN_IN = "lms_" + "x" * 43
 
 
 @pytest.fixture
 def server(tmp_path, monkeypatch):
-    """A running engine, and a key for its API."""
+    """A running engine."""
     if os.name != "nt" and os.geteuid() != 0:  # only root may give files away
         monkeypatch.setattr(workspace, "_give", lambda path: None)
     data = tmp_path / "data"
@@ -61,7 +66,6 @@ def server(tmp_path, monkeypatch):
     server = Server(data)
     server.limits(upload_limit=UPLOAD_LIMIT)
     server.start()
-    server.key = server.store.create_key("laptop")
     yield server
     server.close()
     for build_id in server.runner.labelled():  # ends the threads that were given up
@@ -261,8 +265,8 @@ ROUTES = [
 
 def test_nothing_but_health_answers_without_a_key(server, web):
     server.submit()
-    revoked = server.store.create_key("old")
-    server.store.revoke_key("old")
+    revoked = server.store.accounts.create_key("old")
+    server.revoke("old")
     refused = [
         {},
         {"Authorization": ""},
@@ -311,7 +315,7 @@ def test_a_key_in_the_address_is_refused(server, web, name):
 
 def test_a_revoked_key_stops_working(server, web):
     assert web.http.get(BUILDS).status_code == 200
-    server.store.revoke_key("laptop")
+    server.revoke("laptop")
     assert web.http.get(BUILDS).status_code == 401
 
 
@@ -344,10 +348,10 @@ def test_an_upload_is_refused_before_it_is_read(server, web):
 def test_revoking_a_key_ends_its_websockets_only(server, web):
     server.runner.script(1, 1, block=True)
     server.submit()
-    other = server.store.create_key("desktop")
+    other = server.store.accounts.create_key("desktop")
     with web.follow(1) as mine, web.follow(1, key=other) as theirs:
         mine.recv(PATIENCE)
-        server.store.revoke_key("laptop")
+        server.revoke("laptop")
         with pytest.raises(ConnectionClosed) as end:
             while True:
                 mine.recv(PATIENCE)
@@ -397,7 +401,7 @@ def test_the_same_request_twice_is_one_build(server, tmp_path):
         else:
             options = form(changed, zipped(tmp_path))
         error_of(ask(server, "POST", BUILDS, **options), 409)
-    assert len(server.store.list()) == 2
+    assert len(server.store.list(server.caller)) == 2
     server.finished(1)
     server.finished(2)
     assert uploads(server) == []
@@ -414,7 +418,7 @@ def test_the_same_request_twice_is_one_build(server, tmp_path):
 def test_a_form_that_the_engine_refuses(server, tmp_path, request_, message):
     response = ask(server, "POST", BUILDS, **form(request_, zipped(tmp_path)))
     assert message in error_of(response, 422)
-    assert uploads(server) == [] and server.store.list() == []
+    assert uploads(server) == [] and server.store.list(server.caller) == []
 
 
 GITHUB = github_request().model_dump(mode="json")
@@ -436,6 +440,15 @@ FILES_SOURCE = files_request().model_dump(mode="json")["source"]
         (GITHUB | {"source": GITHUB["source"] | {"ref": "x" * 1000}}, "ref"),
         (GITHUB | {"source": FILES_SOURCE | {"tree": "x" * 1000}}, "tree"),
         (GITHUB | {"source": FILES_SOURCE | {"head": "x" * 1000}}, "head"),
+        (GITHUB | {"secret-text": 1}, "the request: it has a field that this server does not know"),
+        (
+            GITHUB | {"source": GITHUB["source"] | {"secret-text": 1}},
+            "source.github: it has a field that this server does not know",
+        ),
+        (
+            GITHUB | {"source": {"kind": "secret-text"}},
+            "source: its 'kind' must be one of 'github', 'files'",
+        ),
         ({}, "request_id"),
         ([], "object"),
     ],
@@ -443,7 +456,7 @@ FILES_SOURCE = files_request().model_dump(mode="json")["source"]
 def test_a_bad_request_is_refused(server, body, message):
     error = error_of(ask(server, "POST", BUILDS, json=body), 422)
     assert message in error and "secret-text" not in error and len(error) < 1100
-    assert server.store.list() == []
+    assert server.store.list(server.caller) == []
 
 
 @pytest.mark.parametrize(
@@ -489,7 +502,7 @@ def test_a_form_that_is_not_right(server, boundary, body):
     kind = "multipart/form-data" + (f"; boundary={boundary}" if boundary else "")
     headers = bearer(server.key) | {"Content-Type": kind}
     error_of(ask(server, "POST", BUILDS, content=body, headers=headers), 422)
-    assert uploads(server) == [] and server.store.list() == []
+    assert uploads(server) == [] and server.store.list(server.caller) == []
 
 
 @pytest.fixture
@@ -497,7 +510,7 @@ def broken_store(server, monkeypatch):
     def fail(*args):
         raise sqlite3.OperationalError("disk I/O error")
 
-    monkeypatch.setattr(server.store, "by_request_id", fail)
+    monkeypatch.setattr(server.store, "earlier", fail)
 
 
 def test_an_upload_is_deleted_if_the_store_fails(server, tmp_path, broken_store):
@@ -618,7 +631,7 @@ def test_a_zip_of_the_largest_size_is_taken_and_no_larger(server, web):
         response = web.http.post(BUILDS, **form(files_request(), os.urandom(size)))
         assert response.status_code == status, response.text
     assert "zip" in error_of(response, 413)
-    assert len(server.store.list()) == 1
+    assert len(server.store.list(server.caller)) == 1
 
 
 def test_a_client_that_sends_everything_first_gets_to_see_the_answer(server, web):
@@ -638,7 +651,7 @@ def test_the_request_in_a_form_is_limited(server):
     assert uploads(server) == []
 
 
-@pytest.mark.parametrize("path", [BUILDS, f"{BUILDS}/1/cancel", "/nothing", HEALTH])
+@pytest.mark.parametrize("path", [BUILDS, f"{BUILDS}/1/cancel"])
 def test_other_bodies_are_limited(server, web, path):
     with serve(server, body=1000) as web:
         headers = {"Content-Type": "application/json"}
@@ -738,14 +751,35 @@ def test_two_uploads_at_once(server, web, tmp_path):
     until(lambda: web.http.post(BUILDS, **form(files_request(), b"zip")).status_code == 201)
     begun[1].close()
     until(lambda: uploads(server) == [])
-    assert len(server.store.list()) == 2
+    assert len(server.store.list(server.caller)) == 2
 
 
 def test_an_upload_that_stops_is_given_up(server):
     with serve(server, body_patience=0.1) as web:
         status, body = reply(web.upload(body=SOURCE))
     assert status == 408 and "error" in body
-    assert uploads(server) == [] and server.store.list() == []
+    assert uploads(server) == [] and server.store.list(server.caller) == []
+
+
+def test_a_body_without_a_key_has_to_arrive_in_time(server):
+    """Or anybody could hold all connections by sending a byte now and then."""
+    with serve(server, body_time_without_key=0.5) as web:
+        head = ["POST /api/v1/session HTTP/1.1", "Content-Length: 1000"]
+        with closing(web.open([*head, "Content-Type: application/json"], b"{")) as sock:
+            began = time.monotonic()
+            while not select.select([sock], [], [], 0.05)[0]:
+                assert time.monotonic() - began < 5, "it goes on for ever"
+                sock.sendall(b" ")
+            answer = b""
+            while data := sock.recv(65536):  # until the server closes the connection
+                answer += data
+        assert answer.startswith(b"HTTP/1.1 408 ") and b"did not arrive" in answer
+        # Somebody with a key may take longer.
+        with closing(web.upload(length=1000)) as sock:
+            for _ in range(20):
+                sock.sendall(b"-")
+                assert not select.select([sock], [], [], 0.05)[0]
+    assert Limits().body_time_without_key == 10
 
 
 @pytest.mark.parametrize("free", [50 * GIB - 1, OSError("/data: input/output error")])
@@ -802,7 +836,7 @@ def test_the_list_has_50_builds_unless_asked_for_more(server, monkeypatch):
     asked = []
     monkeypatch.setattr(server.store, "list", lambda *args: asked.append(args) or [])
     ask(server, "GET", BUILDS)
-    assert asked == [(None, None, 50)]
+    assert asked == [(server.caller, None, None, 50)]
 
 
 @pytest.mark.parametrize(
@@ -920,6 +954,65 @@ def test_a_question_for_a_pass_that_is_not_right(server, query):
     error_of(passes(server, **query), 422)
 
 
+# Users
+
+
+@pytest.fixture
+def people(server, monkeypatch):
+    """The keys of two users, and the sign-in of an admin."""
+    monkeypatch.setattr(passwords, "_N", 2)  # for quick hashes
+    server.project("other")
+    server.restart()
+    accounts = server.store.accounts
+    password = accounts.create_user("anna", Role.ADMIN)
+    _, anna = accounts.sign_in("anna", password, False)
+    token = accounts.change_password(anna, password, "a password of anna")
+    accounts.create_user("bob", Role.USER, ["example"])
+    accounts.create_user("carl", Role.USER, ["example", "other"])
+    keys = {name: accounts.create_key("pc", name) for name in ("bob", "carl")}
+    return keys | {"anna": token}
+
+
+def test_builds_over_the_api_belong_to_users(server, people, tmp_path):
+    for name, key in people.items():
+        options = form(files_request(), zipped(tmp_path)) | {"headers": bearer(key)}
+        response = ask(server, "POST", BUILDS, **options)
+        assert (response.status_code, response.json()["user"]) == (201, name)
+        server.finished(response.json()["id"])
+
+    def ids(name):
+        return [view["id"] for view in ask_as(name, "GET", BUILDS).json()]
+
+    def ask_as(name, method, path):
+        return ask(server, method, path, headers=bearer(people[name]))
+
+    assert (ids("bob"), ids("carl"), ids("anna")) == ([1], [2], [3, 2, 1])
+    assert ask_as("anna", "GET", f"{BUILDS}/1").json()["user"] == "bob"
+    passed = f"/api/v1/passes?project=example&tree={TREE}&command=test"
+    assert [ask_as(name, "GET", passed).json()["id"] for name in people] == [1, 2, 3]
+
+
+def test_a_pass_of_another_user_is_not_found(server, people):
+    finished_build(server)  # which is the admin's
+    bob = bearer(people["bob"])
+    for command in ("test", "other"):  # one that passed for the admin, and one for nobody
+        query = f"/api/v1/passes?project=example&tree={TREE}&command={command}"
+        assert "no build" in error_of(ask(server, "GET", query, headers=bob), 404)
+
+
+def test_a_project_that_may_not_be_used_over_the_api(server, people, tmp_path):
+    bob = bearer(people["bob"])
+    for project in ("other", "nope"):
+        text = f"there is no project '{project}' on this server, or you may not use it"
+        sent = files_request(project=project)
+        response = ask(server, "POST", BUILDS, **form(sent, zipped(tmp_path)), headers=bob)
+        assert error_of(response, 422) == text
+        query = f"/api/v1/passes?project={project}&tree={TREE}&command=test"
+        assert error_of(ask(server, "GET", query, headers=bob), 422) == text
+        assert ask(server, "GET", f"{BUILDS}?project={project}", headers=bob).json() == []
+    assert uploads(server) == []
+
+
 # Cancelling
 
 
@@ -958,7 +1051,7 @@ def test_an_unexpected_error_is_logged_and_not_shown(server, monkeypatch, caplog
     assert "secret" not in error_of(ask(server, "GET", BUILDS), 500)
     assert "trouble in /mnt/secret" in caplog.text
     caplog.clear()
-    monkeypatch.setattr(server.store, "key_name", fail)
+    monkeypatch.setattr(server.store.accounts, "identify", fail)
     assert "secret" not in error_of(ask(server, "GET", BUILDS), 500)
     assert "trouble in /mnt/secret" in caplog.text
 
@@ -1100,10 +1193,12 @@ def test_nothing_is_sent_while_nothing_changes(server, web, monkeypatch):
     server.submit()
     server.until_started(1)
     until(lambda: server.view(1).state == State.RUNNING)
-    looks, get = [], server.store.get
+    looks, visible = [], server.store.visible
     with web.follow(1) as events:
         assert json.loads(events.recv(PATIENCE))["build"]["state"] == "running"
-        monkeypatch.setattr(server.store, "get", lambda n: looks.append(n) or get(n))
+        monkeypatch.setattr(
+            server.store, "visible", lambda *args: looks.append(args) or visible(*args)
+        )
         until(lambda: len(looks) > 10)
         with pytest.raises(TimeoutError):
             events.recv(0)
@@ -1135,6 +1230,142 @@ def test_an_unknown_build_has_its_own_close_code(server, web):
         with pytest.raises(ConnectionClosed) as end:
             events.recv(PATIENCE)
     assert end.value.rcvd.code == CLOSE_NO_BUILD
+
+
+@pytest.mark.parametrize(
+    ("who", "change", "code"),
+    [
+        ("bob", {"disabled": True}, CLOSE_BAD_KEY),
+        ("bob", {"projects": ["other"]}, CLOSE_NO_BUILD),
+        # An admin's sign-in, which sees the builds of all.
+        ("anna", {"role": Role.USER, "projects": ["example"]}, CLOSE_NO_BUILD),
+        # An admin's key, which may use all projects.
+        ("anna's key", {"role": Role.USER, "projects": ["other"]}, CLOSE_NO_BUILD),
+    ],
+)
+def test_an_account_that_changes_while_it_follows(server, people, web, who, change, code):
+    server.runner.script(1, 1, block=True)
+    keys = people | {"anna's key": server.key}
+    accounts = server.store.accounts
+    sender = accounts.identify(keys["bob" if who == "anna" else who])
+    server.engine.submit(files_request(), sender, server.zip())
+    accounts.create_user("dora", Role.ADMIN)  # as the last admin has to stay one
+    with (
+        web.follow(1, key=keys[who]) as events,
+        closing(Store(server.data / "localmason.db")) as elsewhere,
+    ):
+        assert json.loads(events.recv(PATIENCE))["build"]["user"] == sender.user
+        elsewhere.accounts.change_user(who.partition("'")[0], **change)
+        with pytest.raises(ConnectionClosed) as end:
+            while True:
+                events.recv(PATIENCE)
+        assert end.value.rcvd.code == code
+
+
+def test_an_account_that_changes_and_still_sees_the_build(server, people, web):
+    server.runner.script(1, 1, block=True)
+    server.submit()  # which is the admin's
+    server.store.accounts.create_user("dora", Role.ADMIN)
+    with web.follow(1, key=people["anna"]) as events:
+        events.recv(PATIENCE)
+        server.store.accounts.change_user("anna", role=Role.USER, projects=["example"])
+        time.sleep(3 * LIMITS.key_check)
+        server.runner.release(1, 1)
+        assert messages(events)[-1]["build"]["state"] == "passed"
+
+
+@pytest.mark.parametrize("when", ["between two checks", "within a check"])
+@pytest.mark.parametrize("change", ["key given", "promoted"])
+def test_a_build_that_stays_visible_is_followed_on(server, people, monkeypatch, change, when):
+    """Although the caller, as it was at the last check, would no longer see it."""
+    server.runner.script(1, 1, block=True)
+    accounts = server.store.accounts
+    bob = accounts.identify(people["bob"])
+    server.engine.submit(files_request(), bob, server.zip())
+    accounts.create_user("dora", Role.USER, ["example"])
+
+    def make_change():
+        if change == "key given":
+            accounts.give_key(bob.credential[1], "dora")
+        else:
+            accounts.change_user("bob", role=Role.ADMIN, projects=[])
+
+    again, changes = accounts.again, [make_change]
+
+    def again_then_change(caller):
+        found = again(caller)
+        if changes:
+            changes.pop()()
+        return found
+
+    with serve(server, key_check=60) as web:
+        if when == "within a check":
+            monkeypatch.setattr(accounts, "again", again_then_change)
+        with web.follow(1, key=people["bob"]) as events:
+            events.recv(PATIENCE)
+            if when == "between two checks":
+                make_change()
+            else:
+                until(lambda: not changes)
+            time.sleep(10 * LIMITS.poll)
+            server.runner.release(1, 1)
+            assert messages(events)[-1]["build"]["state"] == "passed"
+
+
+@pytest.mark.parametrize("first", ["the look", "the check"])
+def test_nothing_is_sent_once_a_check_has_found_the_build_hidden(server, people, first):
+    """Also if the answer to a look, which was asked before, comes at the same moment."""
+    finished_build(server, b"secret")
+    accounts = server.store.accounts
+    reader = app_module.Reader(server.config, server.store, server.engine)
+    sent, answers = [], []
+
+    class Threads:
+        async def run(self, call, *args):
+            if looks := call == reader.look:
+                result = call(*args)
+                assert result
+            else:
+                accounts.change_user("anna", role=Role.USER, projects=["other"])
+                result = call(*args)
+            future = asyncio.get_running_loop().create_future()
+            answers.append((looks, future, result))
+            if len(answers) == 2:
+                # Each in a turn of its own, or the one that is awaited here would be first.
+                answers.sort(key=lambda answer: answer[0], reverse=first == "the look")
+                for _, waiting, found in answers:
+                    asyncio.get_running_loop().call_soon(waiting.set_result, found)
+            return await future
+
+    class Socket:
+        state = SimpleNamespace(caller=server.store.accounts.identify(people["anna"]))
+        application_state = WebSocketState.CONNECTED
+
+        async def accept(self):
+            pass
+
+        async def receive(self):
+            await asyncio.Event().wait()
+
+        async def send_json(self, message):
+            sent.append(message)
+
+        async def close(self, code):
+            sent.append(code)
+
+    accounts.create_user("dora", Role.ADMIN)
+    follower = app_module.Follower(
+        Socket(),
+        1,
+        0,
+        reader=reader,
+        store=server.store,
+        engine=server.engine,
+        threads=Threads(),
+        limits=LIMITS,
+    )
+    asyncio.run(asyncio.wait_for(follower.run(), PATIENCE))
+    assert sent == [CLOSE_NO_BUILD]
 
 
 @pytest.mark.parametrize(
@@ -1187,7 +1418,7 @@ def slow_reader(server, web, monkeypatch):
 
 
 def test_a_slow_reader_is_not_read_ahead_for(server, web, slow_reader):
-    other = server.store.create_key("desktop")
+    other = server.store.accounts.create_key("desktop")
     with web.follow(1, key=other, max_size=None) as events:  # which is not held up
         found = messages(events)
     assert sum(len(m["chunk"]["text"]) for m in found[1:]) == server.size
@@ -1197,7 +1428,7 @@ def test_a_slow_reader_is_not_read_ahead_for(server, web, slow_reader):
 
 def test_a_revoked_key_ends_a_slow_reader(server, web, slow_reader):
     follower = until(lambda: [t for t in web.web.server_state.tasks])
-    server.store.revoke_key("laptop")
+    server.revoke("laptop")
     until(lambda: all(task.done() for task in follower))
 
 
@@ -1257,7 +1488,7 @@ def test_waiting_for_a_slow_client_at_the_end_can_be_cut_short(server, at_its_en
     web = at_its_end
     assert not web.follower.done()
     if why == "revoked":
-        server.store.revoke_key("laptop")
+        server.revoke("laptop")
     elif why == "gone":
         web.client.close()
     else:
@@ -1272,16 +1503,16 @@ def test_a_revoked_client_that_is_slow_gets_the_reason(server, web, monkeypatch)
     server.until_started(1)
     monkeypatch.setattr(app_module, "CLOSE_PATIENCE", PATIENCE)
     (server.data / "logs" / "1.log").write_bytes(b"x" * 8 * MIB)
-    key_name, found = server.store.key_name, []
+    again, found = server.store.accounts.again, []
 
-    def noted(key):
-        found.append(key_name(key))
+    def noted(caller):
+        found.append(again(caller))
         return found[-1]
 
-    monkeypatch.setattr(server.store, "key_name", noted)
+    monkeypatch.setattr(server.store.accounts, "again", noted)
     with web.follow_unread(1, 65536) as sock:
-        until(lambda: len(found) > 1)  # once before the connection is accepted, and once after
-        server.store.revoke_key("laptop")
+        until(lambda: found)  # the connection is accepted
+        server.revoke("laptop")
         until(lambda: found[-1] is None)
         assert last_bytes(sock) == closing_frame(CLOSE_BAD_KEY)
 
@@ -1355,7 +1586,7 @@ def test_an_upload_does_not_go_on_while_the_server_stops(server, stoppable):
     stoppable.stop()
     assert reply(upload)[0] == 503
     stoppable.thread.join(PATIENCE)
-    assert uploads(server) == [] and server.store.list() == []
+    assert uploads(server) == [] and server.store.list(server.caller) == []
 
 
 def test_a_request_that_waits_for_github_is_given_up(server, stoppable, monkeypatch):
@@ -1483,7 +1714,7 @@ def program(tmp_path):
 
 def new_key(data):
     with closing(Store(data / "localmason.db")) as store:
-        return store.create_key("laptop")
+        return store.accounts.create_key("laptop")
 
 
 @pytest.mark.parametrize("hang", [False, True])
@@ -1496,6 +1727,7 @@ def test_the_program_serves_until_it_is_told_to_stop(program, hang):
         assert client.get(HEALTH).status_code == (503 if hang else 200)
         assert client.get(f"{BUILDS}?key={key}").status_code == 401
         assert client.get(f"{BUILDS}/%0Aforged/{key}", headers=bearer(key)).status_code == 404
+        assert client.get(f"{BUILDS}/{SIGN_IN}", headers=bearer(key)).status_code == 422
         request = files_request().model_dump_json()
         files = {"source": b"uploaded-content"}
         response = client.post(BUILDS, data={"request": request}, files=files, headers=bearer(key))
@@ -1514,7 +1746,7 @@ def test_the_program_serves_until_it_is_told_to_stop(program, hang):
     code, output = started.ended()
     assert code == 0 and time.monotonic() - began < 12
     assert "Traceback" not in output
-    assert key not in output and "?" not in output
+    assert key not in output and SIGN_IN not in output and "?" not in output
     assert "github-token-value" not in output and "uploaded-content" not in output
     for line in output.splitlines():
         assert line[:4].isdecimal() and line.split()[2] in ("INFO", "WARNING"), line

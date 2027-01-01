@@ -17,11 +17,15 @@ import os
 import shutil
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from ipaddress import ip_address, ip_network
 from pathlib import Path
 
 import docker
 import pytest
+from docker.errors import APIError
 
 from localmason.server.config import GIB, MIB, Config, Project
 from localmason.server.runner import DockerRunner, StepResult
@@ -71,14 +75,13 @@ class Build:
         return output
 
 
-@pytest.fixture
-def runner():
+def make_runner(network: str = "bridge") -> DockerRunner:
     return DockerRunner(
         Config(
             instance="dev",
             data_dir=Path(DATA),
             host_data_dir=HOST_DATA,
-            network="bridge",
+            network=network,
             build_cpus=1,
             build_memory=MEMORY,
             server_cpus=1,
@@ -96,8 +99,8 @@ def runner():
     )
 
 
-@pytest.fixture
-def build(runner):
+@contextmanager
+def make_build(runner: DockerRunner) -> Iterator[Build]:
     build_id = next(BUILD_IDS)
     workspace = Path(DATA) / "workspaces" / str(build_id)
     cache = Path(DATA) / "cache" / f"test-{build_id}"
@@ -112,6 +115,30 @@ def build(runner):
         finally:
             for folder in (workspace, cache):
                 shutil.rmtree(folder, ignore_errors=True)
+
+
+@pytest.fixture
+def build():
+    with make_build(make_runner()) as build:
+        yield build
+
+
+@contextmanager
+def make_network(name: str, options: dict[str, str]) -> Iterator[None]:
+    api = docker.from_env(timeout=300).api
+    api.create_network(name, driver="bridge", options=options)
+    try:
+        yield
+    finally:
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                api.remove_network(name)
+                break
+            except APIError:  # Docker may still be busy with removing the containers on it
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.5)
 
 
 def test_output_and_exit_code(build):
@@ -263,3 +290,47 @@ def test_another_instances_container_is_left_alone(build):
         assert other.status == "created"
     finally:
         client.api.remove_container(other.id, v=True, force=True)
+
+
+LISTEN = """
+import socket, time
+server = socket.create_server(("0.0.0.0", 8000))
+print(socket.gethostbyname(socket.gethostname()), flush=True)
+time.sleep(120)
+"""
+CONNECT = """
+import socket
+try:
+    socket.create_connection(("{}", 8000), 5).close()
+    print("connected")
+except OSError as error:
+    print("refused:", error)
+"""
+
+
+@pytest.mark.parametrize(
+    ("name", "options", "is_open"),
+    [
+        ("localmason-test-open-dev", {}, True),
+        (
+            "localmason-test-closed-dev",
+            {"com.docker.network.bridge.enable_icc": "false"},
+            False,
+        ),
+    ],
+)
+def test_whether_builds_can_connect_to_each_other(name, options, is_open):
+    with make_network(name, options):
+        runner = make_runner(name)
+        network = runner.network()
+        assert network.open_between_builds == is_open
+        with make_build(runner) as one, make_build(runner) as other:
+            addresses = {}
+            for build in (one, other):
+                build.start(LISTEN)
+                address = next(runner.output(build.id, 1)).decode().strip()
+                assert any(ip_address(address) in ip_network(net) for net in network.subnets)
+                addresses[build] = address
+            for caller, listener in ((one, other), (other, one)):
+                output, _ = caller.run(CONNECT.format(addresses[listener]), step=2)
+                assert output.startswith("connected" if is_open else "refused"), output

@@ -37,6 +37,9 @@ Builds that are already running their command go on. If you changed the settings
 that are queued or still in setup end in error and have to be sent again. Earlier passes of that project no
 longer count for `localmason check`.
 
+An admin may use the new project at once. Every other account needs it on its list first: see
+[Users and keys](unraid.md#users-and-keys).
+
 **6. Try it**, from inside the project's Git repository on your PC:
 
 ```text

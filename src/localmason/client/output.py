@@ -296,7 +296,7 @@ def finished(view: BuildView) -> str:
     if view.state is State.TIMED_OUT:
         return f"Build {view.id} timed out: it reached the time limit of its project"
     if view.state is State.CANCELLED:
-        return f"Build {view.id} was cancelled"
+        return f"Build {view.id} was cancelled{f': {reason}' if reason else ''}"
     if view.state is State.ERROR:
         return (
             f"Build {view.id} ended in error, so its command has no result: "

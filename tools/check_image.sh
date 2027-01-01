@@ -1,5 +1,5 @@
 #!/bin/sh
-# check_image.sh IMAGE: does a built server image start, refuse strangers, and run a real build?
+# check_image.sh IMAGE: does a built server image start, refuse strangers, let an admin sign in, and run a real build?
 # It needs Docker, and a folder that Docker sees at the same path (CHECK_DATA, or a new temporary one).
 set -eu
 image=$1
@@ -48,6 +48,16 @@ key=wrong
 code=0; client list >/dev/null 2>&1 || code=$?
 [ "$code" = 123 ] || { echo "a wrong key gave code $code"; exit 1; }
 key=$(docker exec "$name" localmason-admin key create check 2>/dev/null | grep -oE 'lm_[A-Za-z0-9_-]+' | head -n 1)
+# The first admin gets the key, which has to go on working below. Signing in shows that hashing a password works in
+# this image within its memory. The password goes in on standard input, and neither it nor the token is printed.
+password=$(docker exec "$name" localmason-admin user create check-admin --admin)
+printf '%s' "$password" | docker exec -i "$name" python -c '
+import json, sys, urllib.request as u
+body = json.dumps({"name": "check-admin", "password": sys.stdin.read()}).encode()
+request = u.Request("http://127.0.0.1:8090/api/v1/session", body, {"Content-Type": "application/json"})
+answer = json.load(u.urlopen(request, timeout=60))
+sys.exit(not (answer["token"].startswith("lms_") and answer["session"]["role"] == "admin"))
+' || { docker logs "$name"; echo "the admin could not sign in"; exit 1; }
 client run --project check --files . -- python -c "print(open('file.txt').read())" > "$data/out.txt" || { cat "$data/out.txt"; echo "the build did not pass"; exit 1; }
 cat "$data/out.txt"
 grep -qx hello "$data/out.txt"

@@ -94,6 +94,7 @@ class BuildView(BaseModel):
     dirty: bool
     config_version: str
     client: str
+    user: str | None = None  # whose it is: older servers do not say
     position: int | None
     waiting_reason: str | None
     created_at: datetime

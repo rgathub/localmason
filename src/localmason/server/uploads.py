@@ -13,6 +13,7 @@ from starlette.exceptions import HTTPException
 from starlette.requests import Request
 
 from localmason.protocol import BuildRequest, BuildView
+from localmason.server.accounts import Caller
 from localmason.server.config import Config
 from localmason.server.engine import Engine
 from localmason.server.http import Limits, Threads, explain, is_form, unavailable
@@ -141,9 +142,7 @@ def _read_request(data: bytes) -> BuildRequest:
     try:
         return BuildRequest.model_validate_json(data)
     except ValidationError as error:
-        problems = explain(
-            error.errors(include_url=False, include_context=False, include_input=False)
-        )
+        problems = explain(error.errors(include_url=False, include_input=False))
         raise HTTPException(422, problems) from None
 
 
@@ -160,25 +159,25 @@ class Submissions:
 
     async def take(self, request: Request) -> tuple[BuildView, bool]:
         """The build, and whether it is a new one."""
-        client = request.state.client
+        caller = request.state.caller
         if is_form(request.scope):
-            return await self._take_form(request, client)
+            return await self._take_form(request, caller)
         kind = request.headers.get("content-type", "").partition(";")[0].strip().lower()
         if kind != "application/json":
             raise HTTPException(
                 422, "send application/json, or multipart/form-data to upload files"
             )
         wanted = _read_request(await request.body())
-        return await self._submitting.run(self._engine.submit, wanted, client, None)
+        return await self._submitting.run(self._engine.submit, wanted, caller, None)
 
-    async def _take_form(self, request: Request, client: str) -> tuple[BuildView, bool]:
+    async def _take_form(self, request: Request, caller: Caller) -> tuple[BuildView, bool]:
         await self._check_disk()
         # Not a name of the engine's, which would take it for a build's and delete it.
         path = self._folder / f"incoming-{uuid4().hex}"
         form = UploadForm(request.headers["content-type"], path, self._zip_limit, self._limits.body)
 
         def submit(wanted: BuildRequest) -> tuple[BuildView, bool]:
-            return self._engine.submit(wanted, client, form.hand_over())
+            return self._engine.submit(wanted, caller, form.hand_over())
 
         try:
             wanted = _read_request(await self._receive(request, form))

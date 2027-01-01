@@ -39,8 +39,11 @@ from localmason.protocol import (
     LogChunk,
     State,
 )
+from localmason.server.account_api import account_routes
+from localmason.server.accounts import AccountError, Caller, NoSuchUser
 from localmason.server.admin import DEFAULT_CONFIG
 from localmason.server.config import Config, ConfigError, check_own_limits, load_config
+from localmason.server.database import DATABASE_NAME
 from localmason.server.engine import ConflictError, Engine, RequestError
 from localmason.server.github import GitHub
 from localmason.server.http import (
@@ -54,7 +57,7 @@ from localmason.server.http import (
     explain,
 )
 from localmason.server.runner import DockerRunner
-from localmason.server.store import DATABASE_NAME, Store
+from localmason.server.store import Store, unknown_project
 from localmason.server.uploads import FRAMING, Submissions
 
 CONNECTIONS = 500  # at once, so that they cannot use up the server's memory and open files
@@ -106,23 +109,25 @@ class DockerHealth:
 
 
 class Reader:
-    """What the store and the logs say about builds. Its methods block."""
+    """What the store and the logs tell a caller about builds. Its methods block."""
 
     def __init__(self, config: Config, store: Store, engine: Engine):
         self._config = config
         self._store = store
         self._engine = engine
 
-    def detail(self, build_id: int) -> BuildDetail | None:
-        view = self._store.get(build_id)
+    def detail(self, caller: Caller, build_id: int) -> BuildDetail | None:
+        view = self._store.visible(build_id, caller)
         if view is None:
             return None
         return BuildDetail(**view.model_dump(), tail=self._engine.log(build_id).tail(30))
 
-    def look(self, build_id: int, offset: int, limit: int) -> tuple[BuildView, LogChunk] | None:
+    def look(
+        self, caller: Caller, build_id: int, offset: int, limit: int
+    ) -> tuple[BuildView, LogChunk] | None:
         """A build, and its log from an offset on."""
         # The build comes first: if it has ended, its log is whole.
-        view = self._store.get(build_id)
+        view = self._store.visible(build_id, caller)
         if view is None:
             return None
         log = self._engine.log(build_id)
@@ -134,14 +139,14 @@ class Reader:
         return view, LogChunk(offset=offset, next_offset=after, text=text, complete=complete)
 
     def find_pass(
-        self, project: str, tree: str | None, commit: str | None, command: list[str]
+        self, caller: Caller, project: str, tree: str | None, commit: str | None, command: list[str]
     ) -> BuildView | None:
         settings = self._config.projects.get(project)
-        if settings is None:
-            raise RequestError(f"there is no project {project!r} on this server")
+        if settings is None or not caller.may_use(project):
+            raise RequestError(unknown_project(project))
         # By its tree, so that a pass of the same files counts however they were sent.
-        tree = tree or self._store.tree_of_commit(commit)
-        return tree and self._store.find_pass(project, tree, command, settings.version)
+        tree = tree or self._store.tree_of_commit(caller, commit)
+        return tree and self._store.find_pass(caller, project, tree, command, settings.version)
 
 
 # Following
@@ -174,6 +179,8 @@ class Follower:
         self._engine = engine
         self._threads = threads
         self._limits = limits
+        self._caller: Caller = websocket.state.caller  # as it was at the last check
+        self._refusal: int | None = None  # the code to close with, once a check has found one
 
     async def run(self) -> None:
         try:
@@ -181,9 +188,12 @@ class Follower:
         except OSError:  # it is gone already
             return
         # Beside each other, as sending can wait for a slow client.
+        sending = asyncio.create_task(self._send_changes())
+        # A refusal comes first: it has cancelled the sending, which then has no result.
         tasks = [
-            asyncio.create_task(work())
-            for work in (self._send_changes, self._until_refused, self._until_gone)
+            asyncio.create_task(self._until_refused(sending)),
+            sending,
+            asyncio.create_task(self._until_gone()),
         ]
         try:
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -206,24 +216,35 @@ class Follower:
             async with asyncio.timeout(patience):
                 await self._websocket.close(code)
 
-    async def _send_changes(self) -> None:
+    async def _send_changes(self) -> int | None:
         """The state first, then what changes, then the final state and the rest of the log.
 
+        Returns the refusal if a check has left one, as it may see that before it is cancelled.
         Closes the connection itself, so that the long wait for a slow client still ends when
-        the key is revoked, the client is gone or the server stops.
+        a check refuses the caller, the client is gone or the server stops.
         """
         sent = None
         while True:
             found = await self._threads.run(
-                self._reader.look, self._build_id, self._offset, self._limits.event_chunk
+                self._reader.look,
+                self._caller,
+                self._build_id,
+                self._offset,
+                self._limits.event_chunk,
             )
-            if found is None:
-                return await self._close(CLOSE_NO_BUILD, FINISH_CLOSE_PATIENCE)
+            if self._refusal is not None:
+                return self._refusal
+            if found is None:  # which may be only because the caller has changed since the check
+                if code := await self._threads.run(self._check):
+                    return await self._close(code, FINISH_CLOSE_PATIENCE)
+                continue
             view, chunk = found
             if view != sent:
                 await self._send({"type": "state", "build": view.model_dump(mode="json")})
                 sent = view
             if chunk.text:
+                if self._refusal is not None:
+                    return self._refusal
                 await self._send({"type": "log", "chunk": chunk.model_dump(mode="json")})
             self._offset = chunk.next_offset
             if chunk.complete:
@@ -234,17 +255,36 @@ class Follower:
     async def _send(self, message: dict) -> None:
         await self._websocket.send_json(message)
 
-    async def _until_refused(self) -> int:
-        """Until the server stops or the key is revoked."""
-        key = self._websocket.state.key
+    async def _until_refused(self, sending: asyncio.Task) -> int:
+        """Until the server stops, or the caller may no longer follow the build."""
         next_check = 0.0
         while not self._engine.closing:
             if time.monotonic() >= next_check:
-                if await self._threads.run(self._store.key_name, key) is None:
-                    return CLOSE_BAD_KEY
+                if code := await self._threads.run(self._check):
+                    sending.cancel()  # which may be waiting for a slow client
+                    return code
                 next_check = time.monotonic() + self._limits.key_check
             await asyncio.sleep(self._limits.poll)
         return CLOSE_STOPPING
+
+    def _check(self) -> int | None:
+        """Look at the caller's rights as they are now. Returns the code to close with, if any.
+
+        Leaves it in a field as well, so that nothing more is sent before the loop gets to it.
+        """
+        caller = self._store.accounts.again(self._caller)
+        while caller is not None:
+            self._caller = caller
+            if self._store.visible(self._build_id, caller) is not None:
+                return None
+            # The caller and the build may have changed between the two looks, as when a key is
+            # given away. So the build is hidden only from a caller that is still the same.
+            caller = self._store.accounts.again(caller)
+            if caller == self._caller:
+                self._refusal = CLOSE_NO_BUILD
+                return self._refusal
+        self._refusal = CLOSE_BAD_KEY
+        return self._refusal
 
     async def _until_gone(self) -> None:
         """Read what the client sends, which means nothing, until it is gone."""
@@ -294,6 +334,10 @@ def create_app(
     async def conflict(request: Request, error: ConflictError) -> Response:
         return error_response(409, error)
 
+    @app.exception_handler(AccountError)
+    async def refused_account(request: Request, error: AccountError) -> Response:
+        return error_response(404 if isinstance(error, NoSuchUser) else 422, error)
+
     @app.exception_handler(RequestValidationError)
     async def invalid(request: Request, error: RequestValidationError) -> Response:
         return error_response(422, explain(error.errors()))
@@ -318,26 +362,30 @@ def create_app(
 
     @app.get(BUILDS)
     async def list_builds(
+        request: Request,
         project: str | None = None,
         state: State | None = None,
         limit: Annotated[int, Query(ge=1, le=200)] = 50,
     ) -> list[BuildView]:
-        return await threads.run(store.list, project, state, limit)
+        return await threads.run(store.list, request.state.caller, project, state, limit)
 
     @app.get(BUILDS + "/{build_id}")
-    async def get_build(build_id: BuildId) -> BuildDetail:
-        return found(await threads.run(reader.detail, build_id), build_id)
+    async def get_build(request: Request, build_id: BuildId) -> BuildDetail:
+        detail = await threads.run(reader.detail, request.state.caller, build_id)
+        return found(detail, build_id)
 
     @app.get(BUILDS + "/{build_id}/logs")
-    async def get_log(build_id: BuildId, offset: Offset = 0) -> LogChunk:
-        look = await threads.run(reader.look, build_id, offset, limits.log_chunk)
+    async def get_log(request: Request, build_id: BuildId, offset: Offset = 0) -> LogChunk:
+        look = await threads.run(
+            reader.look, request.state.caller, build_id, offset, limits.log_chunk
+        )
         return found(look, build_id)[1]
 
     @app.post(BUILDS + "/{build_id}/cancel")
-    async def cancel(build_id: BuildId) -> BuildView:
+    async def cancel(request: Request, build_id: BuildId) -> BuildView:
         def try_to() -> BuildView | None:
             with suppress(KeyError):
-                return engine.cancel(build_id)
+                return engine.cancel(build_id, request.state.caller)
 
         return found(await threads.run(try_to), build_id)
 
@@ -356,6 +404,7 @@ def create_app(
 
     @app.get(API + "/passes")
     async def get_pass(
+        request: Request,
         project: str,
         command: Annotated[list[str], Query(min_length=1, max_length=COMMAND_ARGUMENTS)],
         tree: ObjectId = None,
@@ -363,11 +412,14 @@ def create_app(
     ) -> BuildView:
         if (tree is None) == (commit is None):
             raise HTTPException(422, "give either a tree or a commit")
-        view = await threads.run(reader.find_pass, project, tree, commit, command)
+        view = await threads.run(
+            reader.find_pass, request.state.caller, project, tree, commit, command
+        )
         if view is None:
             raise HTTPException(404, "no build of these files passed with this command")
         return view
 
+    app.include_router(account_routes(config, store, engine, threads))
     return app
 
 
@@ -514,10 +566,10 @@ def only_server(data_dir: Path) -> Iterator[None]:
 
 
 class _Formatter(logging.Formatter):
-    """Takes out keys, should one get into a message in spite of all."""
+    """Takes out keys and sign-ins, should one get into a message in spite of all."""
 
     def format(self, record: logging.LogRecord) -> str:
-        return re.sub(r"lm_[\w-]{20,}", "lm_...", super().format(record))
+        return re.sub(r"(lms?_)[\w-]{20,}", r"\1...", super().format(record))
 
 
 def _set_up_logging() -> None:

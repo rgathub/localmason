@@ -64,6 +64,13 @@ def test_example_states_the_default_limits(tmp_path):
     assert (minimal.unpacked_limit, minimal.keep_days) == (2 * GIB, 30)
 
 
+def test_signing_in_from_the_docker_host_has_to_be_allowed(tmp_path):
+    assert load_config(EXAMPLE).sign_in_from_host is False
+    assert load_config(write(tmp_path, top={"sign_in_from_host": True})).sign_in_from_host is True
+    with pytest.raises(ConfigError, match="sign_in_from_host"):
+        load_config(write(tmp_path, top={"sign_in_from_host": "yes"}))
+
+
 def test_limits_can_be_changed(tmp_path):
     limits = {
         "max_running": 3,

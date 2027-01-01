@@ -1,10 +1,11 @@
 # The LocalMason server. First follow docs/unraid.md: it makes the folders, the network and the configuration
 # that this file expects.
 #   docker compose up -d --build
+# Then make the first admin and a key, as in step 8 there.
 # The server holds the socket of Docker, which is equal to root on this machine: see the risks in README.md.
 services:
   localmason:
-    image: localmason
+    image: localmason:0.2.0          # with the version, so that an upgrade keeps the old image to go back to
     build:
       context: .
     container_name: localmason
