@@ -30,6 +30,12 @@ SECRET_NAMES = (
     "*.kdbx",
     "id_rsa*",
     "id_ed25519*",
+    "id_ecdsa*",
+    ".npmrc",
+    ".netrc",
+    "_netrc",
+    ".pypirc",
+    ".git-credentials",
     "credentials.json",
 )
 # Each untracked file is a pathspec to "git add", which matches every file against every one of

@@ -1,4 +1,5 @@
 import json
+from importlib.metadata import version
 
 import pytest
 
@@ -96,6 +97,13 @@ def test_missing_data_folder(data_dir, capsys):
     assert (code, out) == (1, "")
     assert "localmason.db" in err
     assert not data_dir.exists()
+
+
+def test_the_version(capsys):
+    with pytest.raises(SystemExit) as exit:
+        admin.main(["--version"])
+    assert not exit.value.code
+    assert capsys.readouterr().out.split() == ["localmason-admin", version("localmason")]
 
 
 @pytest.mark.parametrize("args", [[], ["key"], ["key", "create"]])

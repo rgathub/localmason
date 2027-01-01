@@ -92,6 +92,16 @@ class _Parser(argparse.ArgumentParser):
         raise _WrongUsage(f"{message}. See: {self.prog} --help")
 
 
+class _Version(argparse.Action):
+    """Reads the version only when it is asked for."""
+
+    def __call__(self, parser: argparse.ArgumentParser, *_: object) -> None:
+        from importlib.metadata import version
+
+        print(parser.prog, version("localmason"))
+        parser.exit()
+
+
 @dataclass
 class Session:
     """One call of the client."""
@@ -404,7 +414,7 @@ def _limit(text: str) -> int:
 
 
 def _parse(program: str, options: list[str], command: list[str] | None) -> argparse.Namespace:
-    """Raises _WrongUsage, and SystemExit after --help."""
+    """Raises _WrongUsage, and SystemExit after --help or --version."""
     try:
         "".join([*options, *(command or [])]).encode()
     except UnicodeEncodeError:  # as Linux passes on a byte that is not UTF-8
@@ -416,6 +426,7 @@ def _parse(program: str, options: list[str], command: list[str] | None) -> argpa
         formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
     )
+    parser.add_argument("--version", action=_Version, nargs=0, help="show the version and exit")
     commands = parser.add_subparsers(title="commands", metavar="command", required=True)
 
     def add(call, name: str, help: str, codes: str, usage: str = "", as_json: bool = True):
@@ -661,7 +672,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             try:
                 return _start(stop, program, options, command)
-            except SystemExit as end:  # after --help
+            except SystemExit as end:  # after --help or --version
                 _flush(program)
                 return end.code or 0
         except KeyboardInterrupt:

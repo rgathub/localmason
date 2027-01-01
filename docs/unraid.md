@@ -253,6 +253,10 @@ Update the client on each PC as well, in the same copy of the repository:
 uv tool install --reinstall .
 ```
 
+`localmason --version` shows the client's version, and `docker exec localmason localmason-admin --version` the
+server's. If a newer client asks for something that the server does not know yet, the server refuses the build and
+names it.
+
 ### Go back
 
 This puts the whole of `data` and `config` aside as `after-0.2.0`, and a copy of `before-0.2.0` in their place.

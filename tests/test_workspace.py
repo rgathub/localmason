@@ -1,3 +1,4 @@
+import contextlib
 import logging
 import os
 import subprocess
@@ -29,12 +30,89 @@ def link(path, target):
         path.symlink_to(target)
 
 
+def nest(folder, names):
+    """Folders in each other, and a descriptor of the last one: its path may be too long to use."""
+    here = os.open(folder, os.O_RDONLY)
+    for name in names:
+        os.mkdir(name, dir_fd=here)
+        inner = os.open(name, os.O_RDONLY, dir_fd=here)
+        os.close(here)
+        here = inner
+    return here
+
+
+def write_at(folder, name, size):
+    with open(os.open(name, os.O_CREAT | os.O_WRONLY, dir_fd=folder), "wb") as file:
+        file.write(os.urandom(size))
+
+
+@contextlib.contextmanager
+def few_descriptors(most):
+    import resource
+
+    before = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (most, before[1]))
+    try:
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, before)
+
+
 def test_delete_removes_links_and_not_what_they_lead_to(tmp_path, outside):
     folder = tmp_path / "7"
     (folder / "a" / "b").mkdir(parents=True)
     link(folder / "a" / "link", outside)
     assert delete(folder)
     assert not folder.exists() and (outside / "keep").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no descriptors of folders")
+def test_delete_of_more_levels_than_descriptors(tmp_path, outside):
+    folder = tmp_path / "7"
+    (folder / "beside").mkdir(parents=True)
+    (folder / "beside" / "file").touch()
+    last = nest(folder, ["d"] * 1500)
+    write_at(last, "file", 1)
+    os.symlink(outside, "link", dir_fd=last)
+    os.close(last)
+    with few_descriptors(200):
+        assert delete(folder)
+    assert not folder.exists() and (outside / "keep").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no descriptors of folders")
+def test_delete_does_not_follow_a_folder_that_is_moved_away(tmp_path, outside, monkeypatch, caplog):
+    folder = tmp_path / "7"
+    (folder / "a" / "b" / "c").mkdir(parents=True)
+    look = workspace._delete_files
+
+    def move_then_look(descriptor):
+        if os.path.samestat(os.fstat(descriptor), os.stat(tmp_path / "7/a/b/c")):
+            (folder / "a" / "b").rename(outside / "b")
+            monkeypatch.setattr(workspace, "_delete_files", look)
+        return look(descriptor)
+
+    monkeypatch.setattr(workspace, "_delete_files", move_then_look)
+    assert not delete(folder) and "was moved" in caplog.text
+    assert (outside / "keep").exists() and (outside / "b").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no descriptors of folders")
+def test_delete_goes_on_if_something_else_deletes_as_well(tmp_path, monkeypatch):
+    folder = tmp_path / "7"
+    for name in ("a", "b", "c"):
+        (folder / name / "in").mkdir(parents=True)
+    look = workspace._delete_files
+
+    def look_and_lose(descriptor):
+        found = look(descriptor)
+        if len(found) == 3:
+            (folder / "b" / "in").rmdir()
+            (folder / "b").rmdir()
+        return found
+
+    monkeypatch.setattr(workspace, "_delete_files", look_and_lose)
+    assert delete(folder) and not folder.exists()
 
 
 def test_delete_of_a_link_itself(tmp_path, outside):
@@ -57,10 +135,10 @@ def test_delete_of_a_file_a_read_only_file_and_nothing(tmp_path):
 
 
 def test_a_failure_to_delete_is_logged(tmp_path, monkeypatch, caplog):
-    def refuse(*args, **kwargs):
+    def refuse(path):
         raise PermissionError("held by something")
 
-    monkeypatch.setattr(workspace.shutil, "rmtree", refuse)
+    monkeypatch.setattr(workspace, "_remove_tree", refuse)
     with caplog.at_level(logging.WARNING, logger=workspace.__name__):
         assert not delete(tmp_path)
     assert "held by something" in caplog.text
@@ -86,6 +164,31 @@ def test_links_do_not_count_as_what_they_lead_to(tmp_path, outside):
     folder.mkdir()
     link(folder / "link", outside)
     assert not over_limit([folder], 100_000, never)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no descriptors of folders")
+def test_what_lies_below_a_path_that_is_too_long_counts(tmp_path, outside):
+    folder = tmp_path / "1"
+    folder.mkdir()
+    last = nest(folder, [f"{n:03}" + "é" * 110 for n in range(60)])  # 13 KB of names
+    write_at(last, "file", 300_000)
+    os.symlink(outside, "link", dir_fd=last)
+    os.close(last)
+    assert over_limit([folder], 700_000, never) is False  # 61 folders may take 4 KB each
+    assert over_limit([folder], 299_000, never)
+    with few_descriptors(50):
+        assert over_limit([folder], 299_000, never)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no descriptors of folders")
+def test_a_file_whose_own_path_is_just_too_long_counts(tmp_path):
+    folder = tmp_path / "1"
+    folder.mkdir()
+    left = 4090 - len(str(folder))  # so that the folder can still be opened by its path
+    last = nest(folder, ["d" * 99] * (left // 100) + ["d"] * (left % 100 // 2))
+    write_at(last, "f" * 50, 600_000)
+    os.close(last)
+    assert over_limit([folder], 599_000, never)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="a listing on Windows has no count of names")

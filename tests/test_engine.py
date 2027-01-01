@@ -27,6 +27,7 @@ FILES = [Entry("run.py", "100755", b"print()\n"), Entry("docs/a.txt", "100644", 
 TREE = source.tree_id(FILES)
 LOW_DISK = "low disk space on the server"
 WAITING = "waiting for 1 build ahead or free CPU and memory"
+NO_DOCKER = "waiting for Docker to answer"
 FAST = Timing(
     poll=0.02, tick=0.02, disk=0.02, cache=0.02, retry=0.02, sweep=0.05, settle=0, close=5
 )
@@ -777,6 +778,18 @@ def test_an_upload_that_disappeared_is_an_error(server):
     assert state == State.ERROR and "submit the build again" in reason
 
 
+def test_nothing_goes_on_in_a_build_that_has_an_end_already(idle):
+    idle.project(setup=(("install",),))
+    idle.runner.script(1, 1, block=True)
+    idle.start()
+    idle.submit()
+    idle.until_started(1)
+    idle.store.finish(1, State.ERROR, reason="ended by something else")
+    idle.runner.release(1, 1)
+    assert idle.result(1) == (State.ERROR, None, "ended by something else")
+    assert idle.started(1) == [1]
+
+
 @pytest.mark.parametrize("trouble", ["start", "output", "wait"])
 def test_docker_failure_is_error(server, trouble):
     server.runner.failing.add(trouble)
@@ -1083,7 +1096,9 @@ def test_docker_that_is_not_ready_at_the_start_is_waited_for(idle):
     idle.runner.failing |= {"find", "labelled", "remove"}
     idle.start()
     idle.submit()
-    idle.until_waiting(2)  # nobody knows yet which containers are running
+    idle.submit()
+    idle.until_waiting(2, NO_DOCKER)  # nobody knows yet which containers are running
+    idle.until_waiting(3, NO_DOCKER)
     assert idle.view(1).state == State.RUNNING and idle.started(2) == []
     idle.runner.failing.clear()
     assert idle.finished(1).state == idle.finished(2).state == State.PASSED
@@ -1234,18 +1249,18 @@ def test_an_upload_that_is_arriving_is_left_alone(server):
 
 
 def test_a_workspace_that_cannot_be_deleted_is_tried_again(server, monkeypatch, caplog):
-    rmtree, failures = workspace.shutil.rmtree, [1, 1]
+    remove, failures = workspace._remove_tree, [1, 1]
 
-    def fail_twice(path, **kwargs):
+    def fail_twice(path):
         if failures:
             failures.pop()
             raise PermissionError("held by something")
-        rmtree(path, **kwargs)
+        remove(path)
 
     server.runner.script(1, 1, block=True)
     server.submit()
     server.until_started(1)
-    monkeypatch.setattr(workspace.shutil, "rmtree", fail_twice)
+    monkeypatch.setattr(workspace, "_remove_tree", fail_twice)
     server.runner.release(1, 1)
     assert server.finished(1).state == State.PASSED
     until(lambda: server.files_left() == [])

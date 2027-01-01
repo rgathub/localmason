@@ -218,7 +218,7 @@ class Api:
                     except Refused as refusal:
                         refusal.uncertain = uncertain
                         raise
-                uncertain = True
+                uncertain = uncertain or not _had_no_room(response)
                 said = _error_in(response) or f"HTTP status {response.status_code}"
                 problem = f"the server cannot do this now: {said}"
                 if response.status_code == 503:
@@ -261,7 +261,9 @@ class Api:
             if refusal.status == 404 or not refusal.explained:
                 raise self._not_localmason() from None
             raise
-        except _BadAnswer:
+        except _BadAnswer as answer:
+            if answer.is_json:
+                raise
             raise self._not_localmason() from None
 
     def _not_localmason(self) -> Refused:
@@ -345,11 +347,12 @@ class Api:
 class _BadAnswer(Unavailable):
     """An answer that is not what a LocalMason server sends."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, is_json: bool = True) -> None:
         super().__init__(
             "the server sent an answer that this client cannot read: "
             "their versions may be too far apart"
         )
+        self.is_json = is_json  # if not, it is hardly a LocalMason server
 
 
 def _reason(error: Exception) -> str:
@@ -362,6 +365,17 @@ def _error_in(response: httpx.Response) -> str | None:
     except (ValueError, KeyError, TypeError, RecursionError):
         return None
     return said if isinstance(said, str) else None
+
+
+def _had_no_room(response: httpx.Response) -> bool:
+    """Whether a LocalMason server says that it turned the request away before doing anything.
+
+    It gives a Retry-After only then: see unavailable() in server/http.py."""
+    return (
+        response.status_code == 503
+        and "Retry-After" in response.headers
+        and _error_in(response) is not None
+    )
 
 
 def _accepted(response: httpx.Response) -> httpx.Response:
@@ -383,8 +397,9 @@ def _accepted(response: httpx.Response) -> httpx.Response:
 def _read[T](kind: type[T], response: httpx.Response) -> T:
     try:
         return TypeAdapter(kind).validate_json(response.content)
-    except ValidationError:
-        raise _BadAnswer() from None
+    except ValidationError as error:
+        is_json = error.errors()[0]["type"] != "json_invalid"
+        raise _BadAnswer(is_json=is_json) from None
 
 
 class _Follower:

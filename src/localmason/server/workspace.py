@@ -8,13 +8,17 @@ import os
 import re
 import shutil
 import stat
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from uuid import UUID
 
 from localmason.server.runner import USER
 
 logger = logging.getLogger(__name__)
+
+if os.name != "nt":  # Windows has no descriptors of folders
+    FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
 class Folders:
@@ -77,17 +81,9 @@ def give_to_build_user(folder: Path) -> None:
 
 def delete(path: Path) -> bool:
     """Delete a file, a link or a whole folder. If something is left, log it and return False."""
-
-    def writable_first(function, name, error):
-        # Windows does not delete read-only files. chmod would follow a link.
-        if os.name != "nt" or function is os.open or os.path.islink(name):
-            raise error
-        os.chmod(name, stat.S_IWRITE)
-        function(name)
-
     try:
         if path.is_dir() and not path.is_symlink() and not path.is_junction():
-            shutil.rmtree(path, onexc=writable_first)
+            _remove_tree(path)
         else:
             path.unlink(missing_ok=True)
     except FileNotFoundError:
@@ -96,6 +92,88 @@ def delete(path: Path) -> bool:
         logger.warning("could not delete %s, which is tried again later: %s", path, error)
         return False
     return True
+
+
+def _remove_tree(path: Path) -> None:
+    """Delete a folder with all that is in it, which no build uses any more.
+
+    shutil.rmtree keeps a folder open for each level, and a build can make more levels than this
+    process may open files. So only one is open here, and the way back up is "..", which must
+    still be the folder that it came from.
+    """
+    if os.name == "nt":
+        return shutil.rmtree(path, onexc=_writable_first)
+    here = os.open(path, FOLDER)
+    try:
+        # For each folder on the way to this one: which it is, and the folders left in it.
+        levels = [(os.fstat(here), _delete_files(here))]
+        while True:
+            _, folders = levels[-1]
+            if folders:
+                try:
+                    inner = os.open(folders[-1], FOLDER, dir_fd=here)
+                except FileNotFoundError:  # something else is deleting it, too
+                    folders.pop()
+                    continue
+                os.close(here)
+                here = inner
+                levels.append((os.fstat(here), _delete_files(here)))
+                continue
+            levels.pop()
+            if not levels:
+                break
+            above = os.open("..", FOLDER, dir_fd=here)
+            os.close(here)
+            here = above
+            expected, folders = levels[-1]
+            if not os.path.samestat(os.fstat(here), expected):
+                raise OSError("a folder in it was moved meanwhile")
+            with suppress(FileNotFoundError):
+                os.rmdir(folders.pop(), dir_fd=here)
+    finally:
+        os.close(here)
+    os.rmdir(path)
+
+
+def _delete_files(folder: int) -> list[str]:
+    """Delete all in an open folder but the folders, and return their names."""
+    with os.scandir(folder) as entries:
+        found = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+    for name, is_folder in found:
+        if not is_folder:
+            with suppress(FileNotFoundError):
+                os.unlink(name, dir_fd=folder)
+    return [name for name, is_folder in found if is_folder]
+
+
+def _writable_first(function, name, error) -> None:
+    # Windows does not delete read-only files. chmod would follow a link.
+    if function is os.open or os.path.islink(name):
+        raise error
+    os.chmod(name, stat.S_IWRITE)
+    function(name)
+
+
+@contextmanager
+def _listing(path: str) -> Iterator[Iterator[os.DirEntry]]:
+    """What is in a folder, also if its path is longer than the system takes at once."""
+    if os.name == "nt":
+        with os.scandir(path) as entries:
+            yield entries
+        return
+    folder = None
+    try:
+        # Linux takes 4095 bytes, and a name has 255 at most.
+        for part in re.findall(rb"(?s)(.{1,4000})(?:/|\Z)", os.fsencode(path)):
+            inner = os.open(part, FOLDER, dir_fd=folder)
+            if folder is not None:
+                os.close(folder)
+            folder = inner
+        with os.scandir(folder) as entries:
+            yield entries
+    finally:
+        if folder is not None:
+            os.close(folder)
 
 
 def over_limit(folders: Iterable[Path], limit: int, interrupted: Callable[[], bool]) -> bool:
@@ -108,14 +186,15 @@ def over_limit(folders: Iterable[Path], limit: int, interrupted: Callable[[], bo
     waiting = [str(folder) for folder in folders]
     while waiting and not interrupted():
         try:
-            with os.scandir(waiting.pop()) as entries:
+            folder = waiting.pop()
+            with _listing(folder) as entries:
                 for entry in entries:
                     try:
                         info = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
                     if entry.is_dir(follow_symlinks=False) and not entry.is_junction():
-                        waiting.append(entry.path)
+                        waiting.append(os.path.join(folder, entry.name))
                     elif info.st_nlink > 1:
                         if (info.st_dev, info.st_ino) in linked:
                             continue

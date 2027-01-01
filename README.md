@@ -77,7 +77,7 @@ untracked files: see [what is sent](docs/projects.md#what-is-sent).
 
 Ctrl+C stops following and leaves the build running. `--json` prints one JSON object as the result; all
 commands but `logs` have it. `localmason run --help` explains every option. The client is also installed
-under the shorter name `lmason`.
+under the shorter name `lmason`. `localmason --version` prints its version.
 
 The client ignores proxy settings and does not follow redirects.
 

@@ -69,7 +69,7 @@ Because the repository will be public, it holds only generic code, documentation
 - The zip holds the exact content Git would store, including Linux line endings where Git normalizes them, and keeps executable bits. Export attributes and `core.autocrlf` must not alter it.
 - Before uploading, the client prints the file count and size, and lists untracked files that are included.
 - `--tracked-only` leaves out all untracked files, and `--exclude <pattern>` leaves out chosen untracked files. Use these for stray files that will not be committed, because an extra file changes the fingerprint **(my call)**. Changes to tracked files are always sent.
-- Untracked files that look like secrets (`.env`, private keys, credential files) stop the upload until excluded, ignored or allowed by name **(my call)**.
+- Untracked files that look like secrets (`.env`, private keys, credential files such as `.npmrc` and `.netrc`) stop the upload until excluded, ignored or allowed by name **(my call)**.
 - An untracked nested Git repository is skipped with a notice.
 - Upload limit: 500 MB **(my call)**. Submodules and Git LFS are rejected with a clear message.
 - The server rejects zip entries with absolute paths, `..`, or links that point outside the workspace, and limits the unpacked size to 2 GB.
@@ -115,6 +115,7 @@ States: `queued`, `preparing`, `running`, then one of `passed`, `failed`, `timed
 - The container's own filesystem is read-only, so builds cannot fill Docker's storage. Setup installs into the workspace, and `/tmp` is a 2 GB memory-backed folder that counts towards the build's memory limit.
 - Workspace use is limited to 20 GB per build and the package cache to 20 GB per project **(my call)**. The server checks every few seconds and stops a build that goes over; it ends as `failed` with the reason "disk limit". A build can overshoot briefly between checks. A cache over its limit is cleared when no build is using it. Until then the project's next build waits at the head of the queue, with the reason shown.
 - If the cache disk has less than 50 GB free, builds wait in the queue and the client shows that reason. They start once space is available, and can still be cancelled.
+- After a start, builds wait until Docker has answered once, as containers of earlier builds may still be running. The client shows that reason too.
 - Cancel and timeout stop the whole container: 10 seconds to exit, then a forced stop.
 
 If the server restarts, queued builds stay queued. If their project's settings have changed, queued builds and builds still in setup end as `error` and must be submitted again. Build containers keep running, and the server finds them again by label and resumes their logs. A running build whose container is gone becomes `error`, never `passed`. So does a build whose container ended before the machine last started, because it was probably cut off.
@@ -135,6 +136,7 @@ All paths are under `/api/v1`. Every request except `/health` needs `Authorizati
 | `GET /health` | Whether the server and Docker are working |
 
 - A submission carries a unique request ID, so a retry after a lost connection does not queue a second build.
+- A submission with a field that the server does not know is refused, because an older server would otherwise run something else than a newer client asked for. Clients ignore unknown fields in answers.
 - WebSocket messages carry the log offset. After a dropped connection the client reconnects from the last offset, or falls back to polling every 2 seconds.
 - A build can report a percentage by printing a line in the form `##progress 40 message`. Otherwise the client shows elapsed time and live output, never an invented percentage.
 
@@ -156,6 +158,7 @@ The client is also installed as `lmason`, which does the same thing.
 
 - `run` follows the build by default. `--detach` returns the build ID at once.
 - Ctrl+C stops following and leaves the build running; the client prints how to resume or cancel **(my call)**.
+- `--version` prints the version, also for `localmason-admin`.
 - Output is plain lines when not in a terminal, so Claude sessions can read it. `--json` gives the final result as JSON.
 - On failure it prints the exit code, duration, source, which step failed, the last 30 log lines and the command for the full log.
 

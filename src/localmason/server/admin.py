@@ -5,6 +5,7 @@ import os
 import sqlite3
 import sys
 from contextlib import closing
+from importlib.metadata import version
 from pathlib import Path
 
 from localmason.server.config import ConfigError, load_config
@@ -18,6 +19,7 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
         prog="localmason-admin",
         description=f"Uses the configuration in LOCALMASON_CONFIG, or {DEFAULT_CONFIG}.",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {version('localmason')}")
     areas = parser.add_subparsers(dest="area", required=True)
     key = areas.add_parser("key", help="manage API keys")
     actions = key.add_subparsers(dest="action", required=True)

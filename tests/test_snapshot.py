@@ -422,6 +422,14 @@ SECRETS = [
     "id_rsa",
     "id_rsa.pub",
     "id_ed25519",
+    "id_ecdsa",
+    "id_ecdsa_sk.pub",
+    ".npmrc",
+    "web/.NPMRC",
+    ".netrc",
+    "_netrc",
+    ".pypirc",
+    ".git-credentials",
     "sub/Credentials.json",
 ]
 HARMLESS = [".env.example", ".env.sample", ".env.TEMPLATE", "env", "key.txt", "my_id_rsa"]
@@ -468,10 +476,15 @@ def test_excluding_or_ignoring_a_secret_clears_it(repo, out):
     assert take_snapshot(repo, out).untracked == []
 
 
-def test_a_tracked_secret_is_sent(repo, out):
-    write(repo, {".env": "x"})
-    git(repo, "add", ".env")
-    assert ".env" in paths(take_snapshot(repo, out))
+@pytest.mark.parametrize("name", [".env", ".npmrc"])
+def test_a_tracked_secret_is_sent(repo, out, name):
+    write(repo, {name: "x"})
+    git(repo, "add", name)
+    assert name in paths(take_snapshot(repo, out))
+    commit_all(repo)
+    write(repo, {name: "changed"})
+    snapshot = take_snapshot(repo, out.with_name("second.zip"))
+    assert contents(snapshot)[name] == b"changed" and snapshot.untracked == []
 
 
 def test_a_nested_repository_is_skipped(repo, out):

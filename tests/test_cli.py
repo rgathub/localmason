@@ -21,6 +21,7 @@ import tomllib
 from contextlib import closing, suppress
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -588,7 +589,6 @@ def test_a_wrong_key_is_noticed_before_anything_is_sent(client, relay, repo, mon
     "reply",
     [
         answer(200, b"<html>"),
-        answer(200, b'{"some": "thing"}'),
         answer(404, b"<html>"),
         answer(404, b'{"error": "Not Found"}'),
         answer(403, b"<html>"),
@@ -600,6 +600,15 @@ def test_another_server_at_the_address(client, relay, reply):
     code, out, err = client(*RUN)
     assert (code, out) == (123, "") and "LOCALMASON_URL" in err
     assert len(between.heads) == 1
+
+
+@pytest.mark.parametrize("body", [b'{"some": "thing"}', b'[{"id": 1}]'])
+def test_a_server_whose_answer_does_not_fit_is_not_called_another_one(client, relay, body):
+    between = relay(lambda head, number: answer(200, body))
+    for args in (RUN, ("list",)):
+        code, out, err = client(*args)
+        assert (code, out) == (120, "") and "versions may be too far apart" in last(err)
+    assert between.count("POST") == 0
 
 
 # The connection
@@ -746,6 +755,21 @@ def test_a_busy_server_is_given_more_time(client, relay):
         assert least <= time.monotonic() - began < most + 1
         assert "It is not known whether the build was queued" in last(err)
         assert "said by the relay" in last(err) and between.count("POST") > 3
+
+
+def test_a_submission_that_the_server_had_no_room_for_was_not_queued(client, server, repo):
+    server.free = 0
+    code, out, err = client(*files_run(repo))
+    assert (code, out) == (120, "") and server.store.list() == []
+    assert LOW_DISK in last(err) and last(err).endswith("The build was not queued")
+
+
+def test_no_room_does_not_hide_that_an_earlier_answer_was_lost(client, relay):
+    busy = answer(503, b'{"error": "busy"}', "Retry-After: 1")
+    relay(posts(lambda number: 0 if number == 0 else busy))
+    code, _, err = client(*RUN)
+    assert code == 120 and "busy" in last(err)
+    assert "It is not known whether the build was queued" in last(err)
 
 
 def test_a_submission_that_never_arrived_was_not_queued(client, web, relay):
@@ -1200,6 +1224,12 @@ def test_another_error_is_not_called_a_broken_installation(monkeypatch, capsys):
 
 def test_the_states_that_list_can_filter_by():
     assert list(cli.STATES) == [str(state) for state in State]
+
+
+@pytest.mark.parametrize("name", ["localmason", "lmason"])
+def test_the_version(name):
+    code, out, err = finish(start("--version", env={"TEST_NAME": name}))
+    assert (code, out.split(), err) == (0, [name, version("localmason")], "")
 
 
 @pytest.mark.parametrize("args", [["--help"], ["run", "--help"], ["list", "--help"]])

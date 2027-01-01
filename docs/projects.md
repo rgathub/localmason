@@ -270,9 +270,11 @@ ends in `/`. `**` is refused. Upper and lower case differ. Put patterns in quote
 the `*`.
 
 **Secrets.** The client stops if an untracked file looks like it holds a secret: `.env`, `.env.*`, `*.pem`,
-`*.key`, `*.pfx`, `*.p12`, `*.kdbx`, `id_rsa*`, `id_ed25519*` and `credentials.json`. It goes by the name
-only, and `.env.example`, `.env.sample` and `.env.template` are allowed. Leave the file out with `--exclude`,
-add it to `.gitignore`, or send it with `--allow-secret PATH`. Tracked files are not checked.
+`*.key`, `*.pfx`, `*.p12`, `*.kdbx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `.npmrc`, `.netrc`, `_netrc`,
+`.pypirc`, `.git-credentials` and `credentials.json`. It goes by the name only, and `.env.example`,
+`.env.sample` and `.env.template` are allowed. Leave the file out with `--exclude`, add it to `.gitignore`, or
+send it with `--allow-secret PATH`. Tracked files are not checked: an `.npmrc` that belongs to the
+project is sent once Git tracks it.
 
 With `--github owner/name@ref`, the server fetches the commit itself, so push it first.
 

@@ -106,6 +106,8 @@ def explain(errors: Iterable[dict]) -> str:
 
 
 def unavailable(message: str, retry_after: int = 10) -> HTTPException:
+    """Only for a request that is turned away before anything was done: the client takes a
+    Retry-After to mean that."""
     return HTTPException(503, message, {"Retry-After": str(retry_after)})
 
 

@@ -13,6 +13,7 @@ from localmason.protocol import (
     BuildRequest,
     FilesSource,
     GitHubSource,
+    LogChunk,
     State,
 )
 
@@ -68,6 +69,22 @@ def test_a_bad_source_is_refused(change):
     BuildRequest.model_validate(request(source))
     with pytest.raises(ValidationError, match=next(iter(change))):
         BuildRequest.model_validate(request(source | change))
+
+
+FILES = request({"kind": "files", "tree": "a" * 40, "head": None, "dirty": True})
+
+
+@pytest.mark.parametrize("whole", [GITHUB, FILES])
+def test_what_is_not_known_in_a_request_is_refused(whole):
+    """An older server would run something else than a newer client asked for."""
+    for bad in (whole | {"new": 1}, whole | {"source": whole["source"] | {"new": 1}}):
+        with pytest.raises(ValidationError, match="new\n  Extra inputs are not permitted"):
+            BuildRequest.model_validate(bad)
+
+
+def test_what_is_not_known_in_an_answer_is_ignored():
+    chunk = {"offset": 0, "next_offset": 1, "text": "x", "complete": True}
+    assert LogChunk.model_validate(chunk | {"new": 1}).model_dump() == chunk
 
 
 def test_the_size_of_a_command():

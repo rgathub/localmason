@@ -8,7 +8,7 @@ from enum import StrEnum
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, BaseModel, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 # How the server closes the WebSocket of a build. A connection that is lost has no code of these,
 # but 1006, or 1005 for one that ends without a reason.
@@ -43,14 +43,21 @@ FINAL: frozenset[State] = frozenset(
 )
 
 
-class GitHubSource(BaseModel):
+class _Sent(BaseModel):
+    """Part of a request. What the server does not know in it is refused, as an older server would
+    run something else than a newer client asked for. Answers may have more than a client knows."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class GitHubSource(_Sent):
     kind: Literal["github"]
     # Longer than any that GitHub has.
     repo: str = Field(max_length=200)
     ref: str = Field(max_length=255)
 
 
-class FilesSource(BaseModel):
+class FilesSource(_Sent):
     kind: Literal["files"]
     tree: ObjectId
     head: ObjectId | None
@@ -63,7 +70,7 @@ def _check_size(command: list[str]) -> list[str]:
     return command
 
 
-class BuildRequest(BaseModel):
+class BuildRequest(_Sent):
     request_id: UUID
     project: str
     # Only the first bad argument is reported, as there may be very many.

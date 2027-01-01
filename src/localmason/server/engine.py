@@ -40,6 +40,7 @@ from localmason.server.workspace import (
 from localmason.source import Entry, SourceError, read_zip, unpack
 
 LOW_DISK = "low disk space on the server"
+NO_DOCKER = "waiting for Docker to answer"
 UNKNOWN_DISK = "the server cannot read its free disk space"
 MEASURING = "waiting until the project's package cache is measured"
 CLEARING = "waiting until the project's package cache is cleared, as it is over its limit"
@@ -402,7 +403,9 @@ class Engine:
                     continue
                 waiting += 1
                 reason = no_disk or _waiting_for(waiting)
-                if hold and waiting == 1 and not no_disk:
+                if not (no_disk or self._containers_known):
+                    reason = NO_DOCKER
+                elif hold and waiting == 1 and not no_disk:
                     reason = hold.reason
                 if view.waiting_reason != reason:
                     self._store.update(view.id, waiting_reason=reason)
