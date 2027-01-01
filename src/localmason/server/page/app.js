@@ -2,7 +2,10 @@
 
 import { AWAY, onSignedOut, session, signOut } from "./api.js";
 import { account } from "./account.js";
+import { build } from "./build.js";
+import { builds } from "./builds.js";
 import { closeDialogs, el } from "./dom.js";
+import { newBuild } from "./newbuild.js";
 import { showFirstPassword, showSignIn } from "./signin.js";
 import { userPage, usersPage } from "./users.js";
 
@@ -12,7 +15,7 @@ const HOME = "#/";
 const anybody = () => true;
 const admins = (who) => who.role === "admin";
 const MENU = [
-  ["Builds", HOME, /^#\/(builds\/.*)?$/, anybody],
+  ["Builds", HOME, /^#\/((builds|new)(\/.*)?)?$/, anybody],
   ["Users", "#/users", /^#\/users/, admins],
   ["Account", "#/account", /^#\/account$/, anybody],
 ];
@@ -25,20 +28,36 @@ let stop = null; // ends the view that is shown
 
 // Add a view. Pattern is a regular expression for all of the address from "#" on, and render(main,
 // session, ...parts) fills the empty main at once and gets what the groups of the pattern match,
-// decoded. It may return a function that stops its timers, which is called when the view goes.
+// decoded. It may return a function that stops its timers, which is called when the view goes: also
+// when the sign-in ends. What a view has asked for with call() is not answered after that end, but
+// after a change to another view it is: a view that minds sets a flag in that function.
 // Who is not allowed, which a function of the session tells, gets to the builds instead.
 export function view(pattern, render, allowed = anybody) {
   views.push([pattern, render, allowed]);
 }
 
-// Ask the server again who is signed in, and show the view anew with what they may do now.
+// Ask the server again who is signed in, and show the view anew with what they may do now. Throws
+// as call() does, and does nothing if the sign-in has ended.
 export async function refresh() {
-  enter(await session());
+  const who = await session();
+  if (who) {
+    enter(who);
+  }
 }
 
 function enter(who) {
   current = who;
   draw();
+  focusHeading();
+}
+
+// So that a keyboard and a screen reader go on from there.
+function focusHeading() {
+  if (current && !current.must_change_password) {
+    const heading = main.querySelector("h1");
+    heading.tabIndex = -1;
+    heading.focus();
+  }
 }
 
 function leave() {
@@ -100,29 +119,29 @@ function draw() {
 function askToSignIn(message) {
   current = null;
   leave();
-  showSignIn(main, message, enter);
+  const tell = showSignIn(main, message, enter);
   drawMenu();
   setTitle();
+  return tell;
 }
 
-async function goOut() {
-  let message = "";
-  try {
-    await signOut();
-  } catch {
-    message =
-      "You are signed out in this browser. The server did not confirm it, so the sign-in may " +
-      "still be valid there until its time is over.";
-  }
+function goOut() {
+  const done = signOut();
   // The next one may be somebody else. An address that one was sent back from stays.
   history.replaceState(null, "", HOME);
-  askToSignIn(message);
+  const tell = askToSignIn("");
+  done.catch(() =>
+    tell(
+      "You are signed out in this browser. The server did not confirm it, so the sign-in may " +
+        "still be valid there until its time is over.",
+    ),
+  );
 }
 
-// Placeholders, until these views are made.
-const only = (title) => (place) => place.replaceChildren(el("h1", null, title));
-view(/^#\/$/, only("Builds"));
-view(/^#\/builds\/(\d{1,18})$/, (place, _, id) => only(`Build ${id}`)(place));
+view(/^#\/$/, builds);
+view(/^#\/builds\/(\d{1,18})$/, build);
+view(/^#\/new$/, newBuild);
+view(/^#\/new\/(\d{1,18})$/, newBuild); // filled as this build
 view(/^#\/users$/, (place) => usersPage(place, { refresh }), admins);
 view(
   /^#\/users\/([^/]+)$/,
@@ -138,22 +157,23 @@ view(/^#\/account$/, (place, who) =>
   }),
 );
 
-onSignedOut(() => askToSignIn("You were signed out."));
+onSignedOut(askToSignIn);
 
 // The forms in place of a view stay as they are, and the address counts after them.
 addEventListener("hashchange", () => {
   if (current && !current.must_change_password) {
     draw();
-    const heading = main.querySelector("h1");
-    heading.tabIndex = -1;
-    heading.focus(); // so that a keyboard and a screen reader go on from there
+    focusHeading();
   }
 });
 
 async function start() {
   for (;;) {
+    let pause = RETRY;
     try {
-      return await refresh();
+      current = await session();
+      draw();
+      return;
     } catch (error) {
       if (error.status === 401) {
         return; // the sign-in form is there already
@@ -161,12 +181,15 @@ async function start() {
       if (error.status === undefined) {
         throw error; // a mistake of the page, for the console
       }
-      const message = `${error.status === 0 ? AWAY : error.message} Trying again…`;
+      if (error.retryAfter) {
+        pause = error.retryAfter * 1000;
+      }
+      const message = `${error.status === 0 ? AWAY : `${error.message}.`} Trying again…`;
       if (main.textContent !== message) { // else a screen reader would repeat it
         main.replaceChildren(el("p", { role: "alert" }, message));
       }
     }
-    await new Promise((done) => setTimeout(done, RETRY));
+    await new Promise((done) => setTimeout(done, pause));
   }
 }
 

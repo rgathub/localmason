@@ -1,8 +1,8 @@
 // The pages for admins: all accounts, and one of them.
 //
-// An answer may come when its view has gone, and maybe another person has signed in. Each view is
-// drawn anew for that, so its heading is then no longer in the page. So look at that after each
-// answer, before anything shows or is sent.
+// An answer may come when the same person has gone to another view: its heading is then no longer in
+// the page. So look at that after each answer, before anything shows or is sent. After the sign-in
+// has ended, call() sees to that.
 
 import { ApiError, call, session } from "./api.js";
 import {
@@ -495,17 +495,13 @@ function giveButton(key, done, { heading, owner, send }) {
       say("There is no other account.");
       return;
     }
-    const id = newId();
-    const receiver = el(
-      "select",
-      { id },
-      others.map((user) =>
-        el("option", { value: user.name }, user.name, user.disabled && " (disabled)"),
-      ),
-    );
+    const receiver = field("Account", null, {
+      tag: "select",
+      choices: others.map(({ name, disabled }) => [name, disabled ? `${name} (disabled)` : name]),
+    });
 
     async function submit() {
-      const to = receiver.value;
+      const to = receiver.input.value;
       let message = `The key ${key.name} is ${to}'s now.`;
       try {
         await send("POST", `${pathOf(owner)}/keys/${key.id}/give`, { to });
@@ -515,7 +511,7 @@ function giveButton(key, done, { heading, owner, send }) {
         }
         message = unsure(error, "The key may have been given all the same.").message;
       }
-      if (receiver.isConnected) { // else its dialog is closed, and another may be open
+      if (receiver.input.isConnected) { // else its dialog is closed, and another may be open
         closeDialogs();
       }
       await done(message);
@@ -529,11 +525,7 @@ function giveButton(key, done, { heading, owner, send }) {
         "The builds that were sent with it go along. Queued ones are cancelled if the other " +
           "account may not use their project.",
       ),
-      form(
-        [el("div", { className: "field" }, el("label", { htmlFor: id }, "Account"), receiver)],
-        "Give the key",
-        submit,
-      ),
+      form([receiver], "Give the key", submit),
     );
   }
 

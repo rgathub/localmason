@@ -1,5 +1,6 @@
 #!/bin/sh
-# check_image.sh IMAGE: does a built server image start, refuse strangers, let an admin sign in, and run a real build?
+# check_image.sh IMAGE: does a built server image start, refuse strangers, serve its page,
+# let an admin sign in, and run a real build?
 # It needs Docker, and a folder that Docker sees at the same path (CHECK_DATA, or a new temporary one).
 set -eu
 image=$1
@@ -48,6 +49,21 @@ key=wrong
 code=0; client list >/dev/null 2>&1 || code=$?
 [ "$code" = 123 ] || { echo "a wrong key gave code $code"; exit 1; }
 key=$(docker exec "$name" localmason-admin key create check --user admin 2>/dev/null | grep -oE 'lm_[A-Za-z0-9_-]+' | head -n 1)
+# Without a key, each file of the page as it is in the package. With the key, the queue.
+docker exec -e CHECK_KEY="$key" "$name" python -c '
+import json, os, urllib.request as u
+from localmason.server.pages import FILES, FOLDER
+server = "http://127.0.0.1:8090"
+for path, (name, kind) in FILES.items():
+    with u.urlopen(server + path, timeout=10) as answer:
+        assert answer.read() == (FOLDER / name).read_bytes(), path
+        assert answer.headers["Content-Type"] == kind, path
+        assert "Content-Security-Policy" in answer.headers, path
+assert {name for name, _ in FILES.values()} == {file.name for file in FOLDER.iterdir()}
+key = {"Authorization": "Bearer " + os.environ["CHECK_KEY"]}
+queue = json.load(u.urlopen(u.Request(server + "/api/v1/queue", headers=key), timeout=10))
+assert (queue["paused"], queue["running"], queue["queued"], queue["server"]) == (False, [], [], None), queue
+' || { docker logs "$name"; echo "the page or the queue is not served"; exit 1; }
 # With the default password. This also shows that hashing one works in this image within its memory.
 docker exec "$name" python -c '
 import json, sys, urllib.request as u

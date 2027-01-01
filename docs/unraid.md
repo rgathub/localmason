@@ -207,33 +207,41 @@ The second command should print `{"status":"ok"}`. `docker ps` shows `healthy` a
 Each person has an account, and each PC or session has a key of its owner's account. A new server starts with
 one account, the admin `admin` with the password `localmason`. Everybody knows that password, so it is good only
 for choosing another one at the first sign-in. **Until that is done, anybody on your network can do it before you
-and take the server over.** The web page for signing in does not exist yet, so replace the password now with the
-first command. The second makes a key for your PC:
+and take the server over.** So do this now, in a browser on your PC:
+
+1. Open `http://SERVER:8090`, with the server's name or IP address on your network in place of `SERVER`.
+2. Sign in as `admin` with the password `localmason`. If the page says that the name or the password is wrong, although
+   you typed it right and nobody of yours has changed it, somebody was there before you. Do not reset the password:
+   stop and remove the container, empty the folder `data`, and go on from step 7.
+3. Choose a password of at least 12 characters. The page is [not encrypted](#the-page), so take one that you use
+   nowhere else.
+4. Make sure that nobody was there before you, as a new password does not remove what somebody else has made. A new
+   server has only the account `admin` under **Users**, and no key. If there is anything else, somebody took the
+   server over: do the same as in item 2.
+5. Under **Account**, make a key for your PC and copy it. It is shown only this once. Keep it for step 9.
+
+The server keeps no more than a hash of passwords and keys. As long as the default password works, it writes a
+warning to its log at each start.
+
+**Without a browser,** or if the server [refuses the sign-in](#who-can-sign-in), as with Docker Desktop, run these on
+the server instead:
 
 ```text
 docker exec localmason localmason-admin user reset admin
+docker exec localmason localmason-admin user list
+docker exec localmason localmason-admin key list
 docker exec localmason localmason-admin key create my-pc --user admin
 ```
 
-The first command prints a new password, which you also have to change when you first sign in, and the second a
-key. Each is shown only this once. The server keeps no more than a hash of them. Keep the key for step 9. If you
-lose the password, run `user reset` again. As long as the default password works, the server writes a warning to
-its log at each start.
+The first prints a new password, which you have to change when you first sign in. The next two show the accounts and
+keys to check, and the last prints your key. **If you lose the password** later, run the first one again.
 
-Then make sure that nobody was there before you. A new password does not remove what somebody else has made:
-
-```text
-docker exec localmason localmason-admin user list
-docker exec localmason localmason-admin key list
-```
-
-A new server shows only the account `admin` and your own key. If there is anything else, somebody took the server
-over: stop and remove the container, empty the folder `data`, and go on from step 7.
+What the words mean:
 
 - A **user** may send builds to the projects that you allow, and sees, follows and cancels only their own
   builds.
-- An **admin** may use all projects. Signed in, which for now works only over the server's API, an admin also
-  sees and cancels the builds of everybody, and manages accounts and keys.
+- An **admin** may use all projects. Signed in on the page, an admin also sees and cancels the builds of
+  everybody, and manages the queue, accounts and keys.
 - A **key** always has the rights of a user, also an admin's key. So it sees only the builds of its owner.
 
 What you do with `localmason-admin` on the server is not written to the server's log.
@@ -241,7 +249,8 @@ What you do with `localmason-admin` on the server is not written to the server's
 ## 9. Connect your PC
 
 On your PC, set `LOCALMASON_KEY` to the key and `LOCALMASON_URL` to the server's name or IP address on your
-network with port 8090, such as `http://server:8090`. On Windows, in PowerShell:
+network with port 8090, such as `http://server:8090`. The page showed the lines for that together with the key. On
+Windows, in PowerShell, you can also type:
 
 ```text
 setx LOCALMASON_URL http://server:8090
@@ -255,20 +264,104 @@ Open a new window after that. Then `localmason list` should say that there are n
 and passwords travel unencrypted. Do not forward port 8090 in your router, and do not put it behind a public
 proxy or tunnel. To use another port, change the first number: `-p 8095:8090`, and then `http://server:8095`.
 
+## The page
+
+Open the server's address in a browser, such as `http://server:8090`. It also works on a phone. What is where:
+
+- **Builds** shows what runs, what waits and the recent builds. Open a build for its command, its result and its
+  log, which follows the output. "Cancel" stops a build, after a question, and "Download whole log" saves its log as a
+  file. "Start again", for a finished build from GitHub, fills in the form for a new one.
+- **New build**, among the builds, starts a command on a branch, tag or commit of the project's GitHub repository.
+  "Has it passed?" asks the same as `localmason check`. Files from your PC can only be sent with `localmason run`: for a
+  project without a GitHub repository, the form shows the command to copy.
+- **Account** has your keys and your password.
+- **Users**, only for admins, has the accounts with their roles, projects and keys.
+
+Admins also see how much of the server is in use, and can do two things with the queue. "Move to front" lets a
+waiting build start before all others. "Pause queue" lets running builds finish and starts no others until an admin
+presses "Resume queue", also after a restart of the server. New builds can still be sent, and say
+that `the queue is paused`.
+
+A sign-in lasts until you close the tab, and 12 hours at most. With "Remember on this device" it lasts 30 days. Use
+that only on a device of your own, and sign out when you no longer need it.
+
+**The page is not encrypted.** Whoever can read the traffic in your network can read names, passwords and keys.
+Take a password that you use nowhere else.
+
+### HTTPS with a proxy
+
+You do not need this to use the page. It is for you if others use your network whom you do not trust with your
+password. A proxy in front of the page then encrypts it. This example uses [Caddy](https://caddyserver.com/) on
+the same machine, with a certificate that it makes itself. Make a folder for it and write its configuration:
+
+```text
+mkdir -p /mnt/cache/appdata/localmason/caddy
+nano /mnt/cache/appdata/localmason/caddy/Caddyfile
+```
+
+The file has these lines. In place of `SERVER`, put the name that you type in the browser for the server, such as
+`tower` or `tower.local`. An IP address does not work here:
+
+```text
+SERVER {
+	tls internal
+	reverse_proxy localmason:8090
+}
+```
+
+Give the proxy and the server a network of their own, and start the proxy:
+
+```text
+docker network create localmason-web
+docker network connect localmason-web localmason
+docker run -d --name localmason-https --restart unless-stopped \
+  --network localmason-web -p 8443:443 \
+  -v /mnt/cache/appdata/localmason/caddy/Caddyfile:/etc/caddy/Caddyfile:ro \
+  -v /mnt/cache/appdata/localmason/caddy/data:/data \
+  caddy:2
+```
+
+The page is now also at `https://SERVER:8443`, with the same name. Your browser warns until the PC trusts the proxy's
+certificate. On Windows, in PowerShell:
+
+```text
+scp root@server:/mnt/cache/appdata/localmason/caddy/data/caddy/pki/authorities/local/root.crt .
+certutil -user -addstore Root root.crt
+```
+
+- On a phone, install the same file `root.crt` as a CA certificate in the settings, or the warning stays. An
+  iPhone also needs full trust switched on for it, under Settings, General, About, Certificate Trust Settings.
+- From then on, the device trusts whatever is signed with the key in `caddy/data`, for any website. So let nobody read
+  that folder.
+- Run `docker network connect localmason-web localmason` again each time that you make the server's container anew,
+  as in an upgrade. On Unraid, also set "Preserve user defined networks", as
+  [step 4](#4-make-a-network-for-builds) says.
+- **Keep `http://server:8090` in `LOCALMASON_URL`,** also if the page shows the other address with a new key. The
+  client does not accept a certificate that the proxy made itself, so keys and files of the client stay
+  unencrypted. It accepts one from a public authority, for a domain of your own.
+- **All sign-ins through the proxy come from one address, that of the proxy.** So the wrong passwords of one person
+  also make the others wait who sign in with the same name. The server also checks only 3 passwords at a time from one
+  address, so somebody who keeps trying can hold up all sign-ins through the proxy. Builds can reach the proxy too
+  and try passwords there, which the server otherwise [refuses](#who-can-sign-in). So choose long passwords.
+- The proxy must not be reachable from the internet either.
+
 ## Users and keys
 
-To let somebody else use the server, make an account and a key for them:
+To let somebody else use the server, make an account for them under **Users** on the page, and choose the projects that
+they may send builds to. The page shows a password for their first sign-in, only this once. Give them that and the
+server's address. They sign in, choose their own password, make a key under **Account**, and follow step 9. A build can
+read everything that its project gives it, such as the code and the package cache, so allow only what they may see.
+
+The same can be done with commands on the server. These make an account and a key:
 
 ```text
 docker exec localmason localmason-admin user create their-name --project example
 docker exec localmason localmason-admin key create their-pc --user their-name
 ```
 
-Give them the key, and they follow step 9. After `--project` come the projects from your configuration that
-they may send builds to, one or more. The name of the account comes before it. A build can read everything
-that its project gives it, such as the code and the package cache, so allow only what they may see.
+After `--project` come the projects from your configuration, one or more. The name of the account comes before it.
 
-The other commands:
+The other commands, all of which the page can do as well:
 
 ```text
 docker exec localmason localmason-admin user list
@@ -281,6 +374,8 @@ docker exec localmason localmason-admin key list
 docker exec localmason localmason-admin key revoke their-pc --user their-name
 docker exec localmason localmason-admin key give their-pc --user other-name --from their-name
 ```
+
+What they do, also on the page:
 
 - `user projects` sets the whole list, so name every project that they may use. With no project, it takes all
   away. Queued builds of a project that you take away are cancelled, and its old builds are hidden from them
@@ -298,13 +393,11 @@ docker exec localmason localmason-admin key give their-pc --user other-name --fr
   cancelled. `--from` is needed only if several people have a key of that name.
 
 A name of an account or a key is up to 64 letters, digits, `.`, `_` and `-`, and begins with a letter or a
-digit. Capitals make no difference in
-the name of an account. Each account can have up to 50 keys.
+digit. Capitals make no difference in the name of an account. Each account can have up to 50 keys.
 
 ### Who can sign in
 
-Signing in with a name and a password is only possible over the server's API for now. Keys are not affected by
-anything here.
+This is about signing in on the page with a name and a password. Keys are not affected by anything here.
 
 Nobody can sign in from the network of builds, so that a build cannot try passwords. A build that goes through
 this machine looks to the server like the gateway of the server's own network, so a sign-in from there is
@@ -317,8 +410,8 @@ passwords, and that all PCs that look like the gateway share the waits after wro
 default password of `admin` first.
 
 After 5 wrong passwords for one name from one address, the next tries from there have to wait, up to 1 minute
-each. Behind a proxy for HTTPS the server sees only the proxy's address, so it cannot tell builds from PCs.
-It then cannot refuse builds, so they can try passwords, and they share these waits with your PCs.
+each. Behind [a proxy for HTTPS](#https-with-a-proxy) the server sees only the proxy's address, so it cannot tell
+builds from PCs. It then cannot refuse builds, so they can try passwords, and they share these waits with your PCs.
 
 ## Change the configuration
 
@@ -375,7 +468,12 @@ try again, delete the folder `copying` if it is there. If you upgrade again afte
 
 After `DONE`, run the command of step 7 with the new version. With Docker Compose, first put the new name into the
 line `image:` of `docker-compose.yml` in the new `source` folder, each time that you upgrade. Keys, builds and logs
-are in `data` and stay. Builds that run go on meanwhile.
+are in `data` and stay. Builds that run go on meanwhile. If you have [a proxy for HTTPS](#https-with-a-proxy), connect
+its network again.
+
+**A new version can change the database when it first starts,** as this one does for the page and the queue. An older
+server then does not start, and its log says `it was made by a newer version of LocalMason`. So the only way back is
+the copy in `before-0.2.0`: see [Go back](#go-back).
 
 Update the client on each PC as well, in the same copy of the repository:
 
@@ -389,20 +487,21 @@ names it.
 
 ### From a server without accounts
 
-The new version has accounts, and changes the database when it first starts. **An older server must not open
-the changed database.** To return to the old version, follow [Go back](#go-back), which puts your copy from
-before the upgrade in place.
+**A server without accounts must not open the changed database.** It is too old to notice the change and to refuse. To
+return to it, follow [Go back](#go-back), which puts your copy from before the upgrade in place.
 
 Do these once the new version runs:
 
 - Your keys go on working, and nothing has to change on your PCs. At its first start, the new version makes the
   account `admin`, which gets all keys and builds. From then on, a key sees only its owner's builds.
-- Replace the default password of that account at once, with the first command of
-  [step 8](#8-secure-the-admin-and-create-a-key), `user reset`. Skip the second, as you have keys. Then look at
-  `user list` and `key list`, as it says there. If there is an account other than `admin`, or a key that you do not
-  know, somebody was there before you: [go back](#go-back), and upgrade again.
-- If some keys are used by other people, make an account for each person and give it their keys. Name after
-  `--project` every project that they send builds to. Until you have done this, their key counts as yours.
+- Replace the default password of that account at once. **Do not empty the folder `data`, whatever item 2 says:** it
+  has your builds and keys. Follow only items 1 to 3 of [step 8](#8-secure-the-admin-and-create-a-key), or use
+  `user reset` if the server refuses the sign-in from there. Then look at the accounts and at the keys of
+  `admin`. If the default password is wrong, or there is another account or a key that you do not know, somebody was
+  there before you. [Go back](#go-back) then, and upgrade again.
+- If some keys are used by other people, make an account for each person and give it their keys, under **Users** or
+  with these commands. Allow every project that they send builds to. Until you have done this, their key counts as
+  yours.
 
   ```text
   docker exec localmason localmason-admin user create their-name --project example
@@ -413,6 +512,8 @@ Do these once the new version runs:
   network](#change-a-network-that-you-already-have) when no build runs.
 
 ### Go back
+
+An older server cannot use the database of a newer one, so going back needs the copy from before the upgrade.
 
 This puts the whole of `data` and `config` aside as `after-0.2.0`, and a copy of `before-0.2.0` in their place.
 So no old database file ever gets beside a newer one, which could damage the database. Wait until no build
@@ -508,7 +609,9 @@ memory = "4g"
 
 In the run command, change the name to `--name localmason-dev`, the port to `-p 8091:8090`, and the folders to
 those in `/mnt/cache/appdata/localmason-dev`. It has its own accounts and keys, and starts with the default password
-too: do step 8 for it as well, with `docker exec localmason-dev` in place of `docker exec localmason`.
+too: do step 8 for it as well, at `http://SERVER:8091`, or with `docker exec localmason-dev` in place of
+`docker exec localmason`. Where step 8 says to remove the container and empty the folder `data`, that means
+`localmason-dev` and `/mnt/cache/appdata/localmason-dev/data`, and never those of the real server.
 
 The instance name is part of the name and labels of its build containers, such as
 `localmason-build-7-1-dev`, so neither server touches the builds of the other. Never run two servers with the
@@ -526,7 +629,10 @@ The second command lists containers of builds that are still there. Names that e
 to another server. Remove yours with `docker rm -f NAME`. Then remove the images with
 `docker image rm localmason:0.1.0`, and the same for other versions and for those of your projects.
 
-If you made a network for builds, remove it with `docker network rm localmason`.
+If you made a network for builds, remove it with `docker network rm localmason`. If you made a proxy for HTTPS, remove
+it with `docker rm -f localmason-https`, and then its network with `docker network rm localmason-web`.
+Also delete its certificate from each device that trusts it. On Windows, run `certmgr.msc` and look under "Trusted Root
+Certification Authorities" for a name that begins with `Caddy Local Authority`.
 
 Last, delete the folder `/mnt/cache/appdata/localmason` with your configuration, token, accounts, keys, builds
 and logs. This cannot be undone. Delete the token on GitHub as well.

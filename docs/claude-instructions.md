@@ -27,6 +27,8 @@ localmason check HEAD --project example -- python -m pytest
 - A build can wait in a queue and then take longer than your own time limit for a command, so start `run`
   in the background. If the client is stopped, the build goes on: follow it with `watch`, and do not send
   it again.
+- If it waits because `the queue is paused`, a person has paused the queue on purpose. Keep waiting, or ask the user.
+  Do not send the build again: it keeps its place and starts once the queue goes on.
 - The command after `--` runs without a shell. For shell features use `-- sh -c "..."`.
 - Git Bash on Windows rewrites arguments that begin with `/`, such as `/work/venv/bin/python`. Put
   `MSYS_NO_PATHCONV=1` before the command to prevent that.

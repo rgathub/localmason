@@ -5,14 +5,15 @@ import re
 import pytest
 from conftest import SESSION
 from playwright.sync_api import expect
+from test_page_signin import NEW, ask, heading, sign_in
 
 from localmason.protocol import State
 from localmason.server.accounts import Role
 
 pytestmark = pytest.mark.browser
 
+API = "/api/v1"
 ONE_TIME = "One-time password"
-NEW = "correct horse battery"
 LAST = "admin is the last enabled admin, and has to stay one"
 
 
@@ -20,21 +21,6 @@ LAST = "admin is the last enabled admin, and has to stay one"
 def second_admin(site):
     """So that `admin` is not the last one."""
     site.store.accounts.create_user("boss", Role.ADMIN)
-
-
-def heading(page, text):
-    return page.get_by_role("heading", name=text, exact=True)
-
-
-def sign_in(page, name, password):
-    page.get_by_label("Name", exact=True).fill(name)
-    page.get_by_label("Password").fill(password)
-    page.get_by_role("button", name="Sign in").click()
-
-
-def ask(page):
-    """Any request of the page, as its views make them."""
-    page.evaluate("import('/page/api.js').then(api => api.call('GET', '/session')).catch(() => 0)")
 
 
 def queued(site, user, project="example"):
@@ -104,7 +90,7 @@ def test_the_list_of_accounts(site, signed_in):
         [
             ["Name", "Role", "Projects", "Keys", "State"],
             ["admin", "admin", "all projects", "1", "active"],
-            ["anna", "user", "example", "0", "active"],
+            ["anna", "user", "example, local", "0", "active"],
             ["bob", "user", "none", "0", "disabled"],
             ["carl", "user", "example, other", "0", "has a one-time password"],
         ]
@@ -160,7 +146,7 @@ def test_change_role_and_projects(site, signed_in, second_admin):
     other.check()
     press(page, "Save")
     message(page, "anna is changed.")
-    assert account(site, "anna").projects == ("example", "other")
+    assert account(site, "anna").projects == ("example", "local", "other")
 
     page.get_by_label("Admin", exact=True).check()
     expect(page.get_by_text("all projects", exact=True)).to_be_visible()
@@ -179,7 +165,7 @@ def test_change_role_and_projects(site, signed_in, second_admin):
     answer(page, ["Make anna a user?", "queued builds"], "Make them a user")
     expect(page.locator("main p").filter(has_text="made on")).to_contain_text("User")
     anna = account(site, "anna")
-    assert (anna.role, anna.projects) == (Role.USER, ("example",))
+    assert (anna.role, anna.projects) == (Role.USER, ("example", "local"))
 
 
 def test_nothing_to_save(signed_in):
@@ -197,23 +183,23 @@ def test_taking_a_project_away(site, signed_in):
     page.get_by_label("example", exact=True).uncheck()
     press(page, "Save")
     answer(page, ["example", "anna", "queued builds", "cancelled"], "No")
-    assert account(site, "anna").projects == ("example",)
+    assert account(site, "anna").projects == ("example", "local")
     press(page, "Save")
     answer(page, ["example"], "Take it away")
     message(page, "anna is changed.")
-    assert account(site, "anna").projects == ()
+    assert account(site, "anna").projects == ("local",)
     assert site.server.result(build)[0] == State.CANCELLED
 
 
 def test_a_project_that_is_no_longer_configured(site, signed_in):
-    site.store.accounts.change_user("anna", projects=["example", "gone"])
+    site.store.accounts.change_user("anna", projects=["example", "local", "gone"])
     page = signed_in("admin", "#/users/anna")
     expect(page.get_by_text("no longer in the configuration: gone")).to_be_visible()
     page.get_by_label("other", exact=True).check()
     press(page, "Save")
     message(page, "anna is changed.")
     expect(page.get_by_text("no longer in the configuration")).to_be_hidden()
-    assert account(site, "anna").projects == ("example", "other")
+    assert account(site, "anna").projects == ("example", "local", "other")
 
 
 def test_reset_a_password(site, signed_in, new_page, watch):
@@ -230,6 +216,7 @@ def test_reset_a_password(site, signed_in, new_page, watch):
     password = one_time_password(page)
     expect(page.locator("main p").filter(has_text="made on")).to_contain_text("one-time password")
     watch.expect(401, SESSION)
+    watch.expect(401, API + "/queue")  # which the list of builds asks for by itself
     ask(theirs)
     expect(theirs.get_by_text("You were signed out.")).to_be_visible()
     choose_password(theirs, "anna", password)
@@ -333,7 +320,7 @@ def test_an_account_that_changed_meanwhile(site, signed_in):
     press(page, "Save")
     expect(page.get_by_text("all projects", exact=True)).to_be_visible()
     anna = account(site, "anna")
-    assert (anna.role, anna.projects) == (Role.ADMIN, ("example", "other"))
+    assert (anna.role, anna.projects) == (Role.ADMIN, ("example", "local", "other"))
 
     accounts.change_user("anna", role=Role.USER)
     page.reload()
@@ -393,49 +380,6 @@ def test_reset_ones_own_password(signed_in, watch):
     choose_password(page, "admin", password, then="admin")  # where they were
 
 
-class Hold:
-    """Lets the server answer a request, and keeps the answer until it is let go."""
-
-    def __init__(self, page, method, path):
-        self.held = []
-        self.page = page
-        self.method = method
-        page.route(f"**/api/v1{path}", self._hold)
-
-    def _hold(self, route):
-        if route.request.method != self.method or self.held:
-            route.fallback()
-        else:
-            self.held.append((route, route.fetch()))
-
-    def wait(self):
-        for _ in range(1000):
-            if self.held:
-                return
-            self.page.wait_for_timeout(10)  # lets Playwright call _hold
-        raise AssertionError("the request did not come")
-
-    def let_go(self):
-        [(route, response)] = self.held
-        with self.page.expect_event("requestfinished"):
-            route.fulfill(response=response)
-        # Two turns of the page's loop, in which it would show what it got.
-        self.page.evaluate("new Promise(done => setTimeout(() => setTimeout(done)))")
-
-
-def lose(page, method, path):
-    """The server does what is asked, and its answer is lost."""
-
-    def handle(route):
-        if route.request.method == method:
-            route.fetch()
-            route.fulfill(status=200, body="{")
-        else:
-            route.fallback()
-
-    page.route(f"**/api/v1{path}", handle)
-
-
 SECRETS = [  # where one is made, its request, and how to ask for it
     ("#/users/anna", "/users/anna/keys", lambda page: make_key(page)),
     ("#/users/anna", "/users/anna/reset", lambda page: start_reset(page)),
@@ -460,11 +404,11 @@ def make_bob(page):
 
 @pytest.mark.parametrize(("at", "path", "start"), SECRETS)
 @pytest.mark.parametrize("other", [False, True], ids=["another view", "another person"])
-def test_a_late_secret_does_not_show(site, signed_in, at, path, start, other):
+def test_a_late_secret_does_not_show(site, signed_in, hold, at, path, start, other):
     page = signed_in("admin", at)
-    hold = Hold(page, "POST", path)
+    held = hold(page, API + path)
     start(page)
-    hold.wait()
+    held.wait()
     page.get_by_role("link", name="Account").click()
     expect(heading(page, "Account")).to_be_visible()
     title = "Account"
@@ -474,33 +418,35 @@ def test_a_late_secret_does_not_show(site, signed_in, at, path, start, other):
         sign_in(page, "carl", NEW)
         title = "Choose a password"
     expect(heading(page, title)).to_be_visible()
-    hold.let_go()
+    held.release()
     expect(heading(page, title)).to_be_visible()
     expect(page.locator("dialog")).to_have_count(0)
     expect(page.get_by_role("status")).to_be_empty()
 
 
-def test_a_change_is_not_sent_in_the_name_of_another(site, signed_in):
+def test_a_change_is_not_sent_in_the_name_of_another(site, signed_in, hold):
     """Saving projects asks for the account first, and meanwhile the view goes."""
     page = signed_in("admin", "#/users/anna")
     page.get_by_label("other", exact=True).check()
-    hold = Hold(page, "GET", "/users")
+    held = hold(page, API + "/users", "GET")
     sent = []
     page.on("request", lambda request: sent.append(request.method))
     press(page, "Save")
-    hold.wait()
+    held.wait()
     page.get_by_role("link", name="Account").click()
     expect(heading(page, "Account")).to_be_visible()
-    hold.let_go()
+    held.release()
     assert "PATCH" not in sent
-    assert account(site, "anna").projects == ("example",)
+    assert account(site, "anna").projects == ("example", "local")
 
 
 @pytest.mark.parametrize(("at", "path", "start"), SECRETS)
-def test_a_lost_answer(signed_in, at, path, start):
+def test_a_lost_answer(signed_in, watch, hold, at, path, start):
     page = signed_in("admin", at)
-    lose(page, "POST", path)
+    watch.expect(0, API + path)
+    held = hold(page, API + path)
     start(page)
+    held.lose()
     expect(page.get_by_role("alert").filter(has_text="all the same")).to_be_visible()
     expect(page.locator("dialog")).to_have_count(0)
     if path.endswith("reset"):
@@ -510,11 +456,13 @@ def test_a_lost_answer(signed_in, at, path, start):
     expect(shown).to_be_visible()
 
 
-def test_a_lost_answer_to_a_change(signed_in):
+def test_a_lost_answer_to_a_change(signed_in, watch, hold):
     page = signed_in("admin", "#/users/anna")
-    lose(page, "PATCH", "/users/anna")
+    watch.expect(0, API + "/users/anna")
+    held = hold(page, API + "/users/anna", "PATCH")
     page.get_by_label("other", exact=True).check()
     press(page, "Save")
+    held.lose()
     expect(page.get_by_role("alert").filter(has_text="may have been made")).to_be_visible()
     expect(page.get_by_label("other", exact=True)).to_be_checked()
     press(page, "Save")
@@ -522,17 +470,17 @@ def test_a_lost_answer_to_a_change(signed_in):
 
 
 @pytest.mark.parametrize("at", ["#/users", "#/users/anna"])
-def test_an_older_list_does_not_replace_a_newer_one(signed_in, at):
+def test_an_older_list_does_not_replace_a_newer_one(signed_in, hold, at):
     page = signed_in("admin")
     expect(heading(page, "Builds")).to_be_visible()
-    hold = Hold(page, "GET", "/users" if at == "#/users" else "/users/anna/keys")
+    held = hold(page, API + ("/users" if at == "#/users" else "/users/anna/keys"), "GET")
     page.evaluate("address => { location.hash = address }", at)
-    hold.wait()
+    held.wait()
     make_bob(page) if at == "#/users" else make_key(page)
     row = page.get_by_role("row").filter(has_text="bob" if at == "#/users" else "late")
     press(page, "Close")
     expect(row).to_be_visible()
-    hold.let_go()
+    held.release()
     expect(row).to_be_visible()
 
 

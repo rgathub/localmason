@@ -1,20 +1,28 @@
 """The page in a real browser, against a real server.
 
 The browser is Playwright's Chromium, or an installed one that LOCALMASON_TEST_BROWSER names, such
-as msedge. Nothing is imported from Playwright before a test needs it, so that the other tests
-also run where it is missing.
+as msedge. Without Playwright itself these tests are not collected, and all others still are.
+
+A file here must not have the name of one in the folder above, as pytest imports both by it.
 """
 
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
+from importlib.util import find_spec
 from types import SimpleNamespace
 
 import pytest
-from test_app import serve
-from test_engine import Server
+import uvicorn
+from test_app import make_app, serve
+from test_engine import Server, files_request, github_request, until
 
 from localmason.server import passwords, workspace
 from localmason.server.accounts import Role
+from localmason.server.app import listen, web_config
+
+if find_spec("playwright") is None:
+    collect_ignore_glob = ["*"]
 
 PASSWORDS = {"admin": "a password of admin", "anna": "a password of anna"}
 TOKEN = "localmason-token"  # where the page keeps its sign-in
@@ -53,7 +61,9 @@ def start_site(tmp_path, monkeypatch):
     data.mkdir()
     server = Server(data)
     server.project("other")
+    server.project("local", github=None)
     serving = []
+    restarted = []  # of (web server, thread)
     # Playwright runs an event loop in this thread, and a thread can have only one.
     with ThreadPoolExecutor(1) as thread:
 
@@ -62,17 +72,36 @@ def start_site(tmp_path, monkeypatch):
             prepare(server.store.accounts)
             serving.append(serve(server))
             web = serving[0].__enter__()
+
+            def stop():
+                """The page's server is away, and the builds go on."""
+                serving.pop().__exit__(None, None, None)
+
+            def start_again():
+                """On the same port."""
+                again = uvicorn.Server(web_config(make_app(server)))
+                sockets = [listen("127.0.0.1", web.port)]
+                running = threading.Thread(target=again.run, args=(sockets,))
+                running.start()
+                restarted.append((again, running))
+                until(lambda: again.started)
+
             return SimpleNamespace(
                 url=f"http://127.0.0.1:{web.port}",
                 server=server,
                 store=server.store,
                 engine=server.engine,
                 runner=server.runner,
+                stop=stop,
+                start_again=start_again,
             )
 
         yield start
         for each in serving:
             each.__exit__(None, None, None)
+        for again, running in restarted:
+            again.should_exit = True
+            running.join()
         thread.submit(server.close).result()
     for build_id in server.runner.labelled():  # ends the threads that were given up
         server.runner.remove(build_id)
@@ -80,16 +109,116 @@ def start_site(tmp_path, monkeypatch):
 
 @pytest.fixture
 def site(start_site):
-    """A server with the admin `admin`, and `anna`, who may use one of its two projects."""
+    """A server with the admin `admin`, and `anna`, who may use two of its three projects. The
+    project `local` has no GitHub repository."""
 
     def prepare(accounts):
         accounts.create_user("admin", Role.ADMIN)
-        accounts.create_user("anna", Role.USER, ["example"])
+        accounts.create_user("anna", Role.USER, ["example", "local"])
         for name, password in PASSWORDS.items():
             row = accounts._user(name)
             accounts._set_password(row["id"], passwords.hash_password(password), must_change=False)
 
     return start_site(prepare)
+
+
+class Builds:
+    """Sends builds as the client does, and says what becomes of them."""
+
+    def __init__(self, site):
+        self._site = site
+        self._keys = {}
+
+    def start(self, user="anna", *, github=False, project="example", command=("test",), **script):
+        """Queue a build and return its number. It runs until end(), or with block=False until it
+        has given its output. Two fit beside each other."""
+        accounts, server = self._site.store.accounts, self._site.server
+        if user not in self._keys:
+            self._keys[user] = accounts.create_key(f"{user}-pc", user)
+        caller = accounts.identify(self._keys[user])
+        last = self._site.store.db.rows("SELECT MAX(id) AS id FROM builds")[0]["id"] or 0
+        self._site.runner.script(last + 1, 1, **{"block": True, **script})
+        if github:
+            request = github_request(project=project)
+            request = request.model_copy(update={"command": list(command)})
+        else:
+            request = files_request(project=project, command=command)
+        view, _ = self._site.engine.submit(request, caller, None if github else server.zip())
+        assert view.id == last + 1
+        return view.id
+
+    def until_started(self, build_id):
+        self._site.server.until_started(build_id)
+
+    def end(self, build_id):
+        self.until_started(build_id)
+        self._site.runner.release(build_id, 1)
+        return self._site.server.finished(build_id)
+
+    def finished(self, user="anna", **options):
+        build_id = self.start(user, **{"block": False, **options})
+        self._site.server.finished(build_id)
+        return build_id
+
+    def set(self, build_id, **fields):
+        """Change what is stored of it, such as its times."""
+        for name, value in fields.items():
+            self._site.store.db.execute(
+                f"UPDATE builds SET {name} = ? WHERE id = ?", (value, build_id)
+            )
+
+
+@pytest.fixture
+def builds(site):
+    return Builds(site)
+
+
+class Held:
+    """The answer to the next request of a kind: the server has done it, and the page waits."""
+
+    def __init__(self, page, path, method="POST"):
+        self._method = method
+        self._request = None
+        self._answer = None
+        self._page = page
+        page.route(f"**{path}", self._take)
+
+    def _take(self, route):
+        if route.request.method == self._method and self._request is None:
+            self._request = route.request
+            self._answer = (route, route.fetch())
+        else:
+            route.fallback()
+
+    def wait(self):
+        """Until the server has answered."""
+        while self._answer is None:
+            self._page.wait_for_timeout(5)
+
+    def release(self):
+        """Let the page have the answer, and act on it."""
+        self.wait()
+        route, answer = self._answer
+        with self._page.expect_event("requestfinished", lambda r: r == self._request):
+            route.fulfill(response=answer)
+        self._settle()
+
+    def lose(self):
+        """As when the connection breaks. Needs watch.expect(0, path)."""
+        self.wait()
+        route, _ = self._answer
+        with self._page.expect_event("requestfailed", lambda r: r == self._request):
+            route.abort()
+        self._settle()
+
+    def _settle(self):
+        self._page.evaluate("new Promise(done => requestAnimationFrame(() => setTimeout(done)))")
+
+
+@pytest.fixture
+def hold():
+    """hold(page, path, method="POST") keeps back the answer to the next such request."""
+    return Held
 
 
 class Watch:
@@ -100,6 +229,7 @@ class Watch:
         self.problems = []
 
     def expect(self, status, path):
+        """Status 0 is for an answer that does not come."""
         self.expected.add((status, path))
 
     def follow(self, page):
@@ -111,7 +241,8 @@ class Watch:
             return
         path = "/" + message.location["url"].partition("://")[2].partition("/")[2]
         if message.text.startswith("Failed to load resource") and any(
-            f"status of {status} " in message.text and path == known
+            (f"status of {status} " if status else "net::") in message.text
+            and path.partition("?")[0] == known
             for status, known in self.expected
         ):
             return

@@ -1,12 +1,14 @@
 // Helpers that build what the page shows. All text becomes text nodes, never HTML.
 
 // Make an element. A property is set as such if the element has it, else as an attribute; one that
-// is null or false is left out. A function named on… listens to that event. Children are elements,
-// strings, numbers or lists of them; null and false are left out.
+// is null is left out, and so is false, except for a property that is true or false. A function
+// named on… listens to that event. Children are elements, strings, numbers or lists of them; null
+// and false are left out.
 export function el(tag, properties, ...children) {
   const element = document.createElement(tag);
   for (const [name, value] of Object.entries(properties ?? {})) {
-    if (value === null || value === undefined || value === false) {
+    const missing = value === false && typeof element[name] !== "boolean";
+    if (value === null || value === undefined || missing) {
       continue;
     }
     if (name.startsWith("on")) {
@@ -43,11 +45,24 @@ export function say(message) {
 }
 
 // A labelled input with a place for a hint and for what is wrong with it. Properties are those of
-// the input. check gets the value, and returns what is wrong or "". Returns {row, input, fail}:
+// the input. tag may be "select", with choices as [value, text], or "textarea". check gets the value, and returns what is wrong or "". Returns {row, input, fail}:
 // the row to show, and fail(message) to say that it is wrong, with "" for right.
-export function field(label, properties, { hint = "", check = () => "" } = {}) {
+export function field(
+  label,
+  properties,
+  { hint = "", check = () => "", tag = "input", choices = [] } = {},
+) {
   const id = newId();
-  const input = el("input", { id, type: "text", "aria-describedby": `${id}-hint`, ...properties });
+  const input = el(
+    tag,
+    {
+      id,
+      type: tag === "input" ? "text" : null,
+      "aria-describedby": `${id}-hint`,
+      ...properties,
+    },
+    choices.map(([value, text]) => el("option", { value }, text)),
+  );
   const problem = el("span", { className: "problem" });
   const row = el(
     "div",
@@ -276,6 +291,81 @@ export function day(text) {
   const zone = text.includes("T") ? {} : { timeZone: "UTC" };
   const shown = new Date(text).toLocaleDateString("en-GB", { ...DAY, ...zone });
   return el("time", { dateTime: text }, shown);
+}
+
+// Change the text of an element, which is left alone if it is the same: else a selection in it
+// would be lost, and a screen reader could repeat it.
+export function setText(element, text) {
+  if (element.textContent !== text) {
+    element.textContent = text;
+  }
+}
+
+// How long something took, as in "4 min 22 s".
+export function duration(seconds) {
+  const all = Math.max(0, Math.round(seconds));
+  const [hours, minutes] = [Math.floor(all / 3600), Math.floor(all / 60) % 60];
+  if (hours) {
+    return `${hours} h ${minutes} min`;
+  }
+  return minutes ? `${minutes} min ${all % 60} s` : `${all} s`;
+}
+
+// Milliseconds since a time of the API. The clocks of both computers may differ a little.
+function since(time) {
+  return Math.max(0, Date.now() - new Date(time));
+}
+
+// How long ago a time of the API is, as in "4 min".
+export function age(time) {
+  const minutes = Math.floor(since(time) / 60_000);
+  const [hours, days] = [Math.floor(minutes / 60), Math.floor(minutes / 1440)];
+  if (days) {
+    return days === 1 ? "1 day" : `${days} days`;
+  }
+  if (hours) {
+    return minutes % 60 ? `${hours} h ${minutes % 60} min` : `${hours} h`;
+  }
+  return minutes ? `${minutes} min` : `${Math.floor(since(time) / 1000)} s`;
+}
+
+const EXACT = { ...DAY, hour: "2-digit", minute: "2-digit", second: "2-digit" };
+
+// A time of the API as it is here, as in "1 Jan 2027, 11:40:05".
+export function exactly(time) {
+  return new Date(time).toLocaleString("en-GB", EXACT);
+}
+
+// Let a <time> element show a text for a time of the API, which it has exactly as its title.
+export function setTime(element, time, text) {
+  if (element.dateTime !== time) {
+    element.dateTime = time;
+    element.title = exactly(time);
+  }
+  setText(element, text);
+}
+
+// Make these elements the children of a parent, in this order. Those that stay are not touched,
+// and the focus stays where it is, also in an element that had to move.
+export function arrange(parent, children) {
+  const focused = document.activeElement;
+  const wanted = new Set(children);
+  for (const child of [...parent.children]) {
+    if (!wanted.has(child)) {
+      child.remove();
+    }
+  }
+  let next = parent.firstElementChild;
+  for (const child of children) {
+    if (child === next) {
+      next = next.nextElementSibling;
+    } else {
+      parent.insertBefore(child, next);
+    }
+  }
+  if (focused !== document.activeElement && focused.isConnected) {
+    focused.focus({ preventScroll: true });
+  }
 }
 
 // A part of a view with a title, a text that says what it is for, and its content.

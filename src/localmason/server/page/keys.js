@@ -1,6 +1,6 @@
 // The keys of an account, one's own or another's: the list, a new one, and revoking.
 
-import { ApiError, call } from "./api.js";
+import { call } from "./api.js";
 import { ask, day, el, field, form, say, secret, section, show, table, tableRow } from "./dom.js";
 
 const COLUMNS = ["Name", "Made", "Last used", "Actions"];
@@ -31,8 +31,8 @@ function showKey({ name, key }) {
 // that there are no keys. send is call(), or what a view has in its place. more(key, done) gives
 // further buttons for a key, and is to call done(message) once the key has changed.
 //
-// An answer may come when the view has gone, and maybe another person has signed in. Each view is
-// drawn anew for that, so then keys is no longer in the page, and nothing may show.
+// An answer may come when the same person has gone to another view. Then keys is no longer in the
+// page, and nothing may show. After the sign-in has ended, call() sees to that.
 export function keysSection({ path, about, title, none, send = call, more = () => null }) {
   const list = el("div", null, el("p", null, "Loading…"));
   let asked = 0; // how often, as only the last answer counts
@@ -119,11 +119,9 @@ export function keysSection({ path, about, title, none, send = call, more = () =
       } catch (error) {
         if (error.status === 0 && keys.isConnected) {
           load();
-          throw new ApiError(
-            0,
-            `${error.message} The key may have been made all the same. If it is in the list, ` +
-              "revoke it and make another, as it cannot be shown.",
-          );
+          error.message +=
+            " The key may have been made all the same. Then it is in the list: revoke it there, " +
+            "as nobody has seen it.";
         }
         throw error;
       }

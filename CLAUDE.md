@@ -13,14 +13,16 @@ see `docs/claude-instructions.md` instead.
 ```sh
 uv sync
 uv run ruff check . && uv run ruff format --check .
-uv run pytest                                  # all tests but the Docker ones; takes several minutes
+uv run pytest                                  # all but the Docker and browser tests; takes several minutes
 uv run pytest tests/test_engine.py -k name     # one test
+uv run pytest -m browser tests/browser         # the web page, in a browser
 sh tools/check_image.sh IMAGE                  # does a built server image run a build? Linux with Docker
 ```
 
-The tests in `tests/docker` need Linux, root and Docker: see `CONTRIBUTING.md`. CI runs everything on every pull
-request. The image is published only from a `v*.*.*` tag, which must match the version in `pyproject.toml` and have
-a section in `CHANGELOG.md`.
+The browser tests need Playwright's Chromium, or an installed browser that `LOCALMASON_TEST_BROWSER` names, such as
+`msedge`. The tests in `tests/docker` need Linux, root and Docker. `CONTRIBUTING.md` has both. CI runs everything on
+every pull request. The image is published only from a `v*.*.*` tag, which must match the version in
+`pyproject.toml` and have a section in `CHANGELOG.md`.
 
 ## Architecture
 

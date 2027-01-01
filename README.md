@@ -23,9 +23,11 @@ localmason client  -- HTTP -->  localmason server  -- Docker -->  one container 
 - **Any language.** A project is a Docker image and a few lines of configuration.
 - **Accounts.** Each person has their own keys. A user sends builds only to the projects that an admin allows,
   and sees only their own builds.
+- **A web page.** Watch builds and their logs, start builds from GitHub, and manage the queue, keys and users in a
+  browser, also on a phone.
 
 This version gives you the result and the log. It does not give you files that a build made, build Docker
-images, run Windows or GPU jobs, or have a web page.
+images, or run Windows or GPU jobs.
 
 ## Quick start
 
@@ -88,6 +90,9 @@ under the shorter name `lmason`. `localmason --version` prints its version.
 
 The client ignores proxy settings and does not follow redirects.
 
+Most of this also works in a browser, at the server's address: see [the page](docs/unraid.md#the-page). Only files
+from your PC need the client.
+
 ## Exit codes
 
 These are the codes of `run`, `watch` and `status`:
@@ -122,8 +127,9 @@ Read this before you install it.
   default network they also reach each other, and your other containers there, even on ports that were never
   published:
   [give builds a network of their own](docs/unraid.md#4-make-a-network-for-builds).
-- **Traffic is not encrypted.** Keys, passwords, files and logs travel as plain HTTP. Use LocalMason on a
-  network you trust, and never make it reachable from the internet.
+- **Traffic is not encrypted.** Keys, passwords, files and logs travel as plain HTTP, also those of the web page. Use
+  LocalMason on a network you trust, and never make it reachable from the internet. For the page, you can
+  [put HTTPS in front](docs/unraid.md#https-with-a-proxy).
 - **Whoever may send builds to a project can read what its builds get**, such as the files of its private
   repository. Allow each user only the projects that they may see.
 - **Builds of one project share a package cache**, so one build can change what the next one finds there, also
