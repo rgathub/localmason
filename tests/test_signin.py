@@ -131,6 +131,22 @@ def test_the_servers_gateway_only_if_it_is_allowed(address):
     assert refused_from(address, BUILDS, GATEWAYS, True) is None
 
 
+def test_the_servers_gateway_if_it_is_on_the_network_of_the_builds():
+    """As on Docker Desktop, where all are on the network "bridge"."""
+    gateways = frozenset({"198.51.100.1"})
+    assert refused_from("198.51.100.1", BUILDS, gateways, True) is None
+    for address, from_host in (("198.51.100.1", False), ("198.51.100.7", True)):
+        assert "network of the builds" in refused_from(address, BUILDS, gateways, from_host)
+
+
+@pytest.mark.parametrize("address", [HOME, "203.0.113.1"])
+def test_a_network_without_subnets_is_as_good_as_unknown(address):
+    network = BuildNetwork((), open_between_builds=False)
+    why = "Docker does not tell which addresses builds have"
+    assert refused_from(address, network, GATEWAYS, True) == why
+    assert refused_from("127.0.0.1", network, GATEWAYS, False) is None
+
+
 @pytest.mark.parametrize("address", [HOME, f"::ffff:{HOME}", "2001:db8:2::7", "fe80::1%eth0"])
 def test_from_home(address):
     assert refused_from(address, BUILDS, GATEWAYS, False) is None

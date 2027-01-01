@@ -6,6 +6,7 @@ logged, with who did it, and never with a secret. Changes by localmason-admin ar
 
 import logging
 import math
+from collections import Counter
 from collections.abc import Callable, Iterable
 from datetime import date, datetime
 from typing import Annotated
@@ -21,11 +22,12 @@ from localmason.server.config import Config
 from localmason.server.engine import Engine
 from localmason.server.http import API, Threads, nobody, unavailable
 from localmason.server.passwords import MOST, check_rules
-from localmason.server.signin import Patience, own_gateways, refused_from
+from localmason.server.signin import Patience, own_gateways, refused_from, same_address
 from localmason.server.store import Store
 
 AT_ONCE = 2  # hashes of passwords, as each takes 32 MB and a processor
 WAITING = 8  # more of them that may wait for their turn
+FROM_ONE_ADDRESS = 3  # of all these, so that one device cannot keep out the others
 
 # With a limit pydantic also refuses half a character, a lone surrogate, which the database and
 # the log cannot take.
@@ -113,19 +115,23 @@ class Passwords:
     def __init__(self, patience: Patience):
         self._patience = patience
         self._threads = Threads(AT_ONCE)
-        self._going = 0  # those that wait, too
+        self._going: Counter[str] = Counter()  # by address, and those that wait, too
 
-    def _check_room(self) -> None:
-        if self._going >= AT_ONCE + WAITING:
+    def _check_room(self, address: str) -> None:
+        if (
+            self._going.total() >= AT_ONCE + WAITING
+            or self._going[same_address(address)] >= FROM_ONE_ADDRESS
+        ):
             raise unavailable("the server is checking other passwords: try again shortly", 5)
 
-    async def run[T](self, call: Callable[..., T], *args) -> T:
-        self._check_room()
-        self._going += 1
+    async def run[T](self, address: str, call: Callable[..., T], *args) -> T:
+        self._check_room(address)
+        place = Counter([same_address(address)])
+        self._going += place
         try:
             return await self._threads.run(call, *args)
         finally:
-            self._going -= 1
+            self._going -= place  # which also forgets an address that has none left
 
     async def check[T](self, name: str, address: str, call: Callable[..., T | None], *args) -> T:
         """Make a call that returns None if the password is wrong, unless it is too early."""
@@ -135,10 +141,10 @@ class Passwords:
                 f"too many wrong passwords: try again in {wait} seconds",
                 {"Retry-After": str(wait)},
             )
-        self._check_room()  # before it counts as a try
+        self._check_room(address)  # before it counts as a try
         self._patience.begin(name, address)
         try:
-            found = await self.run(call, *args)
+            found = await self.run(address, call, *args)
         except AccountError:  # about something else, as the password was right
             self._patience.succeeded(name, address)
             raise
@@ -182,20 +188,19 @@ def account_routes(config: Config, store: Store, engine: Engine, threads: Thread
     accounts = store.accounts
     passwords = Passwords(Patience())
 
-    async def check_again(request: Request) -> None:
-        """Check the caller once more now that the body is there, which can take any time.
-
-        Or somebody could begin a request, and end it after having lost the right to it.
-        """
-        caller = getattr(request.state, "caller", None)
-        if caller is None:  # who signs in
-            return
-        caller = await threads.run(accounts.again, caller)
+    def as_now(request: Request) -> Caller:
+        """The caller, unless it has lost the right to this request since it was begun."""
+        caller = accounts.again(request.state.caller)
         if caller is None:
             raise nobody()
         if why := access.refusal(access.rule(request.method, request.scope["path"]), caller):
             raise HTTPException(403, why)
-        request.state.caller = caller
+        return caller
+
+    async def check_again(request: Request) -> None:
+        """Gate has checked the caller, but before the body came, which can take any time."""
+        if hasattr(request.state, "caller"):  # not for who signs in
+            request.state.caller = await threads.run(as_now, request)
 
     routes = APIRouter(prefix=API, dependencies=[Depends(check_again)])
 
@@ -209,9 +214,12 @@ def account_routes(config: Config, store: Store, engine: Engine, threads: Thread
             client=caller.client,
         )
 
+    def address_of(request: Request) -> str:
+        return request.client.host if request.client else ""
+
     async def check_address(request: Request) -> str:
         """Where the request comes from, if somebody may sign in from there."""
-        address = request.client.host if request.client else ""
+        address = address_of(request)
         gateways = await threads.run(own_gateways)
         if why := refused_from(address, engine.build_network, gateways, config.sign_in_from_host):
             raise HTTPException(403, why)
@@ -289,7 +297,9 @@ def account_routes(config: Config, store: Store, engine: Engine, threads: Thread
         check_projects(body.projects)
 
         def create() -> CreatedUser:
-            password = accounts.create_user(body.name, body.role, body.projects)
+            password = accounts.create_user(
+                body.name, body.role, body.projects, check=lambda: as_now(request)
+            )
             logger.info(
                 "%s made the account %s: %s, %s",
                 request.state.caller.user,
@@ -299,7 +309,7 @@ def account_routes(config: Config, store: Store, engine: Engine, threads: Thread
             )
             return CreatedUser(user=accounts.user(body.name), password=password)
 
-        return await passwords.run(create)
+        return await passwords.run(address_of(request), create)
 
     @routes.patch("/users/{name}")
     async def change_user(request: Request, name: str, body: UserChange) -> User:
@@ -321,12 +331,12 @@ def account_routes(config: Config, store: Store, engine: Engine, threads: Thread
     @routes.post("/users/{name}/reset")
     async def reset_password(request: Request, name: str) -> OneTimePassword:
         def reset() -> OneTimePassword:
-            password = accounts.reset_password(name)
+            password = accounts.reset_password(name, check=lambda: as_now(request))
             user = accounts.user(name).name  # as it is written
             logger.info("%s reset the password of %s", request.state.caller.user, user)
             return OneTimePassword(password=password)
 
-        return await passwords.run(reset)
+        return await passwords.run(address_of(request), reset)
 
     @routes.get("/users/{name}/keys")
     async def list_keys_of(name: str) -> list[KeyView]:

@@ -61,8 +61,13 @@ class Patience:
         return (count, last) if self._now() - last < FORGET_AFTER else (0, 0.0)
 
 
-def _pair(name: str, address: str) -> tuple:
-    return name.casefold(), _parse(address) or address
+def same_address(address: str) -> str:
+    """One form for all forms of an address, to count by."""
+    return str(_parse(address) or address)
+
+
+def _pair(name: str, address: str) -> tuple[str, str]:
+    return name.casefold(), same_address(address)
 
 
 def own_gateways(route: Path = Path("/proc/net/route")) -> frozenset[str]:
@@ -94,9 +99,14 @@ def refused_from(
         return None
     if network is None:
         return "Docker has not answered yet"
+    if not network.subnets:
+        return "Docker does not tell which addresses builds have"
+    is_gateway = str(source) in gateways
+    if is_gateway and from_host:  # also on the network of the builds, as on Docker Desktop
+        return None
     if any(source in ip_network(subnet, strict=False) for subnet in network.subnets):
         return "nobody can sign in from the network of the builds"
-    if str(source) in gateways and not from_host:
+    if is_gateway:
         return (
             "nobody can sign in from the Docker host, as builds look the same: "
             "sign_in_from_host in the server's configuration allows it"

@@ -959,16 +959,21 @@ class Engine:
 
     def _sweep_regularly(self) -> None:
         while not self._closed.is_set():
+            knows_network = self._look_at_network()
             pause = self._timing.retry
             try:
-                knows_network = self._look_at_network()
                 self._sweep()
-                if knows_network:
-                    pause = self._timing.sweep
+                pause = self._timing.sweep
             except Exception as error:
                 if not self._closed.is_set():
                     logger.warning("could not look for leftovers: %s", error)
-            self._closed.wait(pause)
+            end = time.monotonic() + pause
+            # Nobody can sign in before the network is known, so that is asked again sooner.
+            while not knows_network and (left := end - time.monotonic()) > 0:
+                if self._closed.wait(min(left, self._timing.retry)):
+                    return
+                knows_network = self._look_at_network()
+            self._closed.wait(max(0, end - time.monotonic()))
 
     def _look_at_network(self) -> bool:
         """Read where builds are, from where nobody may sign in. False if Docker cannot tell."""

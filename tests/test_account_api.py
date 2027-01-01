@@ -170,9 +170,11 @@ def test_a_right_password_ends_the_waiting(api):
 def test_tries_at_once_all_count(api):
     async def try_all():
         body = {"name": "anna", "password": "wrong"}
-        return await asyncio.gather(*(api.send("POST", "/session", json=body) for _ in range(9)))
+        return await asyncio.gather(*(api.send("POST", "/session", json=body) for _ in range(3)))
 
-    assert sorted(r.status_code for r in asyncio.run(try_all())) == [401] * 5 + [429] * 4
+    # Three, as one address has no more places at once.
+    assert [r.status_code for r in asyncio.run(try_all())] == [401] * 3
+    assert sorted(r.status_code for r in asyncio.run(try_all())) == [401, 401, 429]
 
 
 def test_where_a_sign_in_may_come_from(api, monkeypatch):
@@ -233,10 +235,16 @@ async def until_async(condition):
             await asyncio.sleep(0.005)
 
 
-def sign_ins(api, count):
+def sign_ins(api, count, address=None):
+    """Each with a name of its own, and from several addresses if none is given."""
     return [
         asyncio.create_task(
-            api.send("POST", "/session", json={"name": f"name-{n}", "password": "wrong"})
+            api.send(
+                "POST",
+                "/session",
+                address=address or f"127.0.1.{n // 3}",
+                json={"name": f"name-{n}", "password": "wrong"},
+            )
         )
         for n in range(count)
     ]
@@ -277,6 +285,68 @@ def test_more_than_eight_that_wait_are_turned_away(api, monkeypatch):
             assert [a.status_code for a in await asyncio.gather(*waiting)] == [401] * 10
         assert hashes.most == 2
         assert (await api.send("POST", "/session", json=right)).status_code == 200
+
+    asyncio.run(run())
+
+
+def test_one_address_cannot_take_all_places(api, monkeypatch):
+    async def run():
+        with held_hashes(monkeypatch) as hashes:
+            waiting = sign_ins(api, 3, "127.0.0.5")
+            await until_async(lambda: hashes.running == 2)
+            right = {"name": "anna", "password": ANNAS}
+            for address in ("127.0.0.5", "::ffff:127.0.0.5"):
+                answer = await api.send("POST", "/session", address=address, json=right)
+                assert error_of(answer, 503) and int(answer.headers["Retry-After"]) > 0
+            new = {"name": "dora", "role": "user"}
+            change = {"old": ANNAS, "new": "another password"}
+            for path, body in (("/users", new), ("/users/bob/reset", None),
+                               ("/session/password", change)):  # fmt: skip
+                answer = await api.send("POST", path, "anna", "127.0.0.5", json=body)
+                assert answer.status_code == 503
+            other = asyncio.create_task(api.send("POST", "/session", json=right))
+            await asyncio.sleep(0.1)
+            assert not other.done()  # it has a place, and waits for its turn
+            hashes.go.set()
+            assert (await other).status_code == 200
+            assert [a.status_code for a in await asyncio.gather(*waiting)] == [401] * 3
+        # The places are free again.
+        answer = await api.send("POST", "/session", address="127.0.0.5", json=right)
+        assert answer.status_code == 200
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("change", "status"), [({"role": Role.USER}, 403), ({"disabled": True}, 401)]
+)
+@pytest.mark.parametrize("ahead", [0, 2])  # so its own hash is under way, or it waits
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [("/users", {"name": "dora", "role": "admin"}), ("/users/bob/reset", None)],
+)
+def test_an_admin_who_is_stopped_while_a_password_is_hashed(
+    api, monkeypatch, path, body, ahead, change, status
+):
+    accounts = api.server.store.accounts
+    accounts.create_user("eve", Role.ADMIN)  # as the last admin has to stay one
+
+    def stored():
+        return [tuple(row) for row in api.server.store.db.rows("SELECT name, password FROM users")]
+
+    async def run():
+        before = stored()
+        with held_hashes(monkeypatch) as hashes:
+            others = sign_ins(api, ahead)
+            await until_async(lambda: hashes.running == ahead)
+            asked = asyncio.create_task(api.send("POST", path, "anna", json=body))
+            await until_async(lambda: hashes.running == (ahead or 1))
+            await asyncio.sleep(0.1)  # until it waits
+            accounts.change_user("anna", **change)
+            hashes.go.set()
+            assert (await asked).status_code == status
+            await asyncio.gather(*others)
+        assert stored() == before
 
     asyncio.run(run())
 

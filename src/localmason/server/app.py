@@ -333,12 +333,7 @@ def create_app(
 
     @app.exception_handler(RequestValidationError)
     async def invalid(request: Request, error: RequestValidationError) -> Response:
-        # A field that is not known may be named after anything, as after a password by mistake.
-        problems = [
-            e | {"loc": (*e["loc"][:-1], "a field")} if e["type"] == "extra_forbidden" else e
-            for e in error.errors()
-        ]
-        return error_response(422, explain(problems))
+        return error_response(422, explain(error.errors()))
 
     @app.exception_handler(WebSocketRequestValidationError)
     async def invalid_websocket(

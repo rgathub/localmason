@@ -5,6 +5,7 @@ import http.client
 import json
 import logging
 import os
+import select
 import socket
 import sqlite3
 import subprocess
@@ -439,6 +440,15 @@ FILES_SOURCE = files_request().model_dump(mode="json")["source"]
         (GITHUB | {"source": GITHUB["source"] | {"ref": "x" * 1000}}, "ref"),
         (GITHUB | {"source": FILES_SOURCE | {"tree": "x" * 1000}}, "tree"),
         (GITHUB | {"source": FILES_SOURCE | {"head": "x" * 1000}}, "head"),
+        (GITHUB | {"secret-text": 1}, "the request: it has a field that this server does not know"),
+        (
+            GITHUB | {"source": GITHUB["source"] | {"secret-text": 1}},
+            "source.github: it has a field that this server does not know",
+        ),
+        (
+            GITHUB | {"source": {"kind": "secret-text"}},
+            "source: its 'kind' must be one of 'github', 'files'",
+        ),
         ({}, "request_id"),
         ([], "object"),
     ],
@@ -749,6 +759,27 @@ def test_an_upload_that_stops_is_given_up(server):
         status, body = reply(web.upload(body=SOURCE))
     assert status == 408 and "error" in body
     assert uploads(server) == [] and server.store.list(server.caller) == []
+
+
+def test_a_body_without_a_key_has_to_arrive_in_time(server):
+    """Or anybody could hold all connections by sending a byte now and then."""
+    with serve(server, body_time_without_key=0.5) as web:
+        head = ["POST /api/v1/session HTTP/1.1", "Content-Length: 1000"]
+        with closing(web.open([*head, "Content-Type: application/json"], b"{")) as sock:
+            began = time.monotonic()
+            while not select.select([sock], [], [], 0.05)[0]:
+                assert time.monotonic() - began < 5, "it goes on for ever"
+                sock.sendall(b" ")
+            answer = b""
+            while data := sock.recv(65536):  # until the server closes the connection
+                answer += data
+        assert answer.startswith(b"HTTP/1.1 408 ") and b"did not arrive" in answer
+        # Somebody with a key may take longer.
+        with closing(web.upload(length=1000)) as sock:
+            for _ in range(20):
+                sock.sendall(b"-")
+                assert not select.select([sock], [], [], 0.05)[0]
+    assert Limits().body_time_without_key == 10
 
 
 @pytest.mark.parametrize("free", [50 * GIB - 1, OSError("/data: input/output error")])

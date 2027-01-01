@@ -10,7 +10,7 @@ import json
 import re
 import secrets
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
@@ -201,12 +201,23 @@ class Accounts:
     def has_admin(self) -> bool:
         return bool(self._db.rows("SELECT 1 FROM users WHERE role = ? LIMIT 1", (Role.ADMIN,)))
 
-    def create_user(self, name: str, role: Role, projects: Iterable[str] = ()) -> str:
-        """Return a one-time password. The first admin gets all keys and builds without an owner."""
+    def create_user(
+        self,
+        name: str,
+        role: Role,
+        projects: Iterable[str] = (),
+        *,
+        check: Callable[[], None] = lambda: None,
+    ) -> str:
+        """Return a one-time password. The first admin gets all keys and builds without an owner.
+
+        check is called once the password is hashed, and may raise to refuse the change.
+        """
         _check_name("user", name)
         password = one_time_password()
         stored = hash_password(password)
         with self._db.transaction():
+            check()
             first = not self.has_admin()
             if first and role != Role.ADMIN:
                 raise AccountError("the first account must be an admin")
@@ -256,11 +267,15 @@ class Accounts:
                 self._allow(user_id, projects)
             return self.user(name)
 
-    def reset_password(self, name: str) -> str:
-        """Return a new one-time password, and end the sign-ins of the user."""
+    def reset_password(self, name: str, *, check: Callable[[], None] = lambda: None) -> str:
+        """Return a new one-time password, and end the sign-ins of the user.
+
+        check is as for create_user().
+        """
         password = one_time_password()
         stored = hash_password(password)
         with self._db.transaction():
+            check()
             user_id = self._user(name)["id"]
             self._set_password(user_id, stored, must_change=True)
         return password

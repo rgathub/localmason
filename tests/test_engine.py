@@ -1424,9 +1424,11 @@ def test_an_open_network_is_warned_of_once(idle, caplog):
     assert caplog.messages.count(OPEN_WARNING) == 1
 
 
-def test_a_network_that_cannot_be_read_holds_up_nothing_else(idle, caplog):
+def test_a_network_that_cannot_be_read_holds_up_nothing_else(idle, caplog, monkeypatch):
     idle.timing = replace(FAST, sweep=NEVER_AGAIN)
     idle.runner.failing.add("network")
+    swept, sweep = [], Engine._sweep
+    monkeypatch.setattr(Engine, "_sweep", lambda self: swept.append(1) or sweep(self))
     idle.start()
     assert idle.finished(idle.submit()).state == State.PASSED
     sweeps(idle)  # as it is soon tried again
@@ -1435,9 +1437,14 @@ def test_a_network_that_cannot_be_read_holds_up_nothing_else(idle, caplog):
     assert len(about) == 1 and "the network of builds" in about[0]
     idle.runner.failing.clear()
     until(lambda: idle.engine.build_network)
-    known = idle.engine.build_network
+    assert len(swept) == 1  # only the look at the network is repeated
+
+
+def test_the_last_known_network_is_kept(idle):
+    idle.start()
+    known = until(lambda: idle.engine.build_network)
     idle.runner.failing.add("network")
-    time.sleep(5 * FAST.retry)
+    sweeps(idle)
     assert idle.engine.build_network == known
 
 

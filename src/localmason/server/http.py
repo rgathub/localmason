@@ -7,6 +7,7 @@ it runs those, and because it has to cover WebSockets and unknown paths as well.
 
 import asyncio
 import logging
+import math
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -43,6 +44,7 @@ class Limits:
     body: int = MIB  # besides an uploaded zip
     uploads: int = 2  # received at once
     body_patience: float = 60  # without anything more of a body
+    body_time_without_key: float = 10  # for all of a body that anybody may send
     write: int = MIB  # of an upload that are gathered before they are written
     linger: float = 2  # reading on after a refusal, so that the client gets to see it
     linger_with_key: float = 30  # long enough for a client that first sends all of a large zip
@@ -102,11 +104,20 @@ def error_response(
 
 def explain(errors: Iterable[dict]) -> str:
     """What pydantic found wrong, without the input it was found in."""
-    first = [
-        f"{'.'.join(map(str, error['loc'])) or 'the request'}: {error['msg']}"
-        for error, _ in zip(errors, range(5), strict=False)
-    ]
-    return "; ".join(first)
+    return "; ".join(_problem(error) for error, _ in zip(errors, range(5), strict=False))
+
+
+def _problem(error: dict) -> str:
+    """Two of pydantic's own messages quote the input, which may be a secret by mistake."""
+    place, message = error["loc"], error["msg"]
+    if error["type"] == "extra_forbidden":
+        place = place[:-1]  # the last part is the name of the field
+        message = "it has a field that this server does not know"
+    elif error["type"] == "union_tag_invalid":
+        message = (
+            f"its {error['ctx']['discriminator']} must be one of " + (error["ctx"]["expected_tags"])
+        )
+    return f"{'.'.join(map(str, place)) or 'the request'}: {message}"
 
 
 def unavailable(message: str, retry_after: int = 10) -> HTTPException:
@@ -141,18 +152,28 @@ def _header(scope: Scope, wanted: bytes) -> str | None:
 class _Body:
     """The body of a request, limited while it is read."""
 
-    def __init__(self, receive: Receive, engine: Engine, length: int, limit: int, patience: float):
+    def __init__(
+        self,
+        receive: Receive,
+        engine: Engine,
+        length: int,
+        limit: int,
+        patience: float,
+        total: float = math.inf,
+    ):
+        """Patience is for each part of the body, and total for all of it, both in seconds."""
         self._receive = receive
         self._engine = engine
         self._limit = limit
         self._patience = patience
+        self._deadline = time.monotonic() + total
         self._size = 0
         self.unread = length > 0
 
     async def receive(self) -> Message:
         if not self.unread:
             return await self._receive()
-        message = await self._next(self._patience)
+        message = await self._next(min(self._patience, self._deadline - time.monotonic()))
         if self._engine.closing:
             raise unavailable(STOPPING)
         if message is None:
@@ -241,7 +262,7 @@ class Gate:
         if not (text.isascii() and text.isdecimal()):
             raise HTTPException(400, "the Content-Length is not a number")
         limit = self._form_limit if submits and is_form(scope) else self._limits.body
-        if "caller" not in scope.get("state", {}):  # anybody, who could fill the memory
+        if not _is_known(scope):  # anybody, who could fill the memory
             limit = min(limit, BODY_WITHOUT_KEY)
         # Compared by its digits first, as Python does not read numbers of any length.
         if len(text.lstrip("0")) > 18 or int(text) > limit:
@@ -268,8 +289,7 @@ class Gate:
                     message["headers"].append((b"connection", b"close"))
             elif body.unread and not message.get("more_body", False):
                 await send(message | {"more_body": True})
-                known = "caller" in scope.get("state", {})
-                await body.skip(limits.linger_with_key if known else limits.linger)
+                await body.skip(limits.linger_with_key if _is_known(scope) else limits.linger)
                 message = {"type": "http.response.body", "body": b""}
             await send(message)
 
@@ -277,7 +297,8 @@ class Gate:
             try:
                 await self._admit(scope)
                 length, limit = self._measure(scope)
-                body = _Body(receive, self._engine, length, limit, limits.body_patience)
+                total = math.inf if _is_known(scope) else limits.body_time_without_key
+                body = _Body(receive, self._engine, length, limit, limits.body_patience, total)
                 await self._app(scope, body.receive, reply)
             except HTTPException as error:
                 await error_response(error.status_code, error.detail, error.headers)(
@@ -336,6 +357,11 @@ class Gate:
         finally:
             seconds = time.monotonic() - began
             logger.info("%s closed: %s, %.2f s", _name(scope), outcome or "lost", seconds)
+
+
+def _is_known(scope: Scope) -> bool:
+    """Whether the request came with a valid key or sign-in."""
+    return "caller" in scope.get("state", {})
 
 
 def is_form(scope: Scope) -> bool:

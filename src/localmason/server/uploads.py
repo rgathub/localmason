@@ -142,9 +142,7 @@ def _read_request(data: bytes) -> BuildRequest:
     try:
         return BuildRequest.model_validate_json(data)
     except ValidationError as error:
-        problems = explain(
-            error.errors(include_url=False, include_context=False, include_input=False)
-        )
+        problems = explain(error.errors(include_url=False, include_input=False))
         raise HTTPException(422, problems) from None
 
 
