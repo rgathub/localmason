@@ -11,10 +11,10 @@ import re
 import secrets
 import sqlite3
 from collections.abc import Iterable
-from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
+from time import monotonic
 
 from localmason.server.config import NAME_PATTERN
 from localmason.server.database import Database, utc
@@ -29,6 +29,7 @@ KEYS_PER_USER = 50
 SIGN_IN = timedelta(hours=12)
 REMEMBERED = timedelta(days=30)
 PAGE = "page"  # the client of a sign-in
+NOTE_PAUSE = 60  # seconds before "last used" is written again after that failed
 
 _PROJECTS = "(SELECT json_group_array(project) FROM user_projects WHERE user_id = users.id)"
 # One statement for all about a caller, so that it is from one moment.
@@ -161,6 +162,7 @@ class Accounts:
 
     def __init__(self, db: Database):
         self._db = db
+        self._note_after = 0.0  # when "last used" may be written, by monotonic()
 
     # Whom a request comes from
 
@@ -171,12 +173,15 @@ class Accounts:
         rows = self._db.rows(f"{_KEY} WHERE keys.hash = ?", (_hash(token),))
         caller = _caller(rows[0]) if rows else None
         today = datetime.now(UTC).date().isoformat()
-        if caller and rows[0]["last_used"] != today:
-            # It is only for information, so a key also works while the disk is full.
-            with suppress(sqlite3.OperationalError):
-                self._db.execute(
+        if caller and rows[0]["last_used"] != today and monotonic() >= self._note_after:
+            # It is only for information, so a key also works while the disk is full, and no
+            # request waits for it.
+            try:
+                self._db.execute_now(
                     "UPDATE keys SET last_used = ? WHERE id = ?", (today, rows[0]["id"])
                 )
+            except sqlite3.OperationalError:
+                self._note_after = monotonic() + NOTE_PAUSE
         return caller
 
     def again(self, caller: Caller) -> Caller | None:

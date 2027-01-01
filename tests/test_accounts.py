@@ -1,4 +1,7 @@
 import sqlite3
+import threading
+import time
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
 import old_database
@@ -295,13 +298,13 @@ def test_last_used_is_written_once_a_day(accounts, monkeypatch):
     key = accounts.create_key("laptop")
     assert accounts.keys()[0].last_used is None
     written = []
-    execute = accounts._db.execute
+    execute = accounts._db.execute_now
 
     def noted(sql, params=()):
         written.append(sql)
         return execute(sql, params)
 
-    monkeypatch.setattr(accounts._db, "execute", noted)
+    monkeypatch.setattr(accounts._db, "execute_now", noted)
     accounts.identify(key)
     accounts.identify(key)
     assert accounts.keys()[0].last_used == datetime.now(UTC).date()
@@ -318,10 +321,54 @@ def test_a_key_works_while_the_disk_is_full(accounts, monkeypatch):
     def full(sql, params=()):
         raise sqlite3.OperationalError("database or disk is full")
 
-    monkeypatch.setattr(accounts._db, "execute", full)
+    monkeypatch.setattr(accounts._db, "execute_now", full)
     assert accounts.identify(key).client == "laptop"
     monkeypatch.undo()
     assert accounts.keys()[0].last_used is None
+
+
+def test_a_busy_database_holds_up_no_key(store, accounts, path):
+    key = accounts.create_key("laptop")
+    with closing(sqlite3.connect(path, autocommit=True)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        began, took = time.monotonic(), []
+
+        def read():
+            store.list()
+            took.append(time.monotonic() - began)
+
+        reader = threading.Thread(target=read)
+        reader.start()
+        assert accounts.identify(key).client == "laptop"
+        assert time.monotonic() - began < 0.5
+        reader.join()
+        assert took[0] < 0.5
+        other.execute("ROLLBACK")
+    assert accounts.keys()[0].last_used is None
+    # Anything else waits for its turn, as before.
+    assert store.db.rows("PRAGMA busy_timeout")[0][0] == 30_000
+
+
+def test_last_used_is_not_tried_again_at_once(accounts, monkeypatch):
+    key = accounts.create_key("laptop")
+    tried, now = [], 1000.0
+
+    def busy(sql, params=()):
+        tried.append(sql)
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(accounts_module, "monotonic", lambda: now)
+    monkeypatch.setattr(accounts._db, "execute_now", busy)
+    for _ in range(3):
+        assert accounts.identify(key).client == "laptop"
+    assert len(tried) == 1
+    monkeypatch.undo()
+    monkeypatch.setattr(accounts_module, "monotonic", lambda: now)
+    accounts.identify(key)
+    assert accounts.keys()[0].last_used is None
+    now += 61
+    accounts.identify(key)
+    assert accounts.keys()[0].last_used == datetime.now(UTC).date()
 
 
 def test_giving_a_key_away(store, accounts, people):
@@ -449,6 +496,16 @@ def test_a_key_cannot_sign_out_or_change_the_password(store, accounts, people):
     with pytest.raises(AccountError, match="sign in"):
         accounts.change_password(caller, people["bob"], PASSWORD)
     assert accounts.identify(token) and accounts.again(caller)
+
+
+def test_half_a_character_in_a_password(accounts, people):
+    """JSON can have one, which cannot be hashed."""
+    bad = "\ud800" * 12
+    assert accounts.sign_in("bob", bad, False) is None
+    _, caller = sign_in(accounts, "bob", people["bob"])
+    assert accounts.change_password(caller, bad, PASSWORD) is None
+    with pytest.raises(AccountError, match="^a password cannot have half a character$"):
+        accounts.change_password(caller, people["bob"], bad)
 
 
 def test_changing_the_password(store, accounts, people):

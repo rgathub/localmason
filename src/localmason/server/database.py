@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 DATABASE_NAME = "localmason.db"  # in the data folder
+PATIENCE = 30  # seconds to wait for another process that is writing
 
 # AUTOINCREMENT: the ID of a deleted build is never given to a new one, which matters
 # because logs and containers are named after it.
@@ -120,7 +121,7 @@ class Database:
 
     def __init__(self, path: Path):
         # Another process may have it open, hence the busy timeout.
-        self._db = sqlite3.connect(path, timeout=30, autocommit=True, check_same_thread=False)
+        self._db = sqlite3.connect(path, timeout=PATIENCE, autocommit=True, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._lock = threading.RLock()
         try:
@@ -152,6 +153,18 @@ class Database:
         """Run a statement and return how many rows it changed."""
         with self._lock:
             return self._db.execute(sql, params).rowcount
+
+    def execute_now(self, sql: str, params: tuple = ()) -> int:
+        """The same, but raise OperationalError at once if another process is writing.
+
+        To wait for that would hold up all other threads as well.
+        """
+        with self._lock:
+            self._db.execute("PRAGMA busy_timeout = 0")
+            try:
+                return self.execute(sql, params)
+            finally:
+                self._db.execute(f"PRAGMA busy_timeout = {PATIENCE * 1000}")
 
     def rows(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
         with self._lock:

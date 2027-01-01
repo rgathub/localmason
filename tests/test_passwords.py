@@ -49,6 +49,14 @@ def test_without_a_stored_password_it_takes_as_long(computed):
     assert computed == [{"n": 2**15, "r": 8, "p": 3}]
 
 
+def test_half_a_character_is_wrong_and_takes_as_long(computed):
+    stored = hash_password("correct horse")
+    computed.clear()
+    assert check_password("\ud800" * 12, stored) is False
+    assert check_password("\ud800" * 12, None) is False
+    assert computed == [{"n": 2**15, "r": 8, "p": 3}] * 2
+
+
 def test_the_parameters_are_those_of_the_stored_password(computed):
     salt = bytes(16)
     key = hashlib.scrypt(b"old password", salt=salt, n=2**4, r=4, p=1, dklen=32)
@@ -65,6 +73,8 @@ def test_rules():
     check_rules("ü" * 512)
     with pytest.raises(ValueError, match="at most 1024 bytes"):
         check_rules("ü" * 512 + "x")
+    with pytest.raises(ValueError, match="^a password cannot have half a character$"):
+        check_rules("\ud800" * 12)
 
 
 def test_one_time_passwords():
