@@ -201,6 +201,14 @@ class Accounts:
     def has_admin(self) -> bool:
         return bool(self._db.rows("SELECT 1 FROM users WHERE role = ? LIMIT 1", (Role.ADMIN,)))
 
+    def ownerless(self) -> tuple[int, int]:
+        """How many keys and builds have no owner: what the first admin gets."""
+        [[keys, builds]] = self._db.rows(
+            "SELECT (SELECT COUNT(*) FROM keys WHERE user_id IS NULL), "
+            "(SELECT COUNT(*) FROM builds WHERE user_id IS NULL)"
+        )
+        return keys, builds
+
     def create_user(
         self,
         name: str,

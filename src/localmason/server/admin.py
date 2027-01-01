@@ -1,18 +1,180 @@
-"""localmason-admin: manage API keys, inside the server container."""
+"""localmason-admin: manage accounts and API keys, inside the server container.
+
+It is also the way back for an owner who cannot sign in. The rules are those of Accounts.
+"""
 
 import argparse
 import os
 import sqlite3
 import sys
+from collections.abc import Callable, Iterable
 from contextlib import closing
 from importlib.metadata import version
 from pathlib import Path
 
-from localmason.server.config import ConfigError, load_config
+from localmason.server.accounts import AccountError, Accounts, Key, Role, User
+from localmason.server.config import Config, ConfigError, load_config
 from localmason.server.database import DATABASE_NAME
 from localmason.server.store import Store
 
 DEFAULT_CONFIG = "/config/localmason.toml"
+
+
+def _check_projects(config: Config, names: Iterable[str]) -> None:
+    for name in names:
+        if name not in config.projects:
+            raise AccountError(f"there is no project {name!r} in the configuration")
+
+
+def _may_use(projects: tuple[str, ...]) -> str:
+    return f"may use: {', '.join(projects)}" if projects else "may use no project"
+
+
+def _count(number: int, thing: str) -> str:
+    return f"{number} {thing}{'' if number == 1 else 's'}"
+
+
+def _password(password: str, name: str) -> None:
+    print(password)
+    print(
+        f"This is the password of {name}. It cannot be shown again, "
+        "and has to be changed after signing in.",
+        file=sys.stderr,
+    )
+
+
+def _user_create(args: argparse.Namespace, store: Store, config: Config) -> None:
+    _check_projects(config, args.project)
+    accounts = store.accounts
+    role = Role.ADMIN if args.admin else Role.USER
+    # One transaction, so that nothing is added between counting and handing over.
+    with store.db.transaction():
+        first = not accounts.has_admin()
+        keys, builds = accounts.ownerless()
+        password = accounts.create_user(args.name, role, args.project)
+    _password(password, args.name)
+    if first:
+        print(
+            f"{args.name} is the first admin, and now owns "
+            f"{_count(keys, 'key')} and {_count(builds, 'build')}.",
+            file=sys.stderr,
+        )
+
+
+def _line(user: User) -> str:
+    if user.role is Role.ADMIN:
+        projects = "all projects"
+    elif user.projects:
+        projects = f"projects: {', '.join(user.projects)}"
+    else:
+        projects = "no projects"
+    disabled = ["disabled"] if user.disabled else []
+    return "  ".join([user.name, user.role, *disabled, projects, _count(user.keys, "key")])
+
+
+def _user_list(args: argparse.Namespace, store: Store, config: Config) -> None:
+    for user in store.accounts.users():
+        print(_line(user))
+
+
+def _user_reset(args: argparse.Namespace, store: Store, config: Config) -> None:
+    password = store.accounts.reset_password(args.name)
+    user = store.accounts.user(args.name)
+    _password(password, user.name)
+    if user.disabled:
+        print(
+            f"{user.name} is disabled, and cannot sign in until you run: "
+            f"localmason-admin user enable {user.name}",
+            file=sys.stderr,
+        )
+
+
+def _user_enable(args: argparse.Namespace, store: Store, config: Config) -> None:
+    user = store.accounts.change_user(args.name, disabled=False)
+    print(f"Enabled {user.name}.")
+
+
+def _user_disable(args: argparse.Namespace, store: Store, config: Config) -> None:
+    user = store.accounts.change_user(args.name, disabled=True)
+    print(f"Disabled {user.name}: no sign-in and no key of this account works now.")
+
+
+def _user_role(args: argparse.Namespace, store: Store, config: Config) -> None:
+    user = store.accounts.change_user(args.name, role=Role(args.role))
+    if user.role is Role.ADMIN:
+        print(f"{user.name} is now an admin, and may use all projects.")
+    else:
+        print(f"{user.name} is now a user, and {_may_use(user.projects)}.")
+
+
+def _user_projects(args: argparse.Namespace, store: Store, config: Config) -> None:
+    _check_projects(config, args.projects)
+    user = store.accounts.change_user(args.name, projects=args.projects)
+    if user.role is Role.ADMIN:
+        print(
+            f"{user.name} is an admin, and may use all projects. "
+            f"The list counts once {user.name} is a user."
+        )
+    else:
+        print(f"{user.name} {_may_use(user.projects)}.")
+
+
+def _key_create(args: argparse.Namespace, store: Store, config: Config) -> None:
+    if args.user is None and store.accounts.has_admin():
+        raise AccountError("say whose key it is: --user NAME")
+    print(store.accounts.create_key(args.name, args.user))
+    print("Save this key now. It cannot be shown again.", file=sys.stderr)
+
+
+def _key_list(args: argparse.Namespace, store: Store, config: Config) -> None:
+    for key in store.accounts.keys(args.user):
+        made = f"created {key.created_at:%Y-%m-%d %H:%M} UTC"
+        if key.user is None:  # there is no admin yet
+            print(f"{key.name}  {made}")
+        else:
+            used = f"last used {key.last_used}" if key.last_used else "never used"
+            print(f"{key.user}  {key.name}  {made}  {used}")
+
+
+def _one_key(accounts: Accounts, name: str, user: str | None, option: str) -> Key:
+    """The key of that name. Two users may each have one, and then the option says whose."""
+    found = [key for key in accounts.keys(user) if key.name == name]
+    if len(found) > 1:
+        owners = ", ".join(key.user for key in found)
+        raise AccountError(
+            f"more than one user has a key named {name} ({owners}): add {option} NAME"
+        )
+    if not found:
+        if user is None:
+            raise AccountError(f"there is no key named {name}")
+        raise AccountError(f"{accounts.user(user).name} has no key named {name}")
+    return found[0]
+
+
+def _key_revoke(args: argparse.Namespace, store: Store, config: Config) -> None:
+    key = _one_key(store.accounts, args.name, args.user, "--user")
+    if not store.accounts.revoke_key(key.id, args.user):
+        raise AccountError(f"there is no key named {args.name}")
+    owner = f" of {key.user}" if key.user else ""
+    print(f"Revoked the key {key.name}{owner}.")
+
+
+def _key_give(args: argparse.Namespace, store: Store, config: Config) -> None:
+    receiver = store.accounts.user(args.user).name
+    key = _one_key(store.accounts, args.name, args.owner, "--from")
+    store.accounts.give_key(key.id, receiver)
+    print(f"Gave the key {key.name} of {key.user} to {receiver}, with the builds sent with it.")
+
+
+def _command(
+    actions: argparse._SubParsersAction,
+    name: str,
+    run: Callable[[argparse.Namespace, Store, Config], None],
+    help: str,
+) -> argparse.ArgumentParser:
+    parser = actions.add_parser(name, help=help, description=help)
+    parser.set_defaults(run=run)
+    return parser
 
 
 def _parse(argv: list[str] | None) -> argparse.Namespace:
@@ -22,11 +184,49 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {version('localmason')}")
     areas = parser.add_subparsers(dest="area", required=True)
+
+    user = areas.add_parser("user", help="manage accounts")
+    actions = user.add_subparsers(dest="action", required=True)
+    create = _command(actions, "create", _user_create, "create an account and print its password")
+    create.add_argument("name")
+    create.add_argument("--admin", action="store_true", help="make it an admin")
+    create.add_argument(
+        "--project",
+        nargs="+",
+        action="extend",
+        default=[],
+        help="a project that it may send builds to",
+    )
+    _command(actions, "list", _user_list, "list the accounts")
+    reset = _command(actions, "reset", _user_reset, "print a new password for an account")
+    reset.add_argument("name")
+    enable = _command(actions, "enable", _user_enable, "let a disabled account work again")
+    enable.add_argument("name")
+    disable = _command(actions, "disable", _user_disable, "stop an account from working")
+    disable.add_argument("name")
+    role = _command(actions, "role", _user_role, "make an account a user or an admin")
+    role.add_argument("name")
+    role.add_argument("role", choices=[role.value for role in Role])
+    projects = _command(
+        actions, "projects", _user_projects, "set the projects of an account; none takes all away"
+    )
+    projects.add_argument("name")
+    projects.add_argument("projects", nargs="*", metavar="PROJECT")
+
     key = areas.add_parser("key", help="manage API keys")
     actions = key.add_subparsers(dest="action", required=True)
-    actions.add_parser("create", help="create a key and print it").add_argument("name")
-    actions.add_parser("list", help="list key names and when they were created")
-    actions.add_parser("revoke", help="stop a key from working").add_argument("name")
+    create = _command(actions, "create", _key_create, "create a key and print it")
+    create.add_argument("name")
+    create.add_argument("--user", metavar="NAME", help="whose key it is")
+    listing = _command(actions, "list", _key_list, "list keys")
+    listing.add_argument("--user", metavar="NAME", help="only those of this account")
+    revoke = _command(actions, "revoke", _key_revoke, "stop a key from working")
+    revoke.add_argument("name")
+    revoke.add_argument("--user", metavar="NAME", help="whose key it is")
+    give = _command(actions, "give", _key_give, "give a key to another account")
+    give.add_argument("name")
+    give.add_argument("--user", metavar="NAME", required=True, help="who gets it")
+    give.add_argument("--from", dest="owner", metavar="NAME", help="whose key it is now")
     return parser.parse_args(argv)
 
 
@@ -44,20 +244,7 @@ def main(argv: list[str] | None = None) -> int:
     database = config.data_dir / DATABASE_NAME
     try:
         with closing(Store(database)) as store:
-            accounts = store.accounts
-            if args.action == "create":
-                print(accounts.create_key(args.name))
-                print("Save this key now. It cannot be shown again.", file=sys.stderr)
-            elif args.action == "list":
-                for key in accounts.keys():
-                    print(f"{key.name}  created {key.created_at:%Y-%m-%d %H:%M} UTC")
-            else:
-                found = [key.id for key in accounts.keys() if key.name == args.name]
-                if len(found) > 1:
-                    return _fail(f"several users have a key named {args.name}")
-                if not (found and accounts.revoke_key(found[0])):
-                    return _fail(f"there is no key named {args.name}")
-                print(f"Revoked the key {args.name}.")
+            args.run(args, store, config)
     except ValueError as error:
         return _fail(error)
     except sqlite3.Error as error:

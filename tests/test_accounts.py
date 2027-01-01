@@ -89,6 +89,16 @@ def test_the_first_admin_gets_what_has_no_owner(path):
     store.close()
 
 
+def test_how_much_has_no_owner(path):
+    old_database.make(path)
+    with closing(Store(path)) as store:
+        keys, builds = store.accounts.ownerless()
+        assert keys == len(store.accounts.keys()) > 0
+        assert builds == owners(store).count(None) > 0
+        store.accounts.create_user("anna", Role.ADMIN)
+        assert store.accounts.ownerless() == (0, 0)
+
+
 def test_a_user(accounts):
     before = datetime.now(UTC)
     accounts.create_user("anna", Role.ADMIN)
