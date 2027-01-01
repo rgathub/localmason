@@ -35,8 +35,8 @@ covers use, and [CONTRIBUTING.md](CONTRIBUTING.md) the development workflow.
 ## The life of a build
 
 1. The client makes a zip of the Git working folder (`client/snapshot.py`), or names a commit on GitHub.
-2. The server checks the key and the limits (`server/http.py`), unpacks the files safely, and works out their tree
-   ID itself (`source.py`, `server/uploads.py`), or fetches the commit (`server/github.py`).
+2. The server checks the key, the rights and the limits (`server/http.py`), unpacks the files safely, and works
+   out their tree ID itself (`source.py`, `server/uploads.py`), or fetches the commit (`server/github.py`).
 3. The build waits in the queue. Builds start strictly in the order received, once their processors, memory and
    disk space are free.
 4. Each setup command, then the command, runs in a container of its own on the same workspace. They run as user
@@ -62,8 +62,8 @@ In `client/`:
 
 In `server/`:
 
-- **`app.py`**: the HTTP and WebSocket API, and the server program. **`http.py`**: the key, the limits and the form
-  of errors, for every request.
+- **`app.py`**: the HTTP and WebSocket API, and the server program. **`http.py`**: the key, the rights, the limits
+  and the form of errors, for every request. **`access.py`**: the table of who may do what.
 - **`engine.py`**: the queue and the builds: scheduling, running, cancelling, recovery and cleaning up.
 - **`runner.py`**: the only code that talks to Docker.
 - **`database.py`**: the SQLite database, its tables and their upgrade. **`store.py`**: builds in it.

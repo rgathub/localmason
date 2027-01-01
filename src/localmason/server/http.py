@@ -1,4 +1,5 @@
-"""What every request passes on its way to the API: the key, the limits, and the form of errors.
+"""What every request passes on its way to the API: who may do what, the limits, and the form of
+errors.
 
 This is ASGI middleware and no dependency of the routes, because FastAPI reads an upload before
 it runs those, and because it has to cover WebSockets and unknown paths as well.
@@ -17,6 +18,8 @@ from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from localmason.server import access
+from localmason.server.accounts import Caller
 from localmason.server.config import MIB
 from localmason.server.engine import INTERNAL_ERROR, Engine
 from localmason.server.store import Store
@@ -194,12 +197,14 @@ class Gate:
             await self._app(scope, receive, send)
 
     async def _admit(self, scope: Scope) -> None:
-        """Let a request with a valid key pass, and leave whose it is in its state."""
+        """Let a request pass if its caller may send it, and leave the caller in its state."""
         if self._engine.closing:
             raise unavailable(STOPPING)
-        # As it was sent, so that no other spelling of a path passes for this one.
-        path = scope.get("raw_path") or scope["path"].encode()
-        if scope["type"] == "http" and scope["method"] == "GET" and path == HEALTH.encode():
+        path = scope["path"]  # decoded, as Starlette routes by it
+        is_http = scope["type"] == "http"
+        who = access.rule(scope["method"] if is_http else "WEBSOCKET", path)
+        # Without a key only as it was sent, so that no other spelling passes for this one.
+        if who is access.Who.ANYONE and scope.get("raw_path", b"") == path.encode():
             return
         key = _key(scope)
         caller = await self._threads.run(self._accounts.identify, key) if key else None
@@ -209,7 +214,13 @@ class Gate:
                 "a valid key is needed, in the header 'Authorization: Bearer <key>'",
                 {"WWW-Authenticate": "Bearer"},
             )
-        scope.setdefault("state", {}).update(client=caller.client, caller=caller)
+        scope.setdefault("state", {})["caller"] = caller
+        if who is None:
+            if is_http and (allowed := access.methods(path)):
+                raise HTTPException(405, headers={"Allow": ", ".join(allowed)})
+            raise HTTPException(404)
+        if why := access.refusal(who, caller):
+            raise HTTPException(403, why)
 
     def _measure(self, scope: Scope) -> tuple[int, int]:
         """The length of a request's body and the limit for it."""
@@ -249,7 +260,7 @@ class Gate:
                     message["headers"].append((b"connection", b"close"))
             elif body.unread and not message.get("more_body", False):
                 await send(message | {"more_body": True})
-                known = "client" in scope.get("state", {})
+                known = "caller" in scope.get("state", {})
                 await body.skip(limits.linger_with_key if known else limits.linger)
                 message = {"type": "http.response.body", "body": b""}
             await send(message)
@@ -328,9 +339,15 @@ def _name(scope: Scope) -> str:
     """A request in the log: without its query and headers, which may hold a key by mistake."""
     # As it was sent, where what is special is encoded, so that it cannot forge a line.
     path = scope.get("raw_path") or b"?"
-    client = scope.get("state", {}).get("client")
     host = (scope.get("client") or ["unknown"])[0]
+    caller = scope.get("state", {}).get("caller")
     return (
-        f"{host}{f' ({client})' if client else ''} {scope.get('method', 'WebSocket')} "
+        f"{host}{f' {_caller_name(caller)}' if caller else ''} {scope.get('method', 'WebSocket')} "
         f"{path.decode('ascii', 'backslashreplace')[:PATH_LIMIT]}"
     )
+
+
+def _caller_name(caller: Caller) -> str:
+    if caller.signed_in:
+        return caller.user
+    return f"{caller.client} ({caller.user})" if caller.user else caller.client

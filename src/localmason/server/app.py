@@ -174,10 +174,11 @@ class Follower:
         self._build_id = build_id
         self._offset = offset
         self._reader = reader
-        self._accounts = store.accounts
+        self._store = store
         self._engine = engine
         self._threads = threads
         self._limits = limits
+        self._caller: Caller = websocket.state.caller  # as it was at the last check
 
     async def run(self) -> None:
         try:
@@ -185,9 +186,12 @@ class Follower:
         except OSError:  # it is gone already
             return
         # Beside each other, as sending can wait for a slow client.
+        sending = asyncio.create_task(self._send_changes())
+        # A refusal comes first: it has cancelled the sending, which then has no result.
         tasks = [
-            asyncio.create_task(work())
-            for work in (self._send_changes, self._until_refused, self._until_gone)
+            asyncio.create_task(self._until_refused(sending)),
+            sending,
+            asyncio.create_task(self._until_gone()),
         ]
         try:
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -214,13 +218,16 @@ class Follower:
         """The state first, then what changes, then the final state and the rest of the log.
 
         Closes the connection itself, so that the long wait for a slow client still ends when
-        the key is revoked, the client is gone or the server stops.
+        a check refuses the caller, the client is gone or the server stops.
         """
-        caller = self._websocket.state.caller
         sent = None
         while True:
             found = await self._threads.run(
-                self._reader.look, caller, self._build_id, self._offset, self._limits.event_chunk
+                self._reader.look,
+                self._caller,
+                self._build_id,
+                self._offset,
+                self._limits.event_chunk,
             )
             if found is None:
                 return await self._close(CLOSE_NO_BUILD, FINISH_CLOSE_PATIENCE)
@@ -239,17 +246,26 @@ class Follower:
     async def _send(self, message: dict) -> None:
         await self._websocket.send_json(message)
 
-    async def _until_refused(self) -> int:
-        """Until the server stops or the key is revoked."""
-        caller = self._websocket.state.caller
+    async def _until_refused(self, sending: asyncio.Task) -> int:
+        """Until the server stops, or the caller may no longer follow the build."""
         next_check = 0.0
         while not self._engine.closing:
             if time.monotonic() >= next_check:
-                if await self._threads.run(self._accounts.again, caller) is None:
-                    return CLOSE_BAD_KEY
+                if code := await self._threads.run(self._check):
+                    # At once, as it may be about to send what it has looked up before.
+                    sending.cancel()
+                    return code
                 next_check = time.monotonic() + self._limits.key_check
             await asyncio.sleep(self._limits.poll)
         return CLOSE_STOPPING
+
+    def _check(self) -> int | None:
+        """Look at the caller's rights as they are now. Returns the code to close with, if any."""
+        caller = self._store.accounts.again(self._caller)
+        if caller is None:
+            return CLOSE_BAD_KEY
+        self._caller = caller
+        return None if self._store.visible(self._build_id, caller) else CLOSE_NO_BUILD
 
     async def _until_gone(self) -> None:
         """Read what the client sends, which means nothing, until it is gone."""

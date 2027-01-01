@@ -14,11 +14,13 @@ import time
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
 import pytest
 import uvicorn
+from starlette.websockets import WebSocketState
 from test_engine import FAST, FILES, PATIENCE, TREE, Server, files_request, github_request, until
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.sync.client import connect
@@ -639,7 +641,7 @@ def test_the_request_in_a_form_is_limited(server):
     assert uploads(server) == []
 
 
-@pytest.mark.parametrize("path", [BUILDS, f"{BUILDS}/1/cancel", "/nothing", HEALTH])
+@pytest.mark.parametrize("path", [BUILDS, f"{BUILDS}/1/cancel"])
 def test_other_bodies_are_limited(server, web, path):
     with serve(server, body=1000) as web:
         headers = {"Content-Type": "application/json"}
@@ -932,10 +934,12 @@ def people(server, monkeypatch):
     server.restart()
     accounts = server.store.accounts
     password = accounts.create_user("anna", Role.ADMIN)
+    _, anna = accounts.sign_in("anna", password, False)
+    token = accounts.change_password(anna, password, "a password of anna")
     accounts.create_user("bob", Role.USER, ["example"])
     accounts.create_user("carl", Role.USER, ["example", "other"])
     keys = {name: accounts.create_key("pc", name) for name in ("bob", "carl")}
-    return keys | {"anna": accounts.sign_in("anna", password, False)[0]}
+    return keys | {"anna": token}
 
 
 def test_builds_over_the_api_belong_to_users(server, people, tmp_path):
@@ -957,21 +961,9 @@ def test_builds_over_the_api_belong_to_users(server, people, tmp_path):
     assert [ask_as(name, "GET", passed).json()["id"] for name in people] == [1, 2, 3]
 
 
-def test_the_build_of_another_user_is_not_there(server, people):
-    server.runner.script(1, 1, block=True)
-    server.submit()  # which is the admin's
-    server.until_started(1)
+def test_a_pass_of_another_user_is_not_found(server, people):
+    finished_build(server)  # which is the admin's
     bob = bearer(people["bob"])
-    for method, what in (("GET", ""), ("GET", "/logs"), ("POST", "/cancel")):
-        for build_id in (1, 9):
-            response = ask(server, method, f"{BUILDS}/{build_id}{what}", headers=bob)
-            assert error_of(response, 404) == f"there is no build {build_id}"
-    with serve(server) as web, web.follow(1, key=people["bob"]) as events:
-        with pytest.raises(ConnectionClosed) as end:
-            events.recv(PATIENCE)
-        assert end.value.rcvd.code == CLOSE_NO_BUILD
-    server.runner.release(1, 1)
-    assert server.finished(1).state == State.PASSED
     for command in ("test", "other"):  # one that passed for the admin, and one for nobody
         query = f"/api/v1/passes?project=example&tree={TREE}&command={command}"
         assert "no build" in error_of(ask(server, "GET", query, headers=bob), 404)
@@ -1207,6 +1199,101 @@ def test_an_unknown_build_has_its_own_close_code(server, web):
         with pytest.raises(ConnectionClosed) as end:
             events.recv(PATIENCE)
     assert end.value.rcvd.code == CLOSE_NO_BUILD
+
+
+@pytest.mark.parametrize(
+    ("who", "change", "code"),
+    [
+        ("bob", {"disabled": True}, CLOSE_BAD_KEY),
+        ("bob", {"projects": ["other"]}, CLOSE_NO_BUILD),
+        # An admin's sign-in, which sees the builds of all.
+        ("anna", {"role": Role.USER, "projects": ["example"]}, CLOSE_NO_BUILD),
+        # An admin's key, which may use all projects.
+        ("anna's key", {"role": Role.USER, "projects": ["other"]}, CLOSE_NO_BUILD),
+    ],
+)
+def test_an_account_that_changes_while_it_follows(server, people, web, who, change, code):
+    server.runner.script(1, 1, block=True)
+    keys = people | {"anna's key": server.key}
+    accounts = server.store.accounts
+    sender = accounts.identify(keys["bob" if who == "anna" else who])
+    server.engine.submit(files_request(), sender, server.zip())
+    accounts.create_user("dora", Role.ADMIN)  # as the last admin has to stay one
+    with (
+        web.follow(1, key=keys[who]) as events,
+        closing(Store(server.data / "localmason.db")) as elsewhere,
+    ):
+        assert json.loads(events.recv(PATIENCE))["build"]["user"] == sender.user
+        elsewhere.accounts.change_user(who.partition("'")[0], **change)
+        with pytest.raises(ConnectionClosed) as end:
+            while True:
+                events.recv(PATIENCE)
+        assert end.value.rcvd.code == code
+
+
+def test_an_account_that_changes_and_still_sees_the_build(server, people, web):
+    server.runner.script(1, 1, block=True)
+    server.submit()  # which is the admin's
+    server.store.accounts.create_user("dora", Role.ADMIN)
+    with web.follow(1, key=people["anna"]) as events:
+        events.recv(PATIENCE)
+        server.store.accounts.change_user("anna", role=Role.USER, projects=["example"])
+        time.sleep(3 * LIMITS.key_check)
+        server.runner.release(1, 1)
+        assert messages(events)[-1]["build"]["state"] == "passed"
+
+
+def test_nothing_is_sent_once_a_check_has_found_the_build_hidden(server, people):
+    """Also if the answer to a look, which was asked before, comes at the same moment."""
+    finished_build(server, b"secret")
+    accounts = server.store.accounts
+    reader = app_module.Reader(server.config, server.store, server.engine)
+    sent, answers = [], []
+
+    class Threads:
+        async def run(self, call, *args):
+            if looks := call == reader.look:
+                result = call(*args)
+                assert result
+            else:
+                accounts.change_user("anna", role=Role.USER, projects=["other"])
+                result = call(*args)
+            future = asyncio.get_running_loop().create_future()
+            answers.append((looks, future, result))
+            if len(answers) == 2:
+                for _, waiting, found in sorted(answers, key=lambda answer: answer[0]):
+                    waiting.set_result(found)
+            return await future
+
+    class Socket:
+        state = SimpleNamespace(caller=server.store.accounts.identify(people["anna"]))
+        application_state = WebSocketState.CONNECTED
+
+        async def accept(self):
+            pass
+
+        async def receive(self):
+            await asyncio.Event().wait()
+
+        async def send_json(self, message):
+            sent.append(message)
+
+        async def close(self, code):
+            sent.append(code)
+
+    accounts.create_user("dora", Role.ADMIN)
+    follower = app_module.Follower(
+        Socket(),
+        1,
+        0,
+        reader=reader,
+        store=server.store,
+        engine=server.engine,
+        threads=Threads(),
+        limits=LIMITS,
+    )
+    asyncio.run(asyncio.wait_for(follower.run(), PATIENCE))
+    assert sent == [CLOSE_NO_BUILD]
 
 
 @pytest.mark.parametrize(
