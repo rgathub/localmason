@@ -595,6 +595,8 @@ def test_an_admin_gives_a_key_away(api, tmp_path, caplog):
     assert error_of(give(other), 422) == "carl already has a key named pc"
     assert api("GET", "/session", key).json()["user"] == "bob"
 
+    assert error_of(give(given, to="BOB"), 422) == "the key laptop is bob's already"
+
     response = give(given, "BOB", "CARL")
     assert (response.status_code, response.content) == (204, b"")
     assert api("GET", "/session", key).json()["user"] == "carl"
@@ -602,6 +604,26 @@ def test_an_admin_gives_a_key_away(api, tmp_path, caplog):
     assert [view["id"] for view in api("GET", "/builds", "bob").json()] == [1]
     assert "anna gave the key laptop of bob to carl" in caplog.messages
     assert error_of(give(given), 404) == "there is no such key"
+
+
+def test_giving_a_key_to_one_who_has_50_or_is_disabled(api):
+    accounts = api.server.store.accounts
+    [key] = accounts.keys("bob")
+    accounts.create_user("eve", Role.USER, ["example"])
+    for number in range(KEYS_PER_USER):
+        accounts.create_key(f"key-{number}", "eve")
+
+    def give(to):
+        return api("POST", f"/users/bob/keys/{key.id}/give", "anna", json={"to": to})
+
+    assert error_of(give("eve"), 422) == "a user can have at most 50 keys"
+    assert api("GET", "/session", "bob").json()["user"] == "bob"
+    accounts.create_user("fred", Role.USER, ["example"])
+    accounts.change_user("fred", disabled=True)
+    assert give("fred").status_code == 204
+    assert api("GET", "/session", "bob").status_code == 401  # until the account is enabled
+    accounts.change_user("fred", disabled=False)
+    assert api("GET", "/session", "bob").json()["user"] == "fred"
 
 
 def test_a_key_given_away_cancels_builds_that_its_new_owner_may_not_send(api):

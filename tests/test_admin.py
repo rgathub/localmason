@@ -436,7 +436,7 @@ def test_giving_away_a_key_without_an_owner(left_behind, accounts, capsys):
     [
         (["phone", "--user", "bob"], "there is no key named phone"),
         (["laptop", "--user", "bob", "--from", "bob"], "bob has no key named laptop"),
-        (["laptop", "--user", "anna"], "anna already has a key named laptop"),
+        (["laptop", "--user", "anna"], "the key laptop is anna's already"),
     ],
 )
 def test_give_refused(people, accounts, capsys, args, message):

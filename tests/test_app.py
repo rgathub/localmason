@@ -42,7 +42,14 @@ from localmason.server import app as app_module
 from localmason.server import passwords, workspace
 from localmason.server import uploads as uploads_module
 from localmason.server.accounts import Role
-from localmason.server.app import WebServer, create_app, listen, web_config
+from localmason.server.app import (
+    REFS_AT_ONCE,
+    REFS_PER_USER,
+    WebServer,
+    create_app,
+    listen,
+    web_config,
+)
 from localmason.server.config import GIB, MIB
 from localmason.server.github import GitHub
 from localmason.server.http import Limits
@@ -1004,35 +1011,6 @@ def test_a_pass_by_ref_that_github_does_not_have(server, caplog):
     assert len(asked) == 1
 
 
-def test_a_slow_github_holds_up_nothing_but_questions_by_ref(server, monkeypatch):
-    go, tree_of = threading.Event(), server.github.tree_of
-
-    def slow(*args):
-        assert go.wait(PATIENCE)
-        return tree_of(*args)
-
-    monkeypatch.setattr(server.github, "tree_of", slow)
-    app = make_app(server)
-
-    async def run():
-        transport = httpx.ASGITransport(app)
-        async with httpx.AsyncClient(
-            transport=transport, base_url="http://server", headers=bearer(server.key)
-        ) as client:
-            query = "/api/v1/passes?project=example&command=test"
-            waiting = [asyncio.create_task(client.get(f"{query}&ref=main")) for _ in range(50)]
-            await asyncio.sleep(0.5)  # until they wait for GitHub
-            try:
-                for path in (BUILDS, f"{query}&tree={TREE}"):
-                    await asyncio.wait_for(client.get(path), 5)
-            finally:
-                go.set()
-                answers = await asyncio.gather(*waiting)
-            assert [answer.status_code for answer in answers] == [404] * 50
-
-    asyncio.run(run())
-
-
 # Users
 
 
@@ -1099,6 +1077,119 @@ def test_a_ref_is_only_for_projects_one_may_use(server, people):
         text = f"there is no project '{project}' on this server, or you may not use it"
         assert error_of(ask(server, "GET", query, headers=bob), 422) == text
     assert server.github.resolved == []
+
+
+@pytest.mark.parametrize(
+    ("change", "status", "why"),
+    [
+        ("given to eve", 404, "no build of these files passed with this command"),
+        ("given to fred", 422,
+         "there is no project 'example' on this server, or you may not use it"),
+        ("revoked", 401, None),
+        ("disabled", 401, None),
+        ("project taken away", 422,
+         "there is no project 'example' on this server, or you may not use it"),
+    ],
+)  # fmt: skip
+def test_who_loses_a_right_while_github_is_asked(server, people, monkeypatch, change, status, why):
+    accounts, tree_of = server.store.accounts, server.github.tree_of
+    accounts.create_user("eve", Role.USER, ["example"])
+    accounts.create_user("fred", Role.USER)
+    [key] = accounts.keys("bob")
+    other = accounts.identify(accounts.create_key("other", "bob"))  # its build stays bob's
+    server.finished(server.engine.submit(files_request(), other, server.zip())[0].id)
+    query = "/api/v1/passes?project=example&ref=main&command=test"
+    bob = bearer(people["bob"])
+    assert ask(server, "GET", query, headers=bob).json()["user"] == "bob"
+
+    def meanwhile(*args):
+        match change.split():
+            case ["given", "to", name]:
+                accounts.give_key(key.id, name)
+            case ["revoked"]:
+                accounts.revoke_key(key.id)
+            case ["disabled"]:
+                accounts.change_user("bob", disabled=True)
+            case _:
+                accounts.change_user("bob", projects=["other"])
+        return tree_of(*args)
+
+    monkeypatch.setattr(server.github, "tree_of", meanwhile)
+    error = error_of(ask(server, "GET", query, headers=bob), status)
+    assert why is None or error == why
+
+
+@contextmanager
+def asked_by_ref(server, web, monkeypatch, keys):
+    """Each of the keys asks with a GitHub that answers only at the end. Yields a function that
+    asks for another path, and checks at the end that all who waited were answered."""
+    go, started, tree_of = threading.Event(), [], server.github.tree_of
+
+    def slow(*args):
+        started.append(args)
+        assert go.wait(PATIENCE)
+        return tree_of(*args)
+
+    def get(key, path):
+        response = httpx.get(
+            f"http://127.0.0.1:{web.port}{path}", headers=bearer(key), timeout=10, trust_env=False
+        )
+        return response.status_code, response
+
+    def wait_for_github(key):
+        answers.append(
+            httpx.get(
+                f"http://127.0.0.1:{web.port}{BY_REF}",
+                headers=bearer(key),
+                timeout=PATIENCE,
+                trust_env=False,
+            ).status_code
+        )
+
+    monkeypatch.setattr(server.github, "tree_of", slow)
+    answers = []
+    waiting = [threading.Thread(target=wait_for_github, args=(key,)) for key in keys]
+    for thread in waiting:
+        thread.start()
+    try:
+        until(lambda: len(started) == len(keys))
+        yield get
+    finally:
+        go.set()
+        for thread in waiting:
+            thread.join()
+    assert answers == [404] * len(keys)
+
+
+BY_REF = "/api/v1/passes?project=example&ref=main&command=test"
+
+
+def test_one_user_cannot_take_all_questions_by_ref(server, people, web, monkeypatch):
+    bob, second = people["bob"], server.store.accounts.create_key("second", "bob")
+    with asked_by_ref(server, web, monkeypatch, [bob] * REFS_PER_USER) as get:
+        for key in (bob, second):
+            status, response = get(key, BY_REF)
+            assert status == 503 and int(response.headers["Retry-After"]) > 0
+            # What needs no GitHub is answered all the same.
+            assert get(key, BY_REF.replace("example", "nope"))[0] == 422
+            assert get(key, BUILDS)[0] == 200
+            assert get(key, f"/api/v1/passes?project=example&tree={TREE}&command=test")[0] == 404
+        monkeypatch.setattr(server.github, "tree_of", lambda repo, ref: TREE)
+        assert get(people["carl"], BY_REF)[0] == 404
+    assert get(bob, BY_REF)[0] == 404  # the places are free again
+
+
+def test_questions_by_ref_are_limited_in_all(server, people, web, monkeypatch):
+    accounts = server.store.accounts
+    users = [f"user-{number}" for number in range(REFS_AT_ONCE // REFS_PER_USER)]
+    for name in users:
+        accounts.create_user(name, Role.USER, ["example"])
+    keys = [accounts.create_key("pc", name) for name in users] * REFS_PER_USER
+    with asked_by_ref(server, web, monkeypatch, keys) as get:
+        status, response = get(people["carl"], BY_REF)
+        assert status == 503 and "GitHub" in response.json()["error"]
+        assert get(people["carl"], BUILDS)[0] == 200
+    assert get(people["carl"], BY_REF)[0] == 404
 
 
 # Cancelling

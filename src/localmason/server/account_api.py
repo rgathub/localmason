@@ -6,7 +6,6 @@ logged, with who did it, and never with a secret. Changes by localmason-admin ar
 
 import logging
 import math
-from collections import Counter
 from collections.abc import Callable, Iterable
 from datetime import date, datetime
 from typing import Annotated
@@ -19,7 +18,7 @@ from starlette.exceptions import HTTPException
 from localmason.server.accounts import AccountError, Accounts, Caller, Key, Role, User
 from localmason.server.config import Config
 from localmason.server.engine import Engine
-from localmason.server.http import API, Rights, Threads, unavailable
+from localmason.server.http import API, Places, Rights, Threads
 from localmason.server.passwords import MOST, check_rules
 from localmason.server.signin import Patience, own_gateways, refused_from, same_address
 from localmason.server.store import Store
@@ -118,23 +117,15 @@ class Passwords:
     def __init__(self, patience: Patience):
         self._patience = patience
         self._threads = Threads(AT_ONCE)
-        self._going: Counter[str] = Counter()  # by address, and those that wait, too
-
-    def _check_room(self, address: str) -> None:
-        if (
-            self._going.total() >= AT_ONCE + WAITING
-            or self._going[same_address(address)] >= FROM_ONE_ADDRESS
-        ):
-            raise unavailable("the server is checking other passwords: try again shortly", 5)
+        self._places = Places(
+            AT_ONCE + WAITING,
+            FROM_ONE_ADDRESS,
+            "the server is checking other passwords: try again shortly",
+        )
 
     async def run[T](self, address: str, call: Callable[..., T], *args) -> T:
-        self._check_room(address)
-        place = Counter([same_address(address)])
-        self._going += place
-        try:
+        with self._places.take(same_address(address)):
             return await self._threads.run(call, *args)
-        finally:
-            self._going -= place  # which also forgets an address that has none left
 
     async def check[T](self, name: str, address: str, call: Callable[..., T | None], *args) -> T:
         """Make a call that returns None if the password is wrong, unless it is too early."""
@@ -144,7 +135,7 @@ class Passwords:
                 f"too many wrong passwords: try again in {wait} seconds",
                 {"Retry-After": str(wait)},
             )
-        self._check_room(address)  # before it counts as a try
+        self._places.check(same_address(address))  # before it counts as a try
         self._patience.begin(name, address)
         try:
             found = await self.run(address, call, *args)

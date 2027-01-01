@@ -52,6 +52,8 @@ from localmason.server.http import (
     BuildId,
     Gate,
     Limits,
+    Places,
+    Rights,
     Threads,
     error_response,
     explain,
@@ -64,6 +66,8 @@ from localmason.server.uploads import FRAMING, Submissions
 from localmason.source import SourceError
 
 CONNECTIONS = 500  # at once, so that they cannot use up the server's memory and open files
+REFS_AT_ONCE = 16  # questions to GitHub about a ref, as each may wait for it
+REFS_PER_USER = 4  # of these, so that one user cannot keep out the others
 IDLE_PATIENCE = 60  # seconds for a connection to send a request, or to take the last answer
 HEADER_LIMIT = 64 * 1024  # bytes: a long command is part of the address of /passes
 CLOSE_PATIENCE = 3  # seconds for a WebSocket's last message to go out before it is closed
@@ -147,26 +151,33 @@ class Reader:
         project: str,
         command: list[str],
         *,
-        tree: str | None,
-        commit: str | None,
-        ref: str | None,
+        tree: str | None = None,
+        commit: str | None = None,
     ) -> BuildView | None:
-        """By one of tree, commit and ref. Only for a ref, GitHub is asked."""
-        settings = self._config.projects.get(project)
-        if settings is None or not caller.may_use(project):
-            raise RequestError(unknown_project(project))
+        """By one of tree and commit."""
+        settings = self._project(caller, project)
         # By its tree, so that a pass of the same files counts however they were sent.
-        if ref is not None:
-            tree = self._tree_of_ref(settings, ref)
-        elif commit is not None:
+        if commit is not None:
             tree = self._store.tree_of_commit(caller, commit)
         return tree and self._store.find_pass(caller, project, tree, command, settings.version)
 
-    def _tree_of_ref(self, project: Project, ref: str) -> str:
-        if project.github is None:
-            raise RequestError(f"project {project.name} has no GitHub repository")
+    def _project(self, caller: Caller, name: str) -> Project:
+        settings = self._config.projects.get(name)
+        if settings is None or not caller.may_use(name):
+            raise RequestError(unknown_project(name))
+        return settings
+
+    def repository(self, caller: Caller, project: str) -> str:
+        """The project's repository on GitHub. The only method here that does not block."""
+        repo = self._project(caller, project).github
+        if repo is None:
+            raise RequestError(f"project {project} has no GitHub repository")
+        return repo
+
+    def tree_of_ref(self, repo: str, ref: str) -> str:
+        """Ask GitHub."""
         try:
-            return self._github.tree_of(project.github, ref)
+            return self._github.tree_of(repo, ref)
         except SourceError as error:
             raise RequestError(str(error)) from error
 
@@ -328,7 +339,15 @@ def create_app(
     # Without the interactive pages and the description they are made from.
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, redirect_slashes=False)
     threads = Threads(40)
-    asking = Threads(16)  # apart from the others, as each may wait for GitHub
+    # Apart from the others, as each may wait for GitHub. As many as there are places, so that no
+    # question waits for its turn, perhaps for a client that is gone.
+    asking = Threads(REFS_AT_ONCE)
+    asked = Places(
+        REFS_AT_ONCE,
+        REFS_PER_USER,
+        "the server is asking GitHub about other refs: try again shortly",
+    )
+    rights = Rights(store.accounts, threads)
     submissions = Submissions(config, engine, threads, limits)
     reader = Reader(config, store, engine, github)
     docker = DockerHealth(engine, limits)
@@ -442,12 +461,18 @@ def create_app(
         if [tree, commit, ref].count(None) != 2:
             raise HTTPException(422, "give either a tree, a commit or a ref")
 
-        def find() -> BuildView | None:
-            return reader.find_pass(
-                request.state.caller, project, command, tree=tree, commit=commit, ref=ref
-            )
+        caller = request.state.caller
+        if ref is not None:
+            repo = reader.repository(caller, project)
+            with asked.take(caller.user_id):
+                tree = await asking.run(reader.tree_of_ref, repo, ref)
 
-        view = await (threads if ref is None else asking).run(find)
+        def find() -> BuildView | None:
+            # GitHub may have taken long, and the caller may have lost its rights meanwhile.
+            now = caller if ref is None else rights.as_now(request)
+            return reader.find_pass(now, project, command, tree=tree, commit=commit)
+
+        view = await threads.run(find)
         if view is None:
             raise HTTPException(404, "no build of these files passed with this command")
         return view

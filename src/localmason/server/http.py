@@ -11,8 +11,9 @@ import math
 import re
 import threading
 import time
-from collections.abc import Callable, Iterable
-from contextlib import suppress
+from collections import Counter
+from collections.abc import Callable, Hashable, Iterable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from typing import Annotated
 
@@ -131,6 +132,31 @@ def unavailable(message: str, retry_after: int = 10) -> HTTPException:
     """Only for a request that is turned away before anything was done: the client takes a
     Retry-After to mean that."""
     return HTTPException(503, message, {"Retry-After": str(retry_after)})
+
+
+class Places:
+    """How many calls may be under way or wait, in all and for each of those who ask."""
+
+    def __init__(self, most: int, each: int, full: str):
+        """Full is what one is told who gets no place."""
+        self._most = most
+        self._each = each
+        self._full = full
+        self._taken: Counter[Hashable] = Counter()
+
+    def check(self, who: Hashable) -> None:
+        if self._taken.total() >= self._most or self._taken[who] >= self._each:
+            raise unavailable(self._full, 5)
+
+    @contextmanager
+    def take(self, who: Hashable) -> Iterator[None]:
+        self.check(who)
+        place = Counter([who])
+        self._taken += place
+        try:
+            yield
+        finally:
+            self._taken -= place  # which also forgets one who has none left
 
 
 def nobody() -> HTTPException:

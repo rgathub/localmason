@@ -473,11 +473,15 @@ class Accounts:
     def give_key(self, key_id: int, user: str) -> None:
         """Make it another user's, with the builds that were sent with it."""
         with self._db.transaction():
-            receiver = self._user(user)["id"]
-            rows = self._db.rows("SELECT name FROM keys WHERE id = ?", (key_id,))
+            row = self._user(user)
+            receiver = row["id"]
+            rows = self._db.rows("SELECT name, user_id FROM keys WHERE id = ?", (key_id,))
             if not rows:
                 raise AccountError("there is no such key")
-            self._check_room(user, rows[0]["name"])
+            [(key_name, owner)] = rows
+            if owner == receiver:
+                raise AccountError(f"the key {key_name} is {row['name']}'s already")
+            self._check_room(user, key_name)
             self._db.execute("UPDATE keys SET user_id = ? WHERE id = ?", (receiver, key_id))
             self._db.execute("UPDATE builds SET user_id = ? WHERE key_id = ?", (receiver, key_id))
 
