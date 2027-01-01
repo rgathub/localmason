@@ -1,0 +1,53 @@
+name: Bug report
+description: Something in LocalMason doesn't work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Security problems should go through the repository's
+        **Security** tab instead, as described in SECURITY.md.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you expect, and what happened instead? Steps to reproduce help a lot.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Versions
+      description: From `localmason --version`, and `docker exec localmason localmason-admin --version` on the server.
+      placeholder: e.g. both 0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: part
+    attributes:
+      label: Where is the problem?
+      options:
+        - Client
+        - Server
+        - A build that behaves differently there
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: systems
+    attributes:
+      label: Systems
+      description: What the client and the server run on, and the version of Docker on the server.
+      placeholder: e.g. client on Windows 11, server on Unraid 7 with Docker 29
+  - type: textarea
+    id: output
+    attributes:
+      label: Output of the client
+      description: The command and its last lines. Never post your key.
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: Server log
+      description: The lines around the problem, from `docker logs localmason`. Remove any private paths or names you don't want to share.
+      render: text

@@ -26,6 +26,9 @@ lmason = "localmason.client.cli:main"
 localmason-admin = "localmason.server.admin:main"
 
 [dependency-groups]
+audit = [
+    "pip-audit>=2.10.1",
+]
 dev = [
     "localmason[server]",
     "pytest",

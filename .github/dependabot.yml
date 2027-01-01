@@ -1,0 +1,18 @@
+# Keeps the commit-pinned GitHub Actions, the Python dependencies and the Docker base images up to date.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      python:
+        update-types: [minor, patch]
+  - package-ecosystem: docker
+    directories: [/, /images/java, /images/panelglide]
+    schedule:
+      interval: weekly

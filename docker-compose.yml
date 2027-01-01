@@ -1,0 +1,31 @@
+# The LocalMason server. First follow docs/unraid.md: it makes the folders, the network and the configuration
+# that this file expects.
+#   docker compose up -d --build
+# The server holds the socket of Docker, which is equal to root on this machine: see the risks in README.md.
+services:
+  localmason:
+    image: localmason
+    build:
+      context: .
+    container_name: localmason
+    restart: unless-stopped
+    init: true
+    # The same as server_cpus and server_memory in the configuration
+    cpus: 1
+    mem_limit: 2g
+    memswap_limit: 2g
+    stop_grace_period: 30s
+    logging:                         # so that the log cannot fill the disk
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    ports:
+      - "8090:8090"
+    # For private repositories only: a file with the line LOCALMASON_GITHUB_TOKEN=...
+    # env_file: /mnt/cache/appdata/localmason/server.env
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # The data folder must be the one that the configuration names as host_data_dir
+      - /mnt/cache/appdata/localmason/data:/data
+      - /mnt/cache/appdata/localmason/config:/config:ro

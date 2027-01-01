@@ -1,5 +1,8 @@
 # LocalMason
 
+[![CI](https://github.com/rgathub/localmason/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/rgathub/localmason/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/rgathub/localmason/badge)](https://scorecard.dev/viewer/?uri=github.com/rgathub/localmason)
+
 LocalMason is a build server that you run yourself, with a command-line client. You send it a
 command and the files to run it on. It queues the command, runs it in a Docker container with fixed
 limits, and tells you whether it passed.
@@ -30,11 +33,10 @@ You need a Linux machine with Docker and cgroup version 2, and Git on your PC.
    only the folders differ elsewhere. At the end you have an address, such as `http://server:8090`, and
    a key.
 2. **Add a project** to the server's configuration: [docs/projects.md](docs/projects.md).
-3. **Install the client** on your PC with [uv](https://docs.astral.sh/uv/), from a copy of this
-   repository:
+3. **Install the client** on your PC with [uv](https://docs.astral.sh/uv/):
 
    ```text
-   uv tool install .
+   uv tool install git+https://github.com/rgathub/localmason
    ```
 
 4. **Set two environment variables** on your PC: `LOCALMASON_URL` to the address and `LOCALMASON_KEY` to
@@ -130,9 +132,12 @@ Read this before you install it.
 - [Set up the server](docs/unraid.md)
 - [Add a project](docs/projects.md)
 - [Instructions for Claude Code](docs/claude-instructions.md)
+- [How it is built](ARCHITECTURE.md)
+- [What has changed](CHANGELOG.md)
 
-To work on LocalMason itself: `uv sync`, then `uv run pytest`.
+Bug reports and fixes are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Please report security problems
+privately, as [SECURITY.md](SECURITY.md) says.
 
 ## Licence
 
-[MIT](LICENSE)
+[MIT](LICENSE). [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists what the server image contains from others.
