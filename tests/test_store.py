@@ -1,6 +1,7 @@
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import UTC, datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -131,6 +132,13 @@ def test_same_request_id_at_once(path):
     assert len(listed(stores[0])) == 10
     for store in stores:
         store.close()
+
+
+def test_an_earlier_build_is_found_while_another_process_writes(store, path):
+    sent = request()
+    view, _ = submit(store, caller_of(store), sent)
+    with closing(Store(path)) as other, other.db.transaction():
+        assert store.earlier(sent, caller_of(store)) == view
 
 
 def test_the_whole_request_is_kept(store):

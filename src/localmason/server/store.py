@@ -49,7 +49,8 @@ def _seen_by(caller: Caller, *, own: bool = False) -> tuple[str, tuple]:
     """The SQL condition, with its parameters, for the builds that a caller may see.
 
     own leaves out those of other users, which a signed-in admin sees as well. The projects are
-    those of now, and not those of when the caller was made.
+    those of now, but the role and the user are those of when the caller was made. So a caller that
+    is kept must be renewed with Accounts.again().
     """
     if caller.user_id is None or (caller.sees_all and not own):
         return "TRUE", ()
@@ -140,8 +141,7 @@ class Store:
         Raises NotAllowed if the caller may not send the request now, and RequestTaken if the
         build is another user's.
         """
-        with self.db.transaction():
-            return self._earlier(request, self._check_rights(request, caller))
+        return self._earlier(request, self._check_rights(request, caller))
 
     def _check_rights(self, request: BuildRequest, caller: Caller) -> Caller:
         """Return the caller as it is now."""

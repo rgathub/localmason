@@ -354,6 +354,16 @@ def test_the_state_of_a_build_that_waits(client, server):
     assert last(out).startswith(f"Build 2 is queued: position 2, {LOW_DISK}, ")
 
 
+def test_the_server_says_why_it_cancelled_a_build(client, server):
+    server.free = 0
+    server.submit()
+    server.store.finish(1, State.CANCELLED, reason="the account bob is disabled")
+    for command in ("status", "watch"):
+        code, out, _ = client(command, "1")
+        assert code == 122
+        assert last(out) == "Build 1 was cancelled: the account bob is disabled"
+
+
 def test_cancel(client, server):
     server.free = 0
     server.submit()
