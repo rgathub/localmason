@@ -210,12 +210,14 @@ for choosing another one at the first sign-in. **Until that is done, anybody on 
 and take the server over.** So do this now, in a browser on your PC:
 
 1. Open `http://SERVER:8090`, with the server's name or IP address on your network in place of `SERVER`.
-2. Sign in as `admin` with the password `localmason`.
+2. Sign in as `admin` with the password `localmason`. If the page says that the name or the password is wrong, although
+   you typed it right and nobody of yours has changed it, somebody was there before you. Do not reset the password:
+   stop and remove the container, empty the folder `data`, and go on from step 7.
 3. Choose a password of at least 12 characters. The page is [not encrypted](#the-page), so take one that you use
    nowhere else.
 4. Make sure that nobody was there before you, as a new password does not remove what somebody else has made. A new
    server has only the account `admin` under **Users**, and no key. If there is anything else, somebody took the
-   server over: stop and remove the container, empty the folder `data`, and go on from step 7.
+   server over: do the same as in item 2.
 5. Under **Account**, make a key for your PC and copy it. It is shown only this once. Keep it for step 9.
 
 The server keeps no more than a hash of passwords and keys. As long as the default password works, it writes a
@@ -285,7 +287,8 @@ Take a password that you use nowhere else.
 
 ### HTTPS with a proxy
 
-If you want the page encrypted, put a proxy in front of it. This example uses [Caddy](https://caddyserver.com/) on
+You do not need this to use the page. It is for you if others use your network whom you do not trust with your
+password. A proxy in front of the page then encrypts it. This example uses [Caddy](https://caddyserver.com/) on
 the same machine, with a certificate that it makes itself. Make a folder for it and write its configuration:
 
 ```text
@@ -293,10 +296,11 @@ mkdir -p /mnt/cache/appdata/localmason/caddy
 nano /mnt/cache/appdata/localmason/caddy/Caddyfile
 ```
 
-The file has these lines. `server` is the name by which your PCs know the server, and not its IP address:
+The file has these lines. In place of `SERVER`, put the name that you type in the browser for the server, such as
+`tower` or `tower.local`. An IP address does not work here:
 
 ```text
-server {
+SERVER {
 	tls internal
 	reverse_proxy localmason:8090
 }
@@ -314,22 +318,27 @@ docker run -d --name localmason-https --restart unless-stopped \
   caddy:2
 ```
 
-The page is now also at `https://server:8443`. Your browser warns until the PC trusts the proxy's certificate. On
-Windows, in PowerShell:
+The page is now also at `https://SERVER:8443`, with the same name. Your browser warns until the PC trusts the proxy's
+certificate. On Windows, in PowerShell:
 
 ```text
 scp root@server:/mnt/cache/appdata/localmason/caddy/data/caddy/pki/authorities/local/root.crt .
 certutil -user -addstore Root root.crt
 ```
 
+- On a phone, install the same file `root.crt` as a CA certificate in the settings, or the warning stays.
+- From then on, the device trusts whatever is signed with the key in `caddy/data`, for any website. So let nobody read
+  that folder.
 - Run `docker network connect localmason-web localmason` again each time that you make the server's container anew,
-  as in an upgrade. On Unraid, also set "Preserve user defined networks", as [step 4](#4-make-a-network-for-builds) says.
+  as in an upgrade. On Unraid, also set "Preserve user defined networks", as
+  [step 4](#4-make-a-network-for-builds) says.
 - **Keep `http://server:8090` in `LOCALMASON_URL`,** also if the page shows the other address with a new key. The
   client does not accept a certificate that the proxy made itself, so keys and files of the client stay
   unencrypted. It accepts one from a public authority, for a domain of your own.
 - **All sign-ins through the proxy come from one address, that of the proxy.** So the wrong passwords of one person
-  also make the others wait who sign in with the same name. Builds can reach the proxy too and try passwords there,
-  which the server otherwise [refuses](#who-can-sign-in). So choose long passwords.
+  also make the others wait who sign in with the same name. The server also checks only 3 passwords at a time from one
+  address, so somebody who keeps trying can hold up all sign-ins through the proxy. Builds can reach the proxy too
+  and try passwords there, which the server otherwise [refuses](#who-can-sign-in). So choose long passwords.
 - The proxy must not be reachable from the internet either.
 
 ## Users and keys
@@ -481,10 +490,11 @@ Do these once the new version runs:
 
 - Your keys go on working, and nothing has to change on your PCs. At its first start, the new version makes the
   account `admin`, which gets all keys and builds. From then on, a key sees only its owner's builds.
-- Replace the default password of that account at once, as in
-  [step 8](#8-secure-the-admin-and-create-a-key). You need no new key. Look at the accounts and at the keys of `admin`:
-  if there is another account, or a key that you do not know, somebody was there before you.
-  [Go back](#go-back) then, and upgrade again.
+- Replace the default password of that account at once, with only items 1 to 3 of
+  [step 8](#8-secure-the-admin-and-create-a-key), or with `user reset` if the server refuses the sign-in from there.
+  **Do not empty the folder `data`,** which has your builds and keys. Then look at the accounts and at the keys of
+  `admin`. If the default password is wrong, or there is another account or a key that you do not know, somebody was
+  there before you. [Go back](#go-back) then, and upgrade again.
 - If some keys are used by other people, make an account for each person and give it their keys, under **Users** or
   with these commands. Allow every project that they send builds to. Until you have done this, their key counts as
   yours.
@@ -616,6 +626,8 @@ to another server. Remove yours with `docker rm -f NAME`. Then remove the images
 
 If you made a network for builds, remove it with `docker network rm localmason`. If you made a proxy for HTTPS, remove
 it with `docker rm -f localmason-https`, and then its network with `docker network rm localmason-web`.
+Also delete its certificate from each device that trusts it. On Windows, run `certmgr.msc` and look under "Trusted Root
+Certification Authorities" for a name that begins with `Caddy Local Authority`.
 
 Last, delete the folder `/mnt/cache/appdata/localmason` with your configuration, token, accounts, keys, builds
 and logs. This cannot be undone. Delete the token on GitHub as well.

@@ -74,11 +74,12 @@ not trust:
   or read its storage, has the rights of the account. Signing out ends the token on
   the server too, and a new password ends all others of the account.
 - The files of the page can be read without a key and hold no data. Their
-  Content-Security-Policy allows only scripts, styles and connections of the server
-  itself, nothing inline, and no other site that frames the page. What comes from
-  builds is shown as text only.
-- Nobody can sign in from the network of builds. Behind a proxy the server cannot
-  tell who is a build, so builds can try passwords there.
+  Content-Security-Policy allows only scripts, styles, images and connections of the
+  server itself, and nothing inline. No other site can show the page in a frame. What
+  comes from builds is shown as text only.
+- Nobody can sign in from the network of builds, with two exceptions. With
+  `sign_in_from_host = true`, builds that come through the Docker host can try
+  passwords. Behind a proxy the server cannot tell who is a build, so they can too.
 
 Known limits, which the README lists under *Risks that you accept*, and the ones
 above are not vulnerabilities.
