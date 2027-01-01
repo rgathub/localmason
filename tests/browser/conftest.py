@@ -231,6 +231,9 @@ class Watch:
     def expect(self, status, path):
         """Status 0 is for an answer that does not come."""
         self.expected.add((status, path))
+        if (status, path) == (401, SESSION):
+            # The sign-in has ended. The list of builds may ask by itself at that moment, too.
+            self.expected |= {(401, "/api/v1/queue"), (401, "/api/v1/builds")}
 
     def follow(self, page):
         page.on("pageerror", lambda error: self.problems.append(f"page error: {error}"))
@@ -271,6 +274,8 @@ def new_page(browser, watch):
     yield new_page
     for context in contexts:
         for page in context.pages:
+            # A handler that still waits for the server would raise in the next test.
+            page.unroute_all(behavior="wait")
             page.evaluate("0")  # its answer comes after all messages of before
         context.close()
     assert watch.problems == []

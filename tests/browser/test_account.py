@@ -31,7 +31,6 @@ def test_change_the_password(site, signed_in, new_page, watch):
     expect(heading(page, "Account")).to_be_visible()
 
     watch.expect(401, SESSION)
-    watch.expect(401, "/api/v1/queue")  # which the list of builds asks for by itself
     ask(other)
     expect(other.get_by_text("You were signed out.")).to_be_visible()
     sign_in(other, "anna", PASSWORDS["anna"])
