@@ -351,6 +351,78 @@ def test_an_admin_who_is_stopped_while_a_password_is_hashed(
     asyncio.run(run())
 
 
+def change_after_the_check(api, monkeypatch, change):
+    """Make a change once the caller of the next request was looked at, and before it is done.
+
+    Returns a function that tells whether the database is as it was right after the change.
+    """
+    store, accounts = api.server.store, api.server.store.accounts
+    again, after = accounts.again, []
+
+    def stored():
+        names = ("users", "user_projects", "sessions", "keys")
+        return [[tuple(row) for row in store.db.rows(f"SELECT * FROM {name}")] for name in names]
+
+    def then_changed(caller):
+        monkeypatch.setattr(accounts, "again", again)
+        found = again(caller)
+        change(accounts)
+        after.append(stored())
+        return found
+
+    monkeypatch.setattr(accounts, "again", then_changed)
+    return lambda: after == [stored()]
+
+
+STOPS = {
+    "demoted": lambda accounts: accounts.change_user("anna", role=Role.USER),
+    "disabled": lambda accounts: accounts.change_user("anna", disabled=True),
+    "reset": lambda accounts: accounts.reset_password("anna"),
+}
+ADMINS_CHANGES = [
+    ("PATCH", "/users/anna", {"role": "admin", "disabled": False}),
+    ("PATCH", "/users/bob", {"projects": []}),
+    ("PATCH", "/users/nobody", {"projects": []}),  # nor is it told that there is none
+    ("POST", "/users", {"name": "dora", "role": "admin"}),
+    ("POST", "/users/bob/reset", None),
+    ("DELETE", "/users/bob/keys/{bobs}", None),
+    ("DELETE", "/users/nobody/keys/{bobs}", None),
+]
+OWN_CHANGES = [
+    ("POST", "/keys", {"name": "lasting"}),
+    ("DELETE", "/keys/{annas}", None),
+    ("POST", "/session/password", {"old": ANNAS, "new": "another password"}),
+]
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body", "stop", "status"),
+    [
+        *((*c, s, n) for c in ADMINS_CHANGES for s, n in (("demoted", 403), ("disabled", 401))),
+        *((*c, s, 401) for c in OWN_CHANGES for s in ("disabled", "reset")),
+    ],
+)
+def test_who_is_stopped_right_before_a_change_cannot_make_it(
+    api, monkeypatch, method, path, body, stop, status
+):
+    """Or an admin who is disabled or demoted could undo that, and a thief could keep a key."""
+    accounts = api.server.store.accounts
+    accounts.create_user("eve", Role.ADMIN)  # as the last admin has to stay one
+    accounts.create_key("mine", "anna")
+    ids = {f"{name}s": accounts.keys(name)[0].id for name in ("anna", "bob")}
+    unchanged = change_after_the_check(api, monkeypatch, STOPS[stop])
+    assert error_of(api(method, path.format(**ids), "anna", json=body), status)
+    assert unchanged()
+
+
+@pytest.mark.parametrize("stop", ["disabled", "reset"])
+def test_signing_out_of_a_sign_in_that_has_just_ended(api, monkeypatch, stop):
+    api.server.store.accounts.create_user("eve", Role.ADMIN)
+    unchanged = change_after_the_check(api, monkeypatch, STOPS[stop])
+    assert api("DELETE", "/session", "anna").status_code == 204  # which is what was asked for
+    assert unchanged()
+
+
 # The password
 
 

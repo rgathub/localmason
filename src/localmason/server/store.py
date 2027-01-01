@@ -128,6 +128,7 @@ class Store:
             if first := self._earlier(request, caller):
                 return first, False
             values["user_id"] = caller.user_id
+            values["key_id"] = None if caller.signed_in else caller.credential[1]
             columns = ", ".join(f'"{name}"' for name in values)
             marks = ", ".join("?" * len(values))
             self.db.execute(

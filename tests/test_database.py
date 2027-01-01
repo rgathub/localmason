@@ -39,6 +39,7 @@ def old_builds(path):
         rows = [dict(row) for row in db.execute("SELECT * FROM builds ORDER BY id")]
     for row in rows:
         row.pop("user_id", None)
+        row.pop("key_id", None)
     return rows
 
 
@@ -57,6 +58,18 @@ def test_an_old_database_keeps_keys_and_builds(path):
         assert store.accounts.keys()[1].created_at == datetime(2026, 12, 1, 1, tzinfo=UTC)
     assert len(before) == 3 and old_builds(path) == before
     assert contents(path)[0] == (1,)
+
+
+def test_the_upgrade_finds_the_key_of_each_old_build(path):
+    """As well as that can be known: an older build was sent with an earlier key of that name."""
+    old_database.make(path)
+    with closing(sqlite3.connect(path, autocommit=True)) as db:
+        db.execute("UPDATE keys SET created_at = (SELECT created_at FROM builds WHERE id = 2)")
+        db.execute("UPDATE builds SET client = 'revoked' WHERE id = 3")
+    with closing(Store(path)) as store:
+        [laptop] = [key.id for key in store.accounts.keys() if key.name == "laptop"]
+        rows = store.db.rows("SELECT key_id FROM builds ORDER BY id")
+        assert [row["key_id"] for row in rows] == [None, laptop, None]
 
 
 def tables(path):

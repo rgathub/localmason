@@ -31,12 +31,20 @@ REMEMBERED = timedelta(days=30)
 PAGE = "page"  # the client of a sign-in
 NOTE_PAUSE = 60  # seconds before "last used" is written again after that failed
 
+
+class Role(StrEnum):
+    USER = "user"
+    ADMIN = "admin"
+
+
 _PROJECTS = "(SELECT json_group_array(project) FROM user_projects WHERE user_id = users.id)"
 # One statement for all about a caller, so that it is from one moment.
+# Once there is an admin, a key without an owner is not valid. Only an older server leaves one.
 _KEY = f"""
 SELECT 'key' AS kind, keys.id, keys.name AS client, keys.last_used, keys.user_id,
     users.name AS user, role, disabled, 0 AS must_change, {_PROJECTS} AS projects
 FROM keys LEFT JOIN users ON users.id = keys.user_id
+WHERE (keys.user_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM users WHERE role = '{Role.ADMIN}'))
 """
 _SESSION = f"""
 SELECT 'session' AS kind, sessions.id, '{PAGE}' AS client, sessions.user_id,
@@ -47,11 +55,6 @@ _USER = f"""
 SELECT *, {_PROJECTS} AS projects,
     (SELECT COUNT(*) FROM keys WHERE user_id = users.id) AS keys FROM users
 """
-
-
-class Role(StrEnum):
-    USER = "user"
-    ADMIN = "admin"
 
 
 @dataclass(frozen=True)
@@ -170,7 +173,7 @@ class Accounts:
         """Whose key or sign-in this is. None if it is not, or no longer, a valid one."""
         if token.startswith("lms_"):
             return self._session("sessions.hash = ?", _hash(token))
-        rows = self._db.rows(f"{_KEY} WHERE keys.hash = ?", (_hash(token),))
+        rows = self._db.rows(f"{_KEY} AND keys.hash = ?", (_hash(token),))
         caller = _caller(rows[0]) if rows else None
         today = datetime.now(UTC).date().isoformat()
         if caller and rows[0]["last_used"] != today and monotonic() >= self._note_after:
@@ -189,7 +192,7 @@ class Accounts:
         _, credential_id = caller.credential
         if caller.signed_in:
             return self._session("sessions.id = ?", credential_id)
-        rows = self._db.rows(f"{_KEY} WHERE keys.id = ?", (credential_id,))
+        rows = self._db.rows(f"{_KEY} AND keys.id = ?", (credential_id,))
         return _caller(rows[0]) if rows else None
 
     def _session(self, condition: str, value: str | int) -> Caller | None:
@@ -252,9 +255,14 @@ class Accounts:
         role: Role | None = None,
         disabled: bool | None = None,
         projects: Iterable[str] | None = None,
+        check: Callable[[], None] = lambda: None,
     ) -> User:
-        """Change what is not None. Disabling ends the sign-ins of the user."""
+        """Change what is not None. Disabling ends the sign-ins of the user.
+
+        check is called first in the transaction, and may raise to refuse the change.
+        """
         with self._db.transaction():
+            check()
             row = self._user(name)
             user_id = row["id"]
             new_role = Role(row["role"]) if role is None else role
@@ -441,20 +449,12 @@ class Accounts:
         """Make it another user's, with the builds that were sent with it."""
         with self._db.transaction():
             receiver = self._user(user)["id"]
-            rows = self._db.rows(
-                "SELECT user_id, name, created_at FROM keys WHERE id = ?", (key_id,)
-            )
+            rows = self._db.rows("SELECT name FROM keys WHERE id = ?", (key_id,))
             if not rows:
                 raise AccountError("there is no such key")
-            owner, name, created_at = rows[0]
-            self._check_room(user, name)
+            self._check_room(user, rows[0]["name"])
             self._db.execute("UPDATE keys SET user_id = ? WHERE id = ?", (receiver, key_id))
-            # Older ones were sent with an earlier key of the same name.
-            self._db.execute(
-                "UPDATE builds SET user_id = ? "
-                "WHERE user_id = ? AND client = ? AND created_at >= ?",
-                (receiver, owner, name, created_at),
-            )
+            self._db.execute("UPDATE builds SET user_id = ? WHERE key_id = ?", (receiver, key_id))
 
     def _check_room(self, user: str, key_name: str) -> int:
         """Refuse a key that the user cannot have as well, and return the user's ID."""

@@ -15,7 +15,7 @@ DATABASE_NAME = "localmason.db"  # in the data folder
 PATIENCE = 30  # seconds to wait for another process that is writing
 
 # AUTOINCREMENT: the ID of a deleted build is never given to a new one, which matters
-# because logs and containers are named after it.
+# because logs and containers are named after it. So it is with keys, as builds name theirs.
 # request and command are JSON. request is all that the client sent.
 _BUILDS = """
 CREATE TABLE IF NOT EXISTS builds (
@@ -63,6 +63,8 @@ _UPGRADES = (
         "CREATE TABLE IF NOT EXISTS keys "
         "(name TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL)",
         "ALTER TABLE builds ADD COLUMN user_id INTEGER",
+        # The key that sent it, which may be revoked by now. NULL for a sign-in, or if not known.
+        "ALTER TABLE builds ADD COLUMN key_id INTEGER",
         """
         CREATE TABLE users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -105,6 +107,9 @@ _UPGRADES = (
         "INSERT INTO keys (name, hash, created_at) "
         "SELECT name, hash, created_at FROM old_keys ORDER BY created_at, rowid",
         "DROP TABLE old_keys",
+        # A build that is older than the key was sent with an earlier key of the same name.
+        "UPDATE builds SET key_id = (SELECT keys.id FROM keys "
+        "WHERE keys.name = builds.client AND keys.created_at <= builds.created_at)",
     ),
 )
 

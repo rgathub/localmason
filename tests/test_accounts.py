@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 import old_database
 import pytest
-from test_store import add, at_once, caller_of
+from test_store import add, at_once, caller_of, request, submit
 
 from localmason.server import accounts as accounts_module
 from localmason.server import passwords
@@ -256,6 +256,18 @@ def test_with_an_admin_each_key_needs_a_user(accounts, people):
     assert accounts.keys() == []
 
 
+def test_with_an_admin_a_key_without_a_user_is_refused(store, accounts):
+    """An older server that opened this database could have left one behind."""
+    key = accounts.create_key("laptop")
+    caller = accounts.identify(key)
+    accounts.create_user("anna", Role.ADMIN)
+    assert accounts.identify(key) and accounts.again(caller)
+    store.db.execute("UPDATE keys SET user_id = NULL")
+    assert accounts.identify(key) is None and accounts.again(caller) is None
+    accounts.give_key(key_id(accounts, "laptop"), "anna")
+    assert accounts.identify(key).user == accounts.again(caller).user == "anna"
+
+
 def test_a_user_has_at_most_50_keys(accounts, people):
     for number in range(50):
         accounts.create_key(f"key-{number}", "bob")
@@ -385,20 +397,38 @@ def test_last_used_is_not_tried_again_at_once(accounts, monkeypatch):
 def test_giving_a_key_away(store, accounts, people):
     accounts.create_key("other", "anna")
     key = accounts.create_key("laptop", "anna")
-    anna, bob = user_id(store, "anna"), user_id(store, "bob")
-    builds = [
-        add(store, client=client, user="anna") for client in ("laptop", "laptop", "other", "laptop")
-    ]
-    made = accounts.keys("anna")[1].created_at
-    long_before = utc(made - timedelta(microseconds=1))  # with an earlier key of this name
-    store.db.execute("UPDATE builds SET created_at = ? WHERE id = ?", (long_before, builds[0].id))
-    store.db.execute("UPDATE builds SET created_at = ? WHERE id = ?", (utc(made), builds[1].id))
-    bobs = add(store, client="laptop", user="anna")
-    store.db.execute("UPDATE builds SET user_id = ? WHERE id = ?", (bob + 1, bobs.id))
-
+    for client in ("laptop", "other", "laptop"):
+        add(store, client=client, user="anna")
     accounts.give_key(key_id(accounts, "laptop"), "bob")
     assert accounts.identify(key).user == "bob"
-    assert owners(store) == [anna, bob, anna, bob, bob + 1]
+    anna, bob = user_id(store, "anna"), user_id(store, "bob")
+    assert owners(store) == [bob, anna, bob]
+
+
+def test_giving_a_key_away_and_back_moves_no_build_of_another_key(store, accounts, people):
+    """Also if both keys have the same name, and the other one is gone."""
+    accounts.create_user("carl", Role.USER, ["example"])
+    accounts.change_user("bob", projects=["example"])
+    add(store, client="laptop", user="carl")
+    add(store, client="laptop", user="bob")
+    accounts.revoke_key(key_id(accounts, "laptop", "bob"), "bob")
+    carls = key_id(accounts, "laptop", "carl")
+    bob, carl = user_id(store, "bob"), user_id(store, "carl")
+    accounts.give_key(carls, "bob")
+    assert owners(store) == [bob, bob]
+    accounts.give_key(carls, "carl")
+    assert owners(store) == [carl, bob]
+
+
+def test_a_build_sent_with_a_sign_in_stays_when_a_key_is_given_away(store, accounts, people):
+    accounts.create_key("page", "anna")  # the name that such a build has as well
+    _, page = sign_in(accounts, "anna", people["anna"])
+    given = key_id(accounts, "page")
+    assert page.credential == ("session", given)  # the ID of another kind
+    submit(store, page, request())
+    add(store, client="page", user="anna")
+    accounts.give_key(given, "bob")
+    assert owners(store) == [user_id(store, "anna"), user_id(store, "bob")]
 
 
 def test_giving_a_key_is_refused(store, accounts, people):

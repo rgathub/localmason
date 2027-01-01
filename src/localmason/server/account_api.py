@@ -161,13 +161,6 @@ def _keys(accounts: Accounts, user: str) -> list[KeyView]:
     ]
 
 
-def _revoke(accounts: Accounts, caller: Caller, user: str, key_id: int) -> None:
-    found = [key for key in accounts.keys(user) if key.id == key_id]
-    if not (found and accounts.revoke_key(key_id, user)):
-        raise HTTPException(404, "there is no such key")
-    logger.info("%s revoked the key %s of %s", caller.user, found[0].name, found[0].user)
-
-
 def _listed(projects: Iterable[str]) -> str:
     return f"projects {', '.join(sorted(set(projects))) or 'none'}"
 
@@ -202,6 +195,9 @@ def account_routes(config: Config, store: Store, engine: Engine, threads: Thread
         if hasattr(request.state, "caller"):  # not for who signs in
             request.state.caller = await threads.run(as_now, request)
 
+    # A change is made in another thread call, before which the caller may lose the right to it.
+    # So as_now() is called again in the transaction of the change. Only signing out and a new
+    # password do without: they look at the sign-in itself.
     routes = APIRouter(prefix=API, dependencies=[Depends(check_again)])
 
     def session_of(caller: Caller) -> Session:
@@ -276,6 +272,7 @@ def account_routes(config: Config, store: Store, engine: Engine, threads: Thread
 
         def create() -> CreatedKey:
             with store.db.transaction():  # so that nobody revokes it before its ID is read
+                as_now(request)
                 key = accounts.create_key(body.name, user)
                 [key_id] = [each.id for each in accounts.keys(user) if each.name == body.name]
             logger.info("%s made the key %s of %s", user, body.name, user)
@@ -283,10 +280,17 @@ def account_routes(config: Config, store: Store, engine: Engine, threads: Thread
 
         return await threads.run(create)
 
+    def revoke(request: Request, user: str, key_id: int) -> None:
+        with store.db.transaction():
+            caller = as_now(request)
+            found = [key for key in accounts.keys(user) if key.id == key_id]
+            if not (found and accounts.revoke_key(key_id, user)):
+                raise HTTPException(404, "there is no such key")
+        logger.info("%s revoked the key %s of %s", caller.user, found[0].name, found[0].user)
+
     @routes.delete("/keys/{key_id}", status_code=204)
     async def revoke_key(request: Request, key_id: KeyId) -> None:
-        caller = request.state.caller
-        await threads.run(_revoke, accounts, caller, caller.user, key_id)
+        await threads.run(revoke, request, request.state.caller.user, key_id)
 
     @routes.get("/users")
     async def list_users() -> list[User]:
@@ -319,7 +323,7 @@ def account_routes(config: Config, store: Store, engine: Engine, threads: Thread
         check_projects(body.projects or ())
 
         def change() -> User:
-            user = accounts.change_user(name, **changes)
+            user = accounts.change_user(name, **changes, check=lambda: as_now(request))
             engine.look_again()  # its queued builds may have to go
             logger.info(
                 "%s changed the account %s: %s", request.state.caller.user, user.name, _told(body)
@@ -344,6 +348,6 @@ def account_routes(config: Config, store: Store, engine: Engine, threads: Thread
 
     @routes.delete("/users/{name}/keys/{key_id}", status_code=204)
     async def revoke_key_of(request: Request, name: str, key_id: KeyId) -> None:
-        await threads.run(_revoke, accounts, request.state.caller, name, key_id)
+        await threads.run(revoke, request, name, key_id)
 
     return routes
