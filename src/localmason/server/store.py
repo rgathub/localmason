@@ -139,7 +139,8 @@ class Store:
         """The build that was made for the same request_id, if there is one.
 
         Raises NotAllowed if the caller may not send the request now, and RequestTaken if the
-        build is another user's.
+        build is another user's. The caller and the build are read at two moments, so a repeated
+        request can be refused if the first admin is made in between.
         """
         return self._earlier(request, self._check_rights(request, caller))
 

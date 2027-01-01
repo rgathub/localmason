@@ -1243,7 +1243,8 @@ def test_an_account_that_changes_and_still_sees_the_build(server, people, web):
         assert messages(events)[-1]["build"]["state"] == "passed"
 
 
-def test_nothing_is_sent_once_a_check_has_found_the_build_hidden(server, people):
+@pytest.mark.parametrize("first", ["the look", "the check"])
+def test_nothing_is_sent_once_a_check_has_found_the_build_hidden(server, people, first):
     """Also if the answer to a look, which was asked before, comes at the same moment."""
     finished_build(server, b"secret")
     accounts = server.store.accounts
@@ -1261,8 +1262,10 @@ def test_nothing_is_sent_once_a_check_has_found_the_build_hidden(server, people)
             future = asyncio.get_running_loop().create_future()
             answers.append((looks, future, result))
             if len(answers) == 2:
-                for _, waiting, found in sorted(answers, key=lambda answer: answer[0]):
-                    waiting.set_result(found)
+                # Each in a turn of its own, or the one that is awaited here would be first.
+                answers.sort(key=lambda answer: answer[0], reverse=first == "the look")
+                for _, waiting, found in answers:
+                    asyncio.get_running_loop().call_soon(waiting.set_result, found)
             return await future
 
     class Socket:

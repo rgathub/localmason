@@ -179,6 +179,7 @@ class Follower:
         self._threads = threads
         self._limits = limits
         self._caller: Caller = websocket.state.caller  # as it was at the last check
+        self._refusal: int | None = None  # the code to close with, once a check has found one
 
     async def run(self) -> None:
         try:
@@ -214,9 +215,10 @@ class Follower:
             async with asyncio.timeout(patience):
                 await self._websocket.close(code)
 
-    async def _send_changes(self) -> None:
+    async def _send_changes(self) -> int | None:
         """The state first, then what changes, then the final state and the rest of the log.
 
+        Returns the refusal if a check has left one, as it may see that before it is cancelled.
         Closes the connection itself, so that the long wait for a slow client still ends when
         a check refuses the caller, the client is gone or the server stops.
         """
@@ -229,6 +231,8 @@ class Follower:
                 self._offset,
                 self._limits.event_chunk,
             )
+            if self._refusal is not None:
+                return self._refusal
             if found is None:
                 return await self._close(CLOSE_NO_BUILD, FINISH_CLOSE_PATIENCE)
             view, chunk = found
@@ -236,6 +240,8 @@ class Follower:
                 await self._send({"type": "state", "build": view.model_dump(mode="json")})
                 sent = view
             if chunk.text:
+                if self._refusal is not None:
+                    return self._refusal
                 await self._send({"type": "log", "chunk": chunk.model_dump(mode="json")})
             self._offset = chunk.next_offset
             if chunk.complete:
@@ -252,20 +258,25 @@ class Follower:
         while not self._engine.closing:
             if time.monotonic() >= next_check:
                 if code := await self._threads.run(self._check):
-                    # At once, as it may be about to send what it has looked up before.
-                    sending.cancel()
+                    sending.cancel()  # which may be waiting for a slow client
                     return code
                 next_check = time.monotonic() + self._limits.key_check
             await asyncio.sleep(self._limits.poll)
         return CLOSE_STOPPING
 
     def _check(self) -> int | None:
-        """Look at the caller's rights as they are now. Returns the code to close with, if any."""
+        """Look at the caller's rights as they are now. Returns the code to close with, if any.
+
+        Leaves it in a field as well, so that nothing more is sent before the loop gets to it.
+        """
         caller = self._store.accounts.again(self._caller)
         if caller is None:
-            return CLOSE_BAD_KEY
-        self._caller = caller
-        return None if self._store.visible(self._build_id, caller) else CLOSE_NO_BUILD
+            self._refusal = CLOSE_BAD_KEY
+        else:
+            self._caller = caller
+            if self._store.visible(self._build_id, caller) is None:
+                self._refusal = CLOSE_NO_BUILD
+        return self._refusal
 
     async def _until_gone(self) -> None:
         """Read what the client sends, which means nothing, until it is gone."""
