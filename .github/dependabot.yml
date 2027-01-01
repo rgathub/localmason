@@ -16,3 +16,12 @@ updates:
     directories: [/, /images/java, /images/panelglide]
     schedule:
       interval: weekly
+    # Chosen by hand: Python is the one of pyproject.toml and, as Node, of PanelGlide's own checks. Java is a
+    # long-term release
+    ignore:
+      - dependency-name: python
+        update-types: [version-update:semver-major, version-update:semver-minor]
+      - dependency-name: node
+        update-types: [version-update:semver-major]
+      - dependency-name: eclipse-temurin
+        update-types: [version-update:semver-major]

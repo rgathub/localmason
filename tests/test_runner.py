@@ -182,6 +182,7 @@ class Daemon:
         self.after_refusal = lambda: None
         self.logs = []  # what each successive request for the logs gets, as lists of chunks
         self.after_logs = lambda container: None
+        self.before_inspect = lambda container: None
         self.drop_create_reply = False
         self.name_taken = lambda: None
         self._next = 0
@@ -288,6 +289,7 @@ class Handler(BaseHTTPRequestHandler):
             del daemon.containers[container_id]
             return self.reply(204)
         if action == "json":
+            daemon.before_inspect(container)
             return self.reply(200, container)
         if action == "start":
             container["State"]["Status"] = "running"
@@ -573,10 +575,48 @@ def test_one_container_that_fails_does_not_keep_the_others(daemon, call):
 # Results
 
 
+FINISHED = "2026-12-31T10:20:30Z"
+
+
 @pytest.mark.parametrize(("code", "oom"), [(0, False), (3, False), (137, True)])
 def test_wait(daemon, code, oom):
     daemon.ours("", 7, 1, status="running", exit_code=code, oom=oom)
     assert docker_runner().wait(7, 1) == StepResult(code, oom)
+
+
+def test_docker_may_tell_late_that_memory_ran_out(daemon):
+    daemon.ours("", 7, 1, status="running", exit_code=137)
+    asked = []
+
+    def before_inspect(container):
+        if container["State"]["Status"] == "exited":
+            asked.append(container)
+            container["State"]["OOMKilled"] = len(asked) > 2
+
+    daemon.before_inspect = before_inspect
+    assert docker_runner().wait(7, 1) == StepResult(137, True)
+
+
+@pytest.mark.parametrize(("code", "again"), [(0, False), (1, False), (143, False), (137, True)])
+def test_only_after_a_kill_is_docker_asked_again_about_memory(daemon, monkeypatch, code, again):
+    monkeypatch.setattr(runner, "OOM_WAIT", 0.3)
+    daemon.ours("", 7, 1, status="running", exit_code=code)
+    assert docker_runner().wait(7, 1) == StepResult(code, False)
+    inspections = daemon.calls("GET", "/json")
+    assert (len([r for r in inspections if r[1] != "/containers/json"]) > 2) == again
+
+
+def test_a_killed_container_that_goes_while_docker_is_asked_again_keeps_its_result(daemon):
+    container_id = daemon.ours("", 7, 1, status="running", exit_code=137, finished=FINISHED)
+
+    def before_inspect(container):
+        if container["State"]["Status"] == "exited":
+            daemon.containers.pop(container_id, None)
+
+    daemon.before_inspect = before_inspect
+    result = docker_runner().wait(7, 1)
+    assert (result.exit_code, result.oom) == (137, False)
+    assert result.finished_at == datetime(2026, 12, 31, 10, 20, 30, 0, UTC)
 
 
 @pytest.mark.parametrize(
