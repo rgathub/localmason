@@ -1,4 +1,4 @@
-"""The database as version 0.1.0 made it, with its own SQL, to test the upgrade with."""
+"""The database as the server made it before accounts, with its own SQL, to test upgrades with."""
 
 import hashlib
 import json

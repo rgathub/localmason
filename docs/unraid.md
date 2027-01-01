@@ -51,7 +51,7 @@ tar -xf localmason.tar -C source
 
 ```text
 cd /mnt/cache/appdata/localmason/source
-docker build -t localmason:0.2.0 .
+docker build -t localmason:0.1.0 .
 ```
 
 Your projects need images too. This repository has one for Java and one for PanelGlide, and official images
@@ -96,7 +96,7 @@ found. It never falls back to another network. Create the network again, restart
 
 ### Change a network that you already have
 
-This is for a network that was made without the option above, such as one made for version 0.1.0. To see how
+This is for a network that was made without the option above, such as one made for a server without accounts. To see how
 yours is set:
 
 ```text
@@ -175,7 +175,7 @@ docker run -d --init --name localmason --restart unless-stopped \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v /mnt/cache/appdata/localmason/data:/data \
   -v /mnt/cache/appdata/localmason/config:/config:ro \
-  localmason:0.2.0
+  localmason:0.1.0
 ```
 
 Leave out the `--env-file` line if you have no token.
@@ -328,10 +328,13 @@ builds would end in error, and their containers would stay and go on outside the
 
 ## Upgrade
 
-If you come from version 0.1.0, also read [what is new for you](#from-version-010) before you begin.
+If your server has no accounts yet, also read [what is new for you](#from-a-server-without-accounts) before you
+begin. `docker exec localmason localmason-admin user list` then ends with an error.
 
 On your PC, make and copy the new `localmason.tar` as in step 2. Then, on the server, unpack it into an empty
-`source` folder and build the image under its new version, here 0.2.0:
+`source` folder and build the image under a name that the old one does not have. Here 0.2.0 stands for the new
+version. If its number has not changed, which `pyproject.toml` tells, add the date to it, such as
+`0.1.0-2030-01-31`, and use that wherever 0.2.0 stands below:
 
 ```text
 rm -rf /mnt/cache/appdata/localmason/source &&
@@ -373,7 +376,7 @@ uv tool install --reinstall .
 server's. If a newer client asks for something that the server does not know yet, the server refuses the build and
 names it.
 
-### From version 0.1.0
+### From a server without accounts
 
 The new version has accounts, and changes the database when it first starts. **An older server must not open
 the changed database.** To return to the old version, follow [Go back](#go-back), which puts your copy from
@@ -407,7 +410,7 @@ runs, as the workspaces are moved away too.
 - Accounts and keys that were made since then are gone.
 - Keys that were revoked since then work again, and so do accounts that were disabled.
 - Passwords, roles and allowed projects are as they were then.
-- Version 0.1.0 has no accounts. If you go back to it, every key sees and can do everything again.
+- If you go back to a version without accounts, every key sees and can do everything again.
 
 ```text
 cd /mnt/cache/appdata/localmason &&
@@ -435,8 +438,8 @@ is no container `localmason`, leave out the line that stops it. After `STOPPED`,
 
 After `DONE`, run the command of step 7, but name the old version in its last line, such as `localmason:0.1.0`. The
 new version would upgrade the restored database again. With Docker Compose, put the old image into the line `image:`
-of `docker-compose.yml`, and run `docker compose up -d --no-build`. For version 0.1.0 that image is `localmason`, if
-Compose built it. Then:
+of `docker-compose.yml`, and run `docker compose up -d --no-build`. For a version without accounts that image is
+`localmason`, if Compose built it. Then:
 
 - Revoke again the keys that must not work. If the old version has accounts, also disable again those that must not
   work. Do this before you tell anybody that the server is back. `docker exec localmason localmason-admin key list`
@@ -507,7 +510,7 @@ docker ps -a --filter label=localmason.build
 
 The second command lists containers of builds that are still there. Names that end in an instance name belong
 to another server. Remove yours with `docker rm -f NAME`. Then remove the images with
-`docker image rm localmason:0.2.0`, and the same for older versions and for those of your projects.
+`docker image rm localmason:0.1.0`, and the same for other versions and for those of your projects.
 
 If you made a network for builds, remove it with `docker network rm localmason`.
 

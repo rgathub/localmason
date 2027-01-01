@@ -5,7 +5,7 @@
 # The server holds the socket of Docker, which is equal to root on this machine: see the risks in README.md.
 services:
   localmason:
-    image: localmason:0.2.0          # with the version, so that an upgrade keeps the old image to go back to
+    image: localmason:0.1.0          # change this for an upgrade, which then keeps the old image
     build:
       context: .
     container_name: localmason
