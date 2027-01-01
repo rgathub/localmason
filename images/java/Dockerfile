@@ -4,6 +4,7 @@
 #
 # LocalMason runs it as 64000:64000, which has no entry in /etc/passwd, with a read-only root. Java
 # then takes its home folder from HOME, and the entries put the downloads in /cache.
+# Base images are named by tag, so a rebuild can get newer ones.
 FROM eclipse-temurin:25.0.5.1_2-jdk-noble AS maven
 # ADD, as the image has neither curl nor wget. The checksum is the one that Apache publishes.
 ADD https://repo1.maven.org/maven2/org/apache/maven/apache-maven/3.10.3/apache-maven-3.10.3-bin.tar.gz /tmp/maven.tar.gz

@@ -117,7 +117,7 @@ States: `queued`, `preparing`, `running`, then one of `passed`, `failed`, `timed
 - If the cache disk has less than 50 GB free, builds wait in the queue and the client shows that reason. They start once space is available, and can still be cancelled.
 - Cancel and timeout stop the whole container: 10 seconds to exit, then a forced stop.
 
-If the server restarts, queued builds stay queued, unless their project's settings have changed: those end as `error` and must be submitted again. Build containers keep running, and the server finds them again by label and resumes their logs. A running build whose container is gone becomes `error`, never `passed`. So does a build whose container ended before the machine last started, because it was probably cut off.
+If the server restarts, queued builds stay queued. If their project's settings have changed, queued builds and builds still in setup end as `error` and must be submitted again. Build containers keep running, and the server finds them again by label and resumes their logs. A running build whose container is gone becomes `error`, never `passed`. So does a build whose container ended before the machine last started, because it was probably cut off.
 
 ## API
 
@@ -178,7 +178,7 @@ Until the owner changes the push rule, a LocalMason pass does not replace the te
 - If the machine or its Docker service shuts down during a build, a command that answers the stop signal by exiting with 0 can be recorded as passed. The server lowers this risk but cannot rule it out. Run a build again if the machine restarted during it.
 - Where the kernel cannot limit swap, as on Unraid, "no extra swap" holds only while the machine has no swap.
 - The server holds the Docker socket, so a serious bug in it could give control of Unraid. The narrow API, approved images and fixed container settings limit this.
-- Builds have internet access to download packages, and can reach other devices on the home network, including Unraid itself and any share that allows guest access. Blocking that needs firewall rules on Unraid and is left for later. Version 1 is for the owner's own projects, not untrusted code.
+- Builds have internet access to download packages, and can reach other devices on the home network, including Unraid itself and any share that allows guest access. On Docker's default `bridge` network they can also reach other containers there directly, including ports that were never published. A Docker network of their own, which the Unraid guide recommends, prevents that. Blocking the rest needs firewall rules on Unraid and is left for later. Version 1 is for the owner's own projects, not untrusted code.
 - Traffic, including the key, is unencrypted HTTP on the home network.
 - Builds of the same project share a package cache.
 

@@ -26,17 +26,26 @@ localmason check HEAD --project example -- python -m pytest
   in the background. If the client is stopped, the build goes on: follow it with `watch`, and do not send
   it again.
 - The command after `--` runs without a shell. For shell features use `-- sh -c "..."`.
+- Git Bash on Windows rewrites arguments that begin with `/`, such as `/work/venv/bin/python`. Put
+  `MSYS_NO_PATHCONV=1` before the command to prevent that.
 
 **Read the exit code together with the last line of the output.** Only exit code 0 with the last line
 `Build N passed` is a pass.
 
-- `Build N failed: ...`: the code is the command's own. The end of the log is printed above it, and
-  `localmason logs N` prints all of it. `Step:` says whether a setup command failed or the command itself.
+- `Build N failed: exit code ...` and nothing after the number, with `Step: the command` above it: the
+  command itself failed. Only this is a result of the code. `localmason logs N` prints the whole log.
+- Any other failure may have nothing to do with the code: "disk limit", which another build of the project can
+  cause too, "out of memory", or `Step: setup command ...`, such as a download that failed. Read the reason and
+  the log first. Change no code for a download or limit problem. If it happens again, tell the user.
 - 120: trouble with the server, or the build could not be run. It says nothing about the code, so do not
-  change code because of it. If the output names a build, try `localmason watch N`. Otherwise see
-  `localmason list` before you send it again. If it happens again, tell the user.
+  change code because of it. If the last line is `Build N ended in error`, read its reason, which may ask you
+  to send the build again. If the connection was lost, use `localmason watch N`. If no build number was printed,
+  see `localmason list` before you send it again. If it happens again, tell the user.
 - 121: timed out. 122: cancelled. 123: wrong usage, settings or key: read the message.
 - 124, only from `status`: not finished yet, which is neither a pass nor a failure. Use `watch`.
+- 130 or 143: the client was stopped, and a build that was sent goes on. Use `localmason watch N`. If no build
+  number was printed, see `localmason list` first.
+- If the machine or Docker restarted during a build, neither a pass nor a failure counts: run it again.
 
 **Stray files.** Untracked files that Git does not ignore are sent as well, and the client lists them. They
 can change the result, and they change the fingerprint, so that `check` does not find the pass after the

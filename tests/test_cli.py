@@ -1187,6 +1187,17 @@ def test_a_broken_installation_is_not_taken_for_a_result(module):
     assert result.returncode == 120 and "installation" in json.loads(result.stdout)["error"]
 
 
+def test_another_error_is_not_called_a_broken_installation(monkeypatch, capsys):
+    def fail(*args):
+        raise RuntimeError("odd")
+
+    monkeypatch.setattr(cli, "_start", fail)
+    assert cli.main(["list"]) == 120
+    assert capsys.readouterr().err == (
+        "localmason: unexpected error in the client: RuntimeError: odd\n"
+    )
+
+
 def test_the_states_that_list_can_filter_by():
     assert list(cli.STATES) == [str(state) for state in State]
 

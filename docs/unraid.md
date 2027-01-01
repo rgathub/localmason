@@ -27,6 +27,10 @@ Use the path of the disk, `/mnt/cache/...`, and not `/mnt/user/...`. Do not run 
 tool on this folder: it would take the package caches away from the builds. If that has happened, delete
 the folders in `data/cache` while no build runs.
 
+Nothing may move these files either. In the settings of the `appdata` share, "Primary storage" should be this
+pool and "Secondary storage" should be "None", which is Unraid's default for `appdata`. If the mover action
+goes from the pool to the array, the mover takes files away from `/mnt/cache/...`, and the server loses them.
+
 ## 2. Copy the source to the server
 
 Unraid has no Git. On your PC, in a copy of this repository:
@@ -67,7 +71,26 @@ docker image inspect -f '{{.Id}}' localmason-java
 Between builds no container uses these images, so Unraid's Docker page lists them as orphan images. Do not
 remove them there, nor with `docker image prune -a`.
 
-## 4. Write the configuration
+## 4. Make a network for builds
+
+This step is recommended. On Docker's default network, `bridge`, builds can reach your other containers there
+directly, also on ports that you never published. Docker keeps its bridge networks apart, so give builds one
+of their own:
+
+```text
+docker network create localmason
+```
+
+Builds can still reach each other, the ports that this machine publishes, your home network and the internet.
+
+Unraid by default may remove networks that you made yourself when its Docker service starts. Under Settings,
+Docker, set "Preserve user defined networks" to "Yes". You can change that only while the
+Docker service is stopped, which stops all your containers.
+
+If the network is missing when a build starts, the build ends in error with Docker's message that it was not
+found. It never falls back to another network. Create the network again, and send the build again.
+
+## 5. Write the configuration
 
 ```text
 cd /mnt/cache/appdata/localmason
@@ -78,11 +101,12 @@ nano config/localmason.toml
 
 - `host_data_dir` is the data folder as Unraid sees it. It must be the same folder that the run command below
   mounts as `/data`.
+- `network` is the network of builds. Set it to `"localmason"` if you made one in step 4.
 - `[limits]` says how much LocalMason may use in all. The example has 14 CPUs and 32 GB: change that to what
   your machine can spare.
 - `[projects.…]` are your projects. Delete the examples that you do not need. See [projects.md](projects.md).
 
-## 5. A GitHub token, if you need one
+## 6. A GitHub token, if you need one
 
 The server needs it only to build commits of private repositories. Uploaded files need none, and neither do
 public repositories, though GitHub allows fewer requests without a token.
@@ -106,10 +130,10 @@ LOCALMASON_GITHUB_TOKEN=your-token
 
 Builds never get the token. Everyone who can use Docker on this machine can read it, with `docker inspect`.
 
-## 6. Start the server
+## 7. Start the server
 
 ```text
-docker run -d --name localmason --restart unless-stopped \
+docker run -d --init --name localmason --restart unless-stopped \
   --cpus 1 --memory 2g --memory-swap 2g --stop-timeout 30 \
   -p 8090:8090 \
   --env-file /mnt/cache/appdata/localmason/server.env \
@@ -123,6 +147,8 @@ Leave out the `--env-file` line if you have no token.
 
 - `--cpus` and `--memory` must not be more than `server_cpus` and `server_memory` in the configuration. The
   server refuses to start without these limits, because the limit for LocalMason as a whole counts on them.
+- `--init` lets the server be stopped at any moment, also while it starts, and clears away processes that Git
+  leaves behind.
 - `--stop-timeout 30` gives it time to stop cleanly, for which it needs up to about 8 seconds.
 - Docker may warn that the kernel does not support swap limits. See [the notes on Unraid](#notes-on-unraid).
 
@@ -136,7 +162,7 @@ curl http://localhost:8090/api/v1/health
 The second command should print `{"status":"ok"}`. `docker ps` shows `healthy` after a minute or so. It shows
 `unhealthy` also if the server runs and Docker does not answer it.
 
-## 7. Create a key
+## 8. Create a key
 
 Give each PC or person a key of its own, so that you can take back one without the others:
 
@@ -152,7 +178,7 @@ docker exec localmason localmason-admin key list
 docker exec localmason localmason-admin key revoke my-pc
 ```
 
-## 8. Connect your PC
+## 9. Connect your PC
 
 On your PC, set `LOCALMASON_KEY` to the key and `LOCALMASON_URL` to the server's name or IP address on your
 network with port 8090, such as `http://server:8090`. On Windows, in PowerShell:
@@ -182,19 +208,56 @@ Builds that run go on without the server, and it finds them again. If there is a
 says where, and Docker tries again and again until it is corrected. A new token needs a new container, as in
 an upgrade.
 
+Change `instance` only while no builds run. The server finds its containers by that name: running
+builds would end in error, and their containers would stay and go on outside the limits.
+
 ## Upgrade
 
-Copy the new source as in step 2, into an emptied `source` folder. Make a backup. Build the new image under a
-new version, and replace the container:
+On your PC, make and copy the new `localmason.tar` as in step 2. Then, on the server, unpack it into an empty
+`source` folder and build the image under its new version, here 0.2.0:
 
 ```text
+rm -rf /mnt/cache/appdata/localmason/source
+mkdir /mnt/cache/appdata/localmason/source
+tar -xf /mnt/cache/appdata/localmason/localmason.tar -C /mnt/cache/appdata/localmason/source
 docker build -t localmason:0.2.0 /mnt/cache/appdata/localmason/source
+```
+
+Stop the server, and keep a copy of its database and configuration:
+
+```text
 docker stop localmason
+mkdir /mnt/cache/appdata/localmason/before-0.2.0 &&
+cp -a /mnt/cache/appdata/localmason/data/localmason.db* /mnt/cache/appdata/localmason/before-0.2.0/
+cp -a /mnt/cache/appdata/localmason/config/localmason.toml /mnt/cache/appdata/localmason/before-0.2.0/
 docker rm localmason
 ```
 
-Then run the command of step 6 with the new version. Keys, builds and logs are in `data` and stay. Builds
-that run go on meanwhile. To go back, do the same with the old version and the data from your backup.
+Then run the command of step 7 with the new version. Keys, builds and logs are in `data` and stay. Builds
+that run go on meanwhile.
+
+Update the client on each PC as well, in the same copy of the repository:
+
+```text
+uv tool install --reinstall .
+```
+
+### Go back
+
+Never copy an old `localmason.db` beside the newer `localmason.db-wal` or `localmason.db-shm`: SQLite would mix
+them, which can damage the database. So first move all the present files away:
+
+```text
+docker stop localmason
+docker rm localmason
+mkdir /mnt/cache/appdata/localmason/after-0.2.0 &&
+mv /mnt/cache/appdata/localmason/data/localmason.db* /mnt/cache/appdata/localmason/after-0.2.0/ &&
+cp -a /mnt/cache/appdata/localmason/before-0.2.0/localmason.db* /mnt/cache/appdata/localmason/data/
+cp -a /mnt/cache/appdata/localmason/before-0.2.0/localmason.toml /mnt/cache/appdata/localmason/config/
+```
+
+Run the command of step 7 with the old version. Keep `after-0.2.0` until you have seen that the server works.
+Builds and keys made since the copy are forgotten. Send again what was queued or running when you made it.
 
 ## Back up
 
@@ -207,7 +270,7 @@ Back up these:
 | `data/logs` | The logs, if you want to keep them |
 
 Stop the server while you copy the database, so that its files fit together: `docker stop localmason`, copy,
-`docker start localmason`.
+`docker start localmason`. To restore a backup, follow [Go back](#go-back) with its files.
 
 Leave out the rest of `data`. `workspaces` and `cache` can be very large and change all the time. `scratch`,
 `uploads` and `trash` are only for the moment, and `server.lock` is empty. If you use a backup tool for
@@ -253,6 +316,8 @@ The second command lists containers of builds that are still there. Names that e
 to another server. Remove yours with `docker rm -f NAME`. Then remove the images with
 `docker image rm localmason:0.1.0`, and the same for those of your projects.
 
+If you made a network for builds, remove it with `docker network rm localmason`.
+
 Last, delete the folder `/mnt/cache/appdata/localmason` with your configuration, token, keys, builds and logs.
 This cannot be undone. Delete the token on GitHub as well.
 
@@ -262,7 +327,8 @@ This cannot be undone. Delete the token on GitHub as well.
   because Unraid has none by default. If you add swap, a build can use it on top of its memory limit.
 - **Shutdowns.** If the machine or its Docker service shuts down during a build, the build is normally recorded
   as an error with the reason "interrupted by a server restart". But if its command answers the stop signal by
-  ending with exit code 0, it can be recorded as passed. Run a build again if the machine restarted during it.
+  ending with exit code 0, it can be recorded as passed. If only Docker restarts, it can also be recorded as
+  failed. Neither counts: run a build again if the machine or Docker restarted during it.
 - **The Docker page.** The container was not made from an Unraid template, so you cannot edit or update it
   there. Starting, stopping and the log work. Once you have stopped it, it stays stopped after a restart of the
   machine until you start it again.

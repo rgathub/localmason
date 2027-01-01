@@ -671,8 +671,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _say(program, options, "stopped")
             return stop.exit_code
         except Exception as error:  # _run explains all others
-            why = f"{type(error).__name__}: {error}"
-            _say(program, options, f"cannot start, as its installation seems broken: {why}")
+            broken = "cannot start, as its installation seems broken"
+            what = broken if isinstance(error, ImportError) else "unexpected error in the client"
+            _say(program, options, f"{what}: {type(error).__name__}: {error}")
             return SERVER_TROUBLE
 
 

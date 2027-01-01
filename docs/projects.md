@@ -220,7 +220,8 @@ These are the defaults. You can change all but the last three, for one project o
 | `/tmp` | 2 GB | The disk is full there |
 
 Builds start strictly in the order in which they came. A build that needs much therefore holds up smaller
-ones behind it. The disk is measured every few seconds, so a build can go over its limit for a moment.
+ones behind it. Workspaces are measured about every 5 seconds and package caches about every 30, so a build can
+go over these limits for a moment.
 
 A command may have 1,024 arguments and 131,072 bytes in all.
 
@@ -245,7 +246,8 @@ them.
 
 With `--files`, the client sends what Git would commit if you added everything: tracked files with their
 present changes, and untracked files that Git does not ignore. It lists the untracked files first. Your
-repository and its index are not changed.
+repository and its index are not changed. An untracked folder that is a Git repository of its own is left out,
+and the client says so.
 
 Every extra file changes the fingerprint of the build. If you do not commit that file, `localmason check`
 will not find the pass. So leave out what does not belong to the change:

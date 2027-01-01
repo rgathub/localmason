@@ -3,6 +3,7 @@
 # For Debian instead of Alpine, change the base below to python:3.13-slim-trixie, and the line with
 # apk to:
 #   RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
+# Base images are named by tag, so that a rebuild gets their updates: it can differ from the last one.
 ARG BASE=python:3.13-alpine
 
 FROM $BASE AS build

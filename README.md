@@ -111,13 +111,17 @@ Read this before you install it.
   serious bug in LocalMason could give somebody control of the whole machine. To lower the risk, clients
   cannot choose images, mounts, privileges or limits, and builds never get the socket.
 - **Builds are not for untrusted code.** They run without root and with limits, but they can use the
-  internet and reach every device on your network, the host and its guest shares included.
+  internet and reach every device on your network, the host and its guest shares included. On Docker's
+  default network they also reach your other containers there, even on ports that were never published:
+  [give builds a network of their own](docs/unraid.md#4-make-a-network-for-builds).
 - **Traffic is not encrypted.** Keys, files and logs travel as plain HTTP. Use LocalMason on a network you
   trust, and never make it reachable from the internet.
-- **Every key can do everything**: see, start and cancel all builds of all projects.
+- **Every key can do everything**: see, start and cancel all builds of all projects. So it can
+  also read the files of the private repositories that the server may build.
 - **Builds of one project share a package cache**, so one build can change what the next one finds there.
-- **A build can be recorded as passed by mistake** if the machine or its Docker service shuts down during
-  it, and its command answers the stop signal with exit code 0. Run a build again if that happened.
+- **A shutdown can falsify a result.** If the machine or its Docker service shuts down or restarts during a
+  build, and its command answers the stop signal with exit code 0, the build can be recorded as passed. If
+  only Docker restarts, it can also be recorded as failed. Neither counts: run the build again.
 - **Without swap limits in the kernel, as on Unraid,** a build stays within its memory only while the
   machine has no swap.
 
