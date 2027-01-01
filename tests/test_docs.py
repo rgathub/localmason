@@ -147,6 +147,13 @@ def test_the_admin_commands_are_valid():
         admin._parse(shlex.split(line))
 
 
+def test_the_compose_file_names_this_version():
+    """Or an upgrade would take the name from the old image, which is needed to go back."""
+    version = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))["project"]["version"]
+    text = (ROOT / "docker-compose.yml").read_text("utf-8")
+    assert re.findall(r"^ *image: (\S+)", text, re.M) == [f"localmason:{version}"]
+
+
 def test_links_between_the_pages():
     for page in PAGES:
         for target, anchor in re.findall(

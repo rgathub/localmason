@@ -120,7 +120,8 @@ queued wait, and run afterwards.
 
 If your configuration says `network = "bridge"`, builds do not use the network `localmason`. Set
 `network = "localmason"` in the configuration and run `docker restart localmason`. If there is no such network
-yet, make it first with the command at the top of this step.
+yet, make it first with the command at the top of this step. Change `network` only while no build runs: the server
+refuses sign-ins only from the network that is set now, so a build on the former one could try passwords.
 
 ## 5. Write the configuration
 
@@ -180,8 +181,9 @@ docker run -d --init --name localmason --restart unless-stopped \
 Leave out the `--env-file` line if you have no token.
 
 If you use Docker Compose, [docker-compose.yml](../docker-compose.yml) does the same: run
-`docker compose up -d --build` in the folder `source`, after steps 1 to 6 and after each upgrade of the source. It reads the token from `server.env` if
-that file is there.
+`docker compose up -d --build` in the folder `source`, after steps 1 to 6 and after each upgrade of the source. It
+builds the image under the version that the file names, and older images stay. It reads the token from `server.env`
+if that file is there.
 
 - `--cpus` and `--memory` must not be more than `server_cpus` and `server_memory` in the configuration. The
   server refuses to start without these limits, because the limit for LocalMason as a whole counts on them.
@@ -427,10 +429,14 @@ is no container `localmason`, leave out the line that stops it. After `STOPPED`,
   their place, and start the old version.
 - Only `after-0.2.0` is there: it is from an earlier time. Keep it, and rename it if you want to go back again.
 
-After `DONE`, run the command of step 7 with the old version. Then:
+After `DONE`, run the command of step 7, but name the old version in its last line, such as `localmason:0.1.0`. The
+new version would upgrade the restored database again. With Docker Compose, put the old image into the line `image:`
+of `docker-compose.yml`, and run `docker compose up -d --no-build`. For version 0.1.0 that image is `localmason`, if
+Compose built it. Then:
 
-- Revoke again the keys that must not work, and disable again such accounts, before you tell anybody that the
-  server is back. `docker exec localmason localmason-admin key list` shows the keys.
+- Revoke again the keys that must not work. If the old version has accounts, also disable again those that must not
+  work. Do this before you tell anybody that the server is back. `docker exec localmason localmason-admin key list`
+  shows the keys.
 - Look at `localmason list` before you send anything again. Of the builds that were queued or running when the
   copy was made, those from GitHub may run by themselves, and uploaded files have to be sent again.
 - Do not use any build number that you noted since the copy. The server gives these numbers again, to other builds.
