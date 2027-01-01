@@ -294,7 +294,7 @@ requires-dist = [
     { name = "httpx" },
     { name = "pydantic" },
     { name = "python-multipart", marker = "extra == 'server'" },
-    { name = "uvicorn", marker = "extra == 'server'" },
+    { name = "uvicorn", marker = "extra == 'server'", specifier = ">=0.58.0,<0.59" },
     { name = "websockets", specifier = ">=15.0" },
 ]
 provides-extras = ["server"]

@@ -1,0 +1,132 @@
+# LocalMason
+
+LocalMason is a build server that you run yourself, with a command-line client. You send it a
+command and the files to run it on. It queues the command, runs it in a Docker container with fixed
+limits, and tells you whether it passed.
+
+It is for a person or a small team with a spare Linux machine, such as a home server, and a PC that is
+too busy with tests. Several people, scripts or AI coding sessions can share one server: builds wait in
+one queue instead of competing for one processor.
+
+```text
+your PC                              your server
+localmason client  -- HTTP -->  localmason server  -- Docker -->  one container per step of a build
+```
+
+- **Your files as they are.** A build runs on your Git working folder with its uncommitted changes, or
+  on a commit that the server fetches from GitHub.
+- **Results you can trust.** Every build records the Git tree ID of its files. Later you can ask whether
+  exactly the files of a commit have passed.
+- **Any language.** A project is a Docker image and a few lines of configuration.
+
+Version 1 gives you the result and the log. It does not give you files that a build made, build Docker
+images, run Windows or GPU jobs, or have a web page.
+
+## Quick start
+
+You need a Linux machine with Docker and cgroup version 2, and Git on your PC.
+
+1. **Set up the server.** [docs/unraid.md](docs/unraid.md) has every step. It is written for Unraid, and
+   only the folders differ elsewhere. At the end you have an address, such as `http://server:8090`, and
+   a key.
+2. **Add a project** to the server's configuration: [docs/projects.md](docs/projects.md).
+3. **Install the client** on your PC with [uv](https://docs.astral.sh/uv/), from a copy of this
+   repository:
+
+   ```text
+   uv tool install .
+   ```
+
+4. **Set two environment variables** on your PC: `LOCALMASON_URL` to the address and `LOCALMASON_KEY` to
+   the key.
+5. **Run something**, from inside a Git repository:
+
+   ```text
+   localmason run --project example --files . -- python -m pytest
+   ```
+
+## Commands
+
+```text
+localmason run --project example --files . -- python -m pytest
+localmason run --project example --github owner/name@main -- python -m pytest
+localmason status 42
+localmason watch 42
+localmason logs 42
+localmason cancel 42
+localmason list
+localmason check HEAD --project example -- python -m pytest
+```
+
+| Command | What it does |
+| --- | --- |
+| `run` | Sends a build, and follows it to its result. With `--detach` it returns once the build is queued |
+| `status` | Shows the state of a build, or its result |
+| `watch` | Follows a build from the start of its log to its result |
+| `logs` | Prints the log of a build as far as it goes |
+| `cancel` | Cancels a queued or running build |
+| `list` | Lists the latest builds |
+| `check` | Asks whether a command has passed on exactly the files of a commit, with the project's present settings |
+
+Everything after the first `--` is the command, and it is passed on unchanged. No shell reads it on the
+server. For shell features, run a shell: `-- sh -c "make && make test"`.
+
+`--files` sends the whole Git repository around the folder: tracked files as they are now, and untracked
+files that Git does not ignore. The `.git` folder is never sent. `--tracked-only` and `--exclude` leave out
+untracked files: see [what is sent](docs/projects.md#what-is-sent).
+
+Ctrl+C stops following and leaves the build running. `--json` prints one JSON object as the result; all
+commands but `logs` have it. `localmason run --help` explains every option. The client is also installed
+under the shorter name `lmason`.
+
+The client ignores proxy settings and does not follow redirects.
+
+## Exit codes
+
+These are the codes of `run`, `watch` and `status`:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | The build passed |
+| its own | The build failed. This is the exit code of the command or setup command that failed, or 1 if there is none |
+| 120 | The server cannot be reached or failed, or it could not run the build. This says nothing about your code |
+| 121 | The build timed out |
+| 122 | The build was cancelled |
+| 123 | Wrong usage, settings, key or request |
+| 124 | The build is not finished yet. Only `status` returns this |
+| 130 | You stopped the client with Ctrl+C. The build goes on |
+| 143 | The system stopped the client (SIGTERM). The build goes on |
+
+A command can return one of these codes itself, so read the last line of the output as well. It always
+names the state, such as `Build 42 passed` or `Build 42 failed: exit code 1`.
+
+With `--detach`, and for `logs`, `cancel` and `list`, 0 means only that the request worked. `check` returns
+0 if there is such a pass and 1 if there is none.
+
+## Risks that you accept
+
+Read this before you install it.
+
+- **The server holds the Docker socket, and access to that socket is equal to root on the host.** A
+  serious bug in LocalMason could give somebody control of the whole machine. To lower the risk, clients
+  cannot choose images, mounts, privileges or limits, and builds never get the socket.
+- **Builds are not for untrusted code.** They run without root and with limits, but they can use the
+  internet and reach every device on your network, the host and its guest shares included.
+- **Traffic is not encrypted.** Keys, files and logs travel as plain HTTP. Use LocalMason on a network you
+  trust, and never make it reachable from the internet.
+- **Every key can do everything**: see, start and cancel all builds of all projects.
+- **Builds of one project share a package cache**, so one build can change what the next one finds there.
+- **A build can be recorded as passed by mistake** if the machine or its Docker service shuts down during
+  it, and its command answers the stop signal with exit code 0. Run a build again if that happened.
+- **Without swap limits in the kernel, as on Unraid,** a build stays within its memory only while the
+  machine has no swap.
+
+## More
+
+- [Set up the server](docs/unraid.md)
+- [Add a project](docs/projects.md)
+- [Instructions for Claude Code](docs/claude-instructions.md)
+
+To work on LocalMason itself: `uv sync`, then `uv run pytest`.
+
+No licence has been chosen yet.

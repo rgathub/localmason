@@ -1,0 +1,49 @@
+# Instructions for Claude Code
+
+Copy the text below into a `CLAUDE.md`. Replace `example` with the name of your project on the server, and
+the test command with your own.
+
+---
+
+## Test runs on LocalMason
+
+LocalMason is a build server on the local network. Use it for long or heavy test runs and builds during
+development, so that they do not slow this PC down. Run short checks here. It needs `LOCALMASON_URL` and
+`LOCALMASON_KEY` in the environment: never print the key.
+
+```text
+localmason run --project example --files . -- python -m pytest
+localmason status 42
+localmason watch 42
+localmason logs 42
+localmason cancel 42
+localmason list --project example
+localmason check HEAD --project example -- python -m pytest
+```
+
+- `run --files .` sends the whole Git repository with its uncommitted changes, and waits for the result.
+- A build can wait in a queue and then take longer than your own time limit for a command, so start `run`
+  in the background. If the client is stopped, the build goes on: follow it with `watch`, and do not send
+  it again.
+- The command after `--` runs without a shell. For shell features use `-- sh -c "..."`.
+
+**Read the exit code together with the last line of the output.** Only exit code 0 with the last line
+`Build N passed` is a pass.
+
+- `Build N failed: ...`: the code is the command's own. The end of the log is printed above it, and
+  `localmason logs N` prints all of it. `Step:` says whether a setup command failed or the command itself.
+- 120: trouble with the server, or the build could not be run. It says nothing about the code, so do not
+  change code because of it. If the output names a build, try `localmason watch N`. Otherwise see
+  `localmason list` before you send it again. If it happens again, tell the user.
+- 121: timed out. 122: cancelled. 123: wrong usage, settings or key: read the message.
+- 124, only from `status`: not finished yet, which is neither a pass nor a failure. Use `watch`.
+
+**Stray files.** Untracked files that Git does not ignore are sent as well, and the client lists them. They
+can change the result, and they change the fingerprint, so that `check` does not find the pass after the
+commit. Leave them out with `--exclude NAME`, or all of them with `--tracked-only`. If a new file belongs to
+your change, send it.
+
+If the client refuses a file that looks like a secret, leave it out with `--exclude`. Do not use
+`--allow-secret` unless the user says so.
+
+**A pass here does not replace the test run on this PC before a push.** `check` is for information only.

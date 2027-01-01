@@ -32,10 +32,28 @@ image = "sha256:0000000000000000000000000000000000000000000000000000000000000000
 # Needed only to build commits from GitHub.
 github = "owner/name"
 # Commands run before the submitted one, each as a list of arguments.
-setup = [["python", "-m", "venv", "/work/venv"]]
+setup = [
+    ["python", "-m", "venv", "/work/venv"],
+    ["pip", "install", "-r", "requirements.txt"],
+]
+# Every build of the project can read these, so put no secrets here.
 env = { CI = "true" }
 # Each build's limits, shown here with their defaults. timeout is in seconds.
 # Processes (2048) and shared memory (1 GB) are the same for every build.
 # cpus = 6.5
 # memory = "15g"
 # timeout = 1800
+
+# More kinds of project, which docs/projects.md explains.
+[projects.node-example]
+image = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+setup = [["npm", "ci"]]
+env = { CI = "true" }
+
+[projects.java-example]
+image = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+env = { MAVEN_ARGS = "-B -ntp -Dmaven.repo.local=/cache/maven" }
+
+[projects.gradle-example]
+image = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+env = { GRADLE_USER_HOME = "/cache/gradle", GRADLE_OPTS = "-Dorg.gradle.daemon=false" }

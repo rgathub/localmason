@@ -1,0 +1,7 @@
+# Everything stays out but what the server image is made from, so that no key, configuration or
+# build data in this folder can get into an image.
+*
+!pyproject.toml
+!uv.lock
+!src
+**/__pycache__

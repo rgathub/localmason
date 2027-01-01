@@ -14,7 +14,7 @@ server = [
     "docker",
     "fastapi",
     "python-multipart",
-    "uvicorn",
+    "uvicorn>=0.58.0,<0.59",  # app.py uses private parts of it
 ]
 
 [project.scripts]

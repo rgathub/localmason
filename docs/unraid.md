@@ -1,0 +1,268 @@
+# Set up the server on Unraid
+
+These steps also work on another Linux machine with Docker: only the folders differ. Run them as root in
+Unraid's terminal, unless a step says otherwise.
+
+**Before you begin:** the server gets Docker's socket, and access to that is equal to root on this machine.
+Read [the risks](../README.md#risks-that-you-accept) first.
+
+You need:
+
+- Docker with cgroup version 2. `docker info | grep -i cgroup` must say `Cgroup Version: 2`.
+- A cache disk or pool with well over 50 GB free, as builds wait below that. The examples use `/mnt/cache`.
+  If your pool has another name, change it everywhere.
+
+## 1. Create the folders
+
+```text
+mkdir -p /mnt/cache/appdata/localmason/data /mnt/cache/appdata/localmason/config /mnt/cache/appdata/localmason/source
+chmod 700 /mnt/cache/appdata/localmason
+```
+
+The server runs as root in its container, and only root needs access to these folders. With mode 700 nobody
+else can read them, also if `appdata` is shared on the network. Inside `data`, the server itself gives each
+build's workspace, and the package caches, to user 64000, which builds run as.
+
+Use the path of the disk, `/mnt/cache/...`, and not `/mnt/user/...`. Do not run Unraid's "New Permissions"
+tool on this folder: it would take the package caches away from the builds. If that has happened, delete
+the folders in `data/cache` while no build runs.
+
+## 2. Copy the source to the server
+
+Unraid has no Git. On your PC, in a copy of this repository:
+
+```text
+git archive -o localmason.tar HEAD
+scp localmason.tar root@server:/mnt/cache/appdata/localmason/
+```
+
+Then on the server:
+
+```text
+cd /mnt/cache/appdata/localmason
+tar -xf localmason.tar -C source
+```
+
+## 3. Build the images
+
+```text
+cd /mnt/cache/appdata/localmason/source
+docker build -t localmason:0.1.0 .
+```
+
+Your projects need images too. This repository has one for Java and one for PanelGlide, and official images
+often do: see [projects.md](projects.md).
+
+```text
+docker build -t localmason-java images/java
+docker build -t localmason-panelglide images/panelglide
+```
+
+The configuration names them by ID. This prints it:
+
+```text
+docker image inspect -f '{{.Id}}' localmason-java
+```
+
+Between builds no container uses these images, so Unraid's Docker page lists them as orphan images. Do not
+remove them there, nor with `docker image prune -a`.
+
+## 4. Write the configuration
+
+```text
+cd /mnt/cache/appdata/localmason
+cp source/examples/localmason.toml config/localmason.toml
+chmod 600 config/localmason.toml
+nano config/localmason.toml
+```
+
+- `host_data_dir` is the data folder as Unraid sees it. It must be the same folder that the run command below
+  mounts as `/data`.
+- `[limits]` says how much LocalMason may use in all. The example has 14 CPUs and 32 GB: change that to what
+  your machine can spare.
+- `[projects.…]` are your projects. Delete the examples that you do not need. See [projects.md](projects.md).
+
+## 5. A GitHub token, if you need one
+
+The server needs it only to build commits of private repositories. Uploaded files need none, and neither do
+public repositories, though GitHub allows fewer requests without a token.
+
+On GitHub, create a **fine-grained personal access token**. Choose "Only select repositories" and pick those
+that the server builds. Under the repository permissions, give it **Contents: Read-only** and nothing else.
+Then put it into a file of its own:
+
+```text
+cd /mnt/cache/appdata/localmason
+touch server.env
+chmod 600 server.env
+nano server.env
+```
+
+The file has one line, without quotes:
+
+```text
+LOCALMASON_GITHUB_TOKEN=your-token
+```
+
+Builds never get the token. Everyone who can use Docker on this machine can read it, with `docker inspect`.
+
+## 6. Start the server
+
+```text
+docker run -d --name localmason --restart unless-stopped \
+  --cpus 1 --memory 2g --memory-swap 2g --stop-timeout 30 \
+  -p 8090:8090 \
+  --env-file /mnt/cache/appdata/localmason/server.env \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v /mnt/cache/appdata/localmason/data:/data \
+  -v /mnt/cache/appdata/localmason/config:/config:ro \
+  localmason:0.1.0
+```
+
+Leave out the `--env-file` line if you have no token.
+
+- `--cpus` and `--memory` must not be more than `server_cpus` and `server_memory` in the configuration. The
+  server refuses to start without these limits, because the limit for LocalMason as a whole counts on them.
+- `--stop-timeout 30` gives it time to stop cleanly, for which it needs up to about 8 seconds.
+- Docker may warn that the kernel does not support swap limits. See [the notes on Unraid](#notes-on-unraid).
+
+Look whether it runs:
+
+```text
+docker logs localmason
+curl http://localhost:8090/api/v1/health
+```
+
+The second command should print `{"status":"ok"}`. `docker ps` shows `healthy` after a minute or so. It shows
+`unhealthy` also if the server runs and Docker does not answer it.
+
+## 7. Create a key
+
+Give each PC or person a key of its own, so that you can take back one without the others:
+
+```text
+docker exec localmason localmason-admin key create my-pc
+```
+
+It is shown only this once. The server keeps no more than a hash of it. To see the names of the keys, and to
+stop one from working:
+
+```text
+docker exec localmason localmason-admin key list
+docker exec localmason localmason-admin key revoke my-pc
+```
+
+## 8. Connect your PC
+
+On your PC, set `LOCALMASON_KEY` to the key and `LOCALMASON_URL` to the server's name or IP address on your
+network with port 8090, such as `http://server:8090`. On Windows, in PowerShell:
+
+```text
+setx LOCALMASON_URL http://server:8090
+setx LOCALMASON_KEY your-key
+```
+
+Open a new window after that. Then `localmason list` should say that there are no such builds. The
+[README](../README.md#quick-start) says how to install the client.
+
+**The server must not be reachable from the internet.** Anyone with a key can run commands on it, and the
+key travels unencrypted. Do not forward port 8090 in your router, and do not put it behind a public proxy or
+tunnel. To use another port, change the first number: `-p 8095:8090`, and then `http://server:8095`.
+
+## Change the configuration
+
+Edit `config/localmason.toml`, then:
+
+```text
+docker restart localmason
+docker logs --tail 20 localmason
+```
+
+Builds that run go on without the server, and it finds them again. If there is a mistake in the file, the log
+says where, and Docker tries again and again until it is corrected. A new token needs a new container, as in
+an upgrade.
+
+## Upgrade
+
+Copy the new source as in step 2, into an emptied `source` folder. Make a backup. Build the new image under a
+new version, and replace the container:
+
+```text
+docker build -t localmason:0.2.0 /mnt/cache/appdata/localmason/source
+docker stop localmason
+docker rm localmason
+```
+
+Then run the command of step 6 with the new version. Keys, builds and logs are in `data` and stay. Builds
+that run go on meanwhile. To go back, do the same with the old version and the data from your backup.
+
+## Back up
+
+Back up these:
+
+| What | Why |
+| --- | --- |
+| `config`, `server.env` | Your configuration and the token. Keep the backup as safe as they are |
+| `data/localmason.db`, with `localmason.db-wal` and `localmason.db-shm` if they are there | Builds and keys |
+| `data/logs` | The logs, if you want to keep them |
+
+Stop the server while you copy the database, so that its files fit together: `docker stop localmason`, copy,
+`docker start localmason`.
+
+Leave out the rest of `data`. `workspaces` and `cache` can be very large and change all the time. `scratch`,
+`uploads` and `trash` are only for the moment, and `server.lock` is empty. If you use a backup tool for
+`appdata`, exclude these folders there.
+
+The server deletes the records and logs of builds after 30 days (`keep_days`).
+
+## A second server for development
+
+To try a new version beside the real one, give it an instance name, and a folder, container name and port
+of its own. In its configuration:
+
+```toml
+instance = "dev"
+host_data_dir = "/mnt/cache/appdata/localmason-dev/data"
+
+[limits]
+total_cpus = 5
+total_memory = "12g"
+
+[projects.example]
+image = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+cpus = 2
+memory = "4g"
+```
+
+In the run command, change the name to `--name localmason-dev`, the port to `-p 8091:8090`, and the folders to
+those in `/mnt/cache/appdata/localmason-dev`. It has its own keys.
+
+The instance name is part of the name and labels of its build containers, such as
+`localmason-build-7-1-dev`, so neither server touches the builds of the other. Never run two servers with the
+same instance name, not even with different data folders: each would remove the other's containers. The two
+also know nothing of each other's limits, so together they can use the sum of both.
+
+## Remove
+
+```text
+docker rm -f localmason
+docker ps -a --filter label=localmason.build
+```
+
+The second command lists containers of builds that are still there. Names that end in an instance name belong
+to another server. Remove yours with `docker rm -f NAME`. Then remove the images with
+`docker image rm localmason:0.1.0`, and the same for those of your projects.
+
+Last, delete the folder `/mnt/cache/appdata/localmason` with your configuration, token, keys, builds and logs.
+This cannot be undone. Delete the token on GitHub as well.
+
+## Notes on Unraid
+
+- **Swap.** A build should get no swap beyond its memory. Unraid's kernel cannot limit swap, so this holds only
+  because Unraid has none by default. If you add swap, a build can use it on top of its memory limit.
+- **Shutdowns.** If the machine or its Docker service shuts down during a build, the build is normally recorded
+  as an error with the reason "interrupted by a server restart". But if its command answers the stop signal by
+  ending with exit code 0, it can be recorded as passed. Run a build again if the machine restarted during it.
+- **The Docker page.** The container was not made from an Unraid template, so you cannot edit or update it
+  there. Starting, stopping and the log work. Once you have stopped it, it stays stopped after a restart of the
+  machine until you start it again.
