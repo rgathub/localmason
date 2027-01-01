@@ -38,5 +38,6 @@ every pull request. The image is published only from a `v*.*.*` tag, which must 
 ## Rules
 
 - This repository is public. No real addresses, keys, tokens, email addresses or configuration in files or commits.
+- Every container that the code, a script or a guide creates has a name that begins with `localmason`.
 - Keep the examples in the documentation working: `tests/test_docs.py` checks them.
 - Add a line to `CHANGELOG.md` for what users notice.

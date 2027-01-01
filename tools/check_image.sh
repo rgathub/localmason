@@ -11,7 +11,7 @@ client() { docker exec -w /tmp/project -e LOCALMASON_URL=http://127.0.0.1:8090 -
 clean() {
   docker rm -f "$name" >/dev/null 2>&1 || true
   docker ps -aq --filter "name=^localmason-build-.*-check$$\$" | xargs -r docker rm -f >/dev/null || true
-  docker run --rm -v "$parent:/mnt" --entrypoint rm "$image" -rf "/mnt/$name" || true   # it belongs to root
+  docker run --rm --name "$name-clean" -v "$parent:/mnt" --entrypoint rm "$image" -rf "/mnt/$name" || true   # it belongs to root
   [ "${CHECK_DATA:-}" ] || rmdir "$parent"
 }
 trap clean EXIT

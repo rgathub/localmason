@@ -1,5 +1,6 @@
 """What gets into the packages, which may be published, and into the image."""
 
+import re
 import shutil
 import socket
 import subprocess
@@ -98,3 +99,19 @@ def test_the_wheel_has_the_page(tmp_path):
         for name, _ in FILES.values():
             path = f"localmason/server/page/{name}"
             assert package.read(path) == (ROOT / "src" / path).read_bytes()
+
+
+def test_containers_are_recognized_by_their_names():
+    """Docker would give one without a name two random words."""
+    files = [*ROOT.glob("tools/*.sh"), *ROOT.glob("docs/*.md"), *ROOT.glob("*.md")]
+    files += [*ROOT.glob(".github/workflows/*.yml"), *ROOT.glob("images/**/*.md")]
+    found = []
+    for file in files:
+        text = file.read_text("utf-8").replace("\\\n", " ")
+        for line in text.splitlines():
+            if "docker run " in line or "docker create " in line:
+                found.append(line)
+                assert re.search(r'--name "?(localmason|\$name)', line), f"{file.name}: {line}"
+    assert len(found) >= 4
+    assert "\nname=localmason-" in (ROOT / "tools/check_image.sh").read_text("utf-8")
+    assert "container_name: localmason\n" in (ROOT / "docker-compose.yml").read_text("utf-8")
