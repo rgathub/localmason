@@ -146,8 +146,9 @@ docker run -d --init --name localmason --restart unless-stopped \
 
 Leave out the `--env-file` line if you have no token.
 
-If you use Docker Compose, [docker-compose.yml](../docker-compose.yml) does the same: run `docker compose up -d` in
-the folder `source`, after steps 1 to 6.
+If you use Docker Compose, [docker-compose.yml](../docker-compose.yml) does the same: run
+`docker compose up -d --build` in the folder `source`, after steps 1 to 6 and after each upgrade of the source. It reads the token from `server.env` if
+that file is there.
 
 - `--cpus` and `--memory` must not be more than `server_cpus` and `server_memory` in the configuration. The
   server refuses to start without these limits, because the limit for LocalMason as a whole counts on them.

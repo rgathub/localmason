@@ -4,12 +4,14 @@
 set -eu
 image=$1
 name=localmason-check-$$
-data=${CHECK_DATA:-$(mktemp -d)}/$name
+parent=${CHECK_DATA:-$(mktemp -d)}
+data=$parent/$name
 client() { docker exec -w /tmp/project -e LOCALMASON_URL=http://127.0.0.1:8090 -e LOCALMASON_KEY="$key" "$name" localmason "$@"; }
 clean() {
   docker rm -f "$name" >/dev/null 2>&1 || true
-  docker ps -aq --filter "name=^localmason-build-.*-check$$\$" | xargs -r docker rm -f >/dev/null
-  docker run --rm -v "$(dirname "$data"):/mnt" --entrypoint rm "$image" -rf "/mnt/$name"   # it belongs to root
+  docker ps -aq --filter "name=^localmason-build-.*-check$$\$" | xargs -r docker rm -f >/dev/null || true
+  docker run --rm -v "$parent:/mnt" --entrypoint rm "$image" -rf "/mnt/$name" || true   # it belongs to root
+  [ "${CHECK_DATA:-}" ] || rmdir "$parent"
 }
 trap clean EXIT
 
@@ -46,7 +48,8 @@ key=wrong
 code=0; client list >/dev/null 2>&1 || code=$?
 [ "$code" = 123 ] || { echo "a wrong key gave code $code"; exit 1; }
 key=$(docker exec "$name" localmason-admin key create check 2>/dev/null | grep -oE 'lm_[A-Za-z0-9_-]+' | head -n 1)
-client run --project check --files . -- python -c "print(open('file.txt').read())" | tee "$data/out.txt"
+client run --project check --files . -- python -c "print(open('file.txt').read())" > "$data/out.txt" || { cat "$data/out.txt"; echo "the build did not pass"; exit 1; }
+cat "$data/out.txt"
 grep -qx hello "$data/out.txt"
 code=0; client run --project check --files . -- python -c "raise SystemExit(7)" >/dev/null 2>&1 || code=$?
 [ "$code" = 7 ] || { echo "a failed build gave code $code"; exit 1; }
