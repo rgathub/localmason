@@ -108,9 +108,8 @@ def tables(path):
 def test_a_new_database_is_like_an_upgraded_one(path, tmp_path):
     old_database.make(tmp_path / "old.db")
     assert tables(path) == tables(tmp_path / "old.db")
-    assert {"builds", "builds_state", "keys", "keys_name", "pause", "sessions", "users"} <= set(
-        tables(path)
-    )
+    indexes = {"builds_queue", "builds_state", "keys_name"}
+    assert indexes | {"builds", "keys", "pause", "sessions", "users"} <= set(tables(path))
 
 
 def test_opening_twice_changes_nothing(path):

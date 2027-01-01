@@ -114,6 +114,7 @@ _UPGRADES = (
     (
         # Builds start by rank and then by ID. Only one that is moved gets a rank, below all others.
         "ALTER TABLE builds ADD COLUMN rank INTEGER NOT NULL DEFAULT 0",
+        "CREATE INDEX builds_queue ON builds (state, rank, id)",
         # A row means that the queue is paused, by whom and since when.
         "CREATE TABLE pause "
         "(id INTEGER PRIMARY KEY CHECK (id = 1), user TEXT NOT NULL, since TEXT NOT NULL)",

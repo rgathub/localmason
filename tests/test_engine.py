@@ -2455,6 +2455,7 @@ def test_the_cache_that_holds_up_the_queue_is_measured_first(idle, monkeypatch):
     idle.start()
     until(lambda: not idle.engine._cache_holds)
     order, measure = [], engine_module.over_limit
+    ask, asking, go = idle.engine._caches_by_urgency, threading.Event(), threading.Event()
 
     def noted(folders, *args):
         folders = list(folders)
@@ -2462,11 +2463,19 @@ def test_the_cache_that_holds_up_the_queue_is_measured_first(idle, monkeypatch):
             order.append(folders[0].name)
         return measure(folders, *args)
 
-    with idle.engine._lock:  # so that no measurement ends before all are waiting
-        monkeypatch.setattr(engine_module, "over_limit", noted)
-        for name in ("p6", "p3"):
-            idle.submit(name)
-        idle.engine._cache_holds = {n: engine_module._CacheHold() for n in ("p1", "p3", "p6")}
+    def held():
+        asking.set()
+        assert go.wait(PATIENCE)
+        return ask()
+
+    # The thread stands still before it reads the queue, so that it sees all that is set here.
+    monkeypatch.setattr(idle.engine, "_caches_by_urgency", held)
+    assert asking.wait(PATIENCE)
+    monkeypatch.setattr(engine_module, "over_limit", noted)
+    for name in ("p6", "p3"):
+        idle.submit(name)
+    idle.engine._cache_holds = {n: engine_module._CacheHold() for n in ("p1", "p3", "p6")}
+    go.set()
     until(lambda: {"p6", "p3", "p1"} <= set(order))
     assert order[:3] == ["p6", "p3", "p1"]
 
