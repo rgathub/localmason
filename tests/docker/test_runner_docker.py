@@ -267,16 +267,15 @@ def test_output_ends_when_the_container_is_removed(build):
     assert build.runner.find(build.id, 1) is None
 
 
-def test_only_the_container_of_one_step_is_removed(build):
-    for step in 1, 2:
+def test_only_the_containers_of_earlier_steps_are_removed(build):
+    for step in 1, 2, 3:
         build.start("pass", step)
         assert build.runner.wait(build.id, step).exit_code == 0
-    build.runner.remove_step(build.id, 1)
+    build.runner.remove_before(build.id, 3)
     deadline = time.monotonic() + 60
-    while build.runner.find(build.id, 1) and time.monotonic() < deadline:
+    while len(build.runner._containers(build.id)) > 1 and time.monotonic() < deadline:
         time.sleep(0.2)
-    assert build.runner.find(build.id, 1) is None
-    assert build.runner.find(build.id, 2) == "exited"
+    assert [build.runner.find(build.id, step) for step in (1, 2, 3)] == [None, None, "exited"]
 
 
 def test_another_instances_container_is_left_alone(build):

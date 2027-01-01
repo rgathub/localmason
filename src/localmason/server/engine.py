@@ -671,22 +671,27 @@ class Engine:
         # A stop during the start may have been too early to see the container.
         if self._interrupted(run):
             self._halt(run)
-        self._remove_step_before(run, step)
+        self._remove_steps_before(run, step)
         result = self._follow(run, step)
         self._settle_if_killed(run, result)
         return result
 
-    def _remove_step_before(self, run: _Run, step: int) -> None:
+    def _remove_steps_before(self, run: _Run, step: int) -> None:
         """Else the containers of a build's steps would all be listed until it ends.
 
         Not before this step is stored: until then a server that starts again needs the result of
-        the one before, which only its container has.
+        the one before, which only its container has. Docker may take long, and the output of this
+        step should not wait for that.
         """
-        if step > 1:
+
+        def remove():
             try:
-                self._runner.remove_step(run.id, step - 1)
-            except RunnerError as error:  # it goes with the others at the end
+                self._runner.remove_before(run.id, step)
+            except Exception as error:  # they go at the next step, or at the end
                 logger.warning("build %s: %s", run.id, error)
+
+        if step > 1:
+            self._spawn(f"build {run.id}, steps before {step}", remove)
 
     def _follow(self, run: _Run, step: int) -> StepResult:
         """Copy the output of a step to the log until it ends, and return its result."""
@@ -745,6 +750,7 @@ class Engine:
         found = self._find(run, step)
         if found is None:
             raise _Unusable("the build's container was gone after a server restart")
+        self._remove_steps_before(run, step)
         run.clock_stopped = ended = found == "exited"
         with self._lock:
             self._check_open()

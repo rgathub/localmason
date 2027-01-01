@@ -974,16 +974,53 @@ def test_the_container_of_a_step_stays_until_the_next_one_is_stored(idle, monkey
     assert found == [("setup 1", None), ("command", "exited")]
 
 
-def test_a_container_that_cannot_be_removed_between_steps_goes_at_the_end(idle):
+def test_a_container_that_could_not_be_removed_goes_at_the_next_step(idle, caplog):
+    idle.project(setup=(("install",), ("more",)))
+    idle.runner.failing.add("remove_before")
+    idle.runner.script(1, 2, block=True)
+    idle.runner.script(1, 3, block=True)
+    idle.start()
+    idle.submit()
+    idle.until_started(1, 2)
+    until(lambda: "told to fail: remove_before" in caplog.text)
+    assert idle.runner.find(1, 1) == "exited"
+    idle.runner.failing.clear()
+    idle.runner.release(1, 2)
+    idle.until_started(1, 3)
+    until(lambda: not idle.runner.find(1, 1) and not idle.runner.find(1, 2))
+    idle.runner.release(1, 3)
+    assert idle.result(1) == (State.PASSED, 0, None)
+
+
+def test_a_container_left_by_a_server_that_stopped_goes_with_the_next_server(idle):
     idle.project(setup=(("install",),))
-    idle.runner.failing.add("remove_step")
+    idle.runner.failing.add("remove_before")
     idle.runner.script(1, 2, block=True)
     idle.start()
     idle.submit()
     idle.until_started(1, 2)
+    idle.close()
+    idle.runner.failing.clear()
+    idle.start()
+    until(lambda: idle.runner.find(1, 1) is None)
+    assert idle.runner.find(1, 2) == "running"
     idle.runner.release(1, 2)
     assert idle.result(1) == (State.PASSED, 0, None)
-    until(lambda: idle.runner.labelled() == set())
+
+
+def test_a_slow_removal_does_not_hold_back_the_next_step(idle, monkeypatch):
+    idle.project(setup=(("install",),))
+    idle.runner.script(1, 2, output=[b"two\n"], block=True)
+    go = threading.Event()
+    monkeypatch.setattr(idle.runner, "remove_before", lambda *args: go.wait(PATIENCE))
+    idle.start()
+    try:
+        idle.submit()
+        until(lambda: "two" in idle.text(1))
+        idle.runner.release(1, 2)
+        assert idle.result(1) == (State.PASSED, 0, None)
+    finally:
+        go.set()
 
 
 def test_setup_failure(idle):
