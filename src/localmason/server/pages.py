@@ -13,6 +13,10 @@ FOLDER = Path(__file__).parent / "page"
 FILES: dict[str, tuple[str, str]] = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/page/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/page/api.js": ("api.js", "text/javascript; charset=utf-8"),
+    "/page/dom.js": ("dom.js", "text/javascript; charset=utf-8"),
+    "/page/signin.js": ("signin.js", "text/javascript; charset=utf-8"),
+    "/page/account.js": ("account.js", "text/javascript; charset=utf-8"),
     "/page/style.css": ("style.css", "text/css; charset=utf-8"),
     "/page/icon.svg": ("icon.svg", "image/svg+xml"),
 }

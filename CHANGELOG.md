@@ -13,6 +13,7 @@ says what is new for you.
   its owner's builds. Keys from a server without accounts go on working, and the first admin gets them.
 - A new server starts with the admin `admin` and the password `localmason`, which has to be changed at the first
   sign-in. Until then the server warns in its log.
+- A web page on the server to sign in, change the password, and make and revoke one's own keys.
 - Signed-in admins can pause the queue, also over a restart, and move a waiting build to its front, over the API.
 - Signed-in admins can make keys for others and give a key to another account, over the API.
 - Over the API one can ask whether a branch, tag or commit on GitHub has passed, also if its files were uploaded.

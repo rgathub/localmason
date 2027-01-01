@@ -53,6 +53,10 @@ RULES: dict[tuple[str, str], Who] = {
     # The files of the web page, which hold nothing secret.
     ("GET", "/"): Who.ANYONE,
     ("GET", "/page/app.js"): Who.ANYONE,
+    ("GET", "/page/api.js"): Who.ANYONE,
+    ("GET", "/page/dom.js"): Who.ANYONE,
+    ("GET", "/page/signin.js"): Who.ANYONE,
+    ("GET", "/page/account.js"): Who.ANYONE,
     ("GET", "/page/style.css"): Who.ANYONE,
     ("GET", "/page/icon.svg"): Who.ANYONE,
 }

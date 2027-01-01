@@ -1,19 +1,27 @@
 :root {
   color-scheme: light dark;
   --background: #ffffff;
+  --raised: #f3f5f7; /* behind what is set apart */
   --text: #1f2328;
-  --line: #757b83;
+  --quiet: #59616b; /* text that explains */
+  --line: #757b83; /* around what can be used */
+  --rule: #d5d9de; /* between parts */
   --accent: #8a3b12;
   --on-accent: #ffffff;
+  --problem: #b3201a;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
     --background: #16181c;
+    --raised: #20242a;
     --text: #e6e6e6;
+    --quiet: #a3abb5;
     --line: #7d848e;
+    --rule: #363b43;
     --accent: #f0a070;
     --on-accent: #16181c;
+    --problem: #ff9a90;
   }
 }
 
@@ -53,18 +61,67 @@ header {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem 1.5rem;
-  padding: 0.75rem 0;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--rule);
 }
 
 .name {
-  font-weight: bold;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.75rem 0;
+  font-weight: 650;
 }
 
 nav {
   display: flex;
   flex-wrap: wrap;
-  gap: 1rem;
+  gap: 0 1.25rem;
+}
+
+/* The line of the view that is shown lies on the line of the header. */
+nav a {
+  margin-bottom: -1px;
+  padding: 0.75rem 0;
+  border-bottom: 3px solid transparent;
+  color: var(--text);
+  text-decoration: none;
+}
+
+nav a:hover {
+  border-color: var(--line);
+}
+
+nav a[aria-current] {
+  border-color: var(--accent);
+  font-weight: 650;
+}
+
+h1,
+h2 {
+  margin: 0;
+  line-height: 1.25;
+  text-wrap: balance;
+}
+
+h1 {
+  margin: 1.75rem 0 1rem;
+  font-size: 1.6rem;
+  font-weight: 650;
+}
+
+h2 {
+  font-size: 1.1rem;
+  font-weight: 650;
+}
+
+/* It gets the focus only so that the keyboard goes on from there. */
+h1:focus,
+h2:focus {
+  outline: none;
+}
+
+p {
+  margin: 0 0 1rem;
 }
 
 a {
@@ -82,7 +139,7 @@ select,
 textarea {
   max-width: 100%;
   font: inherit;
-  padding: 0.4rem 0.6rem;
+  padding: 0.45rem 0.7rem;
   border: 1px solid var(--line);
   border-radius: 0.25rem;
   background: var(--background);
@@ -96,13 +153,218 @@ button {
   cursor: pointer;
 }
 
-button:disabled {
+button:hover {
+  filter: brightness(1.12);
+}
+
+/* For what is not the main thing to do here. */
+button.quiet {
+  border-color: var(--line);
+  background: var(--background);
+  color: var(--text);
+}
+
+button.quiet:hover {
+  background: var(--raised);
+  filter: none;
+}
+
+button:disabled,
+button[aria-disabled="true"] {
   opacity: 0.6;
   cursor: default;
+  filter: none;
+}
+
+input[type="checkbox"] {
+  width: 1.1rem;
+  height: 1.1rem;
+  margin: 0;
+  accent-color: var(--accent);
 }
 
 label {
   display: block;
+  font-weight: 550;
+}
+
+label.check {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0 0 1.25rem;
+  font-weight: inherit;
+}
+
+.field {
+  max-width: 26rem;
+  margin: 0 0 1rem;
+}
+
+.field input,
+.field textarea {
+  display: block;
+  width: 100%;
+  margin-top: 0.25rem;
+}
+
+[aria-invalid="true"] {
+  border-color: var(--problem);
+  box-shadow: 0 0 0 1px var(--problem);
+}
+
+.hint {
+  margin: 0.25rem 0 0;
+  color: var(--quiet);
+  font-size: 0.9rem;
+}
+
+.hint span {
+  display: block;
+}
+
+.problem,
+.hint .problem {
+  color: var(--problem);
+  font-weight: 550;
+}
+
+.problem:empty {
+  display: none;
+}
+
+/* One form alone. */
+.narrow {
+  max-width: 24rem;
+  margin: 0 auto;
+}
+
+.narrow form button {
+  width: 100%;
+}
+
+.note {
+  margin: 1.5rem 0;
+  color: var(--quiet);
+  font-size: 0.9rem;
+}
+
+/* Why the form is there. */
+.message {
+  padding: 0.6rem 0.8rem;
+  border-left: 3px solid var(--accent);
+  background: var(--raised);
+}
+
+.who {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+  margin-bottom: 1.5rem;
+}
+
+.who p {
+  margin: 0;
+}
+
+/* What a part is for stands beside it, or above it on a narrow screen. */
+section {
+  display: grid;
+  grid-template-columns: minmax(0, 17rem) minmax(0, 1fr);
+  gap: 1rem 3rem;
+  padding: 1.75rem 0;
+  border-top: 1px solid var(--rule);
+}
+
+.about p {
+  margin: 0.4rem 0 0;
+  color: var(--quiet);
+  font-size: 0.9rem;
+}
+
+section table {
+  margin-bottom: 1.75rem;
+}
+
+@media (max-width: 799px) {
+  section {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+time {
+  white-space: nowrap;
+}
+
+dialog {
+  width: 42rem;
+  max-width: calc(100vw - 2rem);
+  max-height: calc(100vh - 2rem);
+  padding: 1.5rem;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--background);
+  color: var(--text);
+}
+
+dialog::backdrop {
+  background: rgb(0 0 0 / 50%);
+}
+
+dialog h2 {
+  margin-bottom: 1rem;
+  text-wrap: pretty;
+}
+
+dialog .field {
+  max-width: none;
+}
+
+.buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-top: 1.5rem;
+}
+
+.copied {
+  display: flex;
+  align-items: start;
+  gap: 0.5rem;
+  margin-top: 0.25rem;
+}
+
+.copied .secret {
+  flex: 1;
+  width: 0;
+  margin: 0;
+  background: var(--raised);
+  font: 0.9rem/1.5 ui-monospace, Consolas, monospace;
+  field-sizing: content; /* all lines show, where the browser knows this */
+  resize: none;
+  word-break: break-all;
+}
+
+/* Over the end of the page, so that nothing moves when a message comes. */
+#messages {
+  position: fixed;
+  right: 1rem;
+  bottom: 1rem;
+  left: 1rem;
+  pointer-events: none;
+}
+
+#messages p {
+  width: fit-content;
+  max-width: 36rem;
+  margin: 0 auto;
+  padding: 0.6rem 1rem;
+  border-radius: 0.25rem;
+  background: var(--text);
+  color: var(--background);
 }
 
 table {
@@ -112,10 +374,26 @@ table {
 
 th,
 td {
-  padding: 0.4rem 0.6rem;
-  border-bottom: 1px solid var(--line);
+  padding: 0.5rem 1rem 0.5rem 0;
+  border-bottom: 1px solid var(--rule);
   text-align: left;
-  vertical-align: top;
+  vertical-align: baseline;
+}
+
+th {
+  color: var(--quiet);
+  font-size: 0.9rem;
+  font-weight: 550;
+}
+
+td[data-label="Actions"] {
+  width: 0; /* as narrow as its buttons */
+  padding-right: 0;
+  white-space: nowrap;
+}
+
+td button {
+  padding: 0.2rem 0.6rem;
 }
 
 /* On a narrow screen each row is a block, and each cell says what it is with its data-label. */
@@ -137,8 +415,8 @@ td {
   }
 
   tr {
-    padding: 0.5rem 0;
-    border-bottom: 1px solid var(--line);
+    padding: 0.75rem 0;
+    border-bottom: 1px solid var(--rule);
   }
 
   td {
@@ -148,6 +426,15 @@ td {
 
   td[data-label]::before {
     content: attr(data-label) ": ";
-    font-weight: bold;
+    color: var(--quiet);
+  }
+
+  td[data-label="Actions"] {
+    width: auto;
+    padding-top: 0.4rem;
+  }
+
+  td[data-label="Actions"]::before {
+    content: none;
   }
 }

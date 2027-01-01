@@ -56,9 +56,22 @@ jobs:
           sudo env LOCALMASON_TEST_IMAGE="$image" LOCALMASON_TEST_DATA="$data" LOCALMASON_TEST_HOST_DATA="$data" \
             .venv/bin/pytest -m docker tests/docker -v -rs -p no:cacheprovider
 
+  # The web page in a real browser
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked
+      - run: uv run --no-sync playwright install --with-deps chromium
+      - run: uv run --no-sync pytest -q -rs -m browser tests/browser
+
   # What the rules of main ask for: every test passed
   test:
-    needs: [unit, docker]
+    needs: [unit, docker, browser]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -66,7 +79,8 @@ jobs:
       - env:
           UNIT: ${{ needs.unit.result }}
           DOCKER: ${{ needs.docker.result }}
-        run: test "$UNIT $DOCKER" = "success success"
+          BROWSER: ${{ needs.browser.result }}
+        run: test "$UNIT $DOCKER $BROWSER" = "success success success"
 
   image:
     runs-on: ubuntu-24.04

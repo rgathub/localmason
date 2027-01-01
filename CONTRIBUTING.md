@@ -51,16 +51,24 @@ uv run pytest
      .venv/bin/pytest -m docker tests/docker
    ```
 
-5. If it affects the server image, build it and check that it runs a build:
+5. If it affects the web page, run its tests in a browser too. They use Playwright's Chromium, or an installed
+   browser that you name, such as `msedge` or `chrome`:
+
+   ```sh
+   uv run playwright install chromium    # not needed with LOCALMASON_TEST_BROWSER=msedge
+   uv run pytest -m browser tests/browser
+   ```
+
+6. If it affects the server image, build it and check that it runs a build:
 
    ```sh
    docker build -t localmason:check .
    sh tools/check_image.sh localmason:check
    ```
 
-6. Update the documentation when a command or a setting changes, and add a line to `CHANGELOG.md`. Tests hold
+7. Update the documentation when a command or a setting changes, and add a line to `CHANGELOG.md`. Tests hold
    the examples in the documentation to the code.
-7. Open a pull request against `main`. CI must pass before it can be merged.
+8. Open a pull request against `main`. CI must pass before it can be merged.
 
 ## Guidelines
 
