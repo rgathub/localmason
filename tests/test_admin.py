@@ -393,6 +393,34 @@ def test_give_needs_a_name_that_only_one_user_has(people, accounts, capsys):
     assert [key.user for key in accounts.keys()] == ["anna", "carol"]
 
 
+@pytest.fixture
+def left_behind(people, store, accounts):
+    """A key without an owner, as an older server could leave one, beside one of anna."""
+    accounts.create_key("laptop", "bob")
+    store.db.execute("UPDATE keys SET user_id = NULL")
+    accounts.create_key("laptop", "anna")
+
+
+@pytest.mark.parametrize(
+    ("args", "option"),
+    [(["revoke", "laptop"], "--user"), (["give", "laptop", "--user", "bob"], "--from")],
+)
+def test_a_name_that_a_key_without_an_owner_has_too(left_behind, accounts, capsys, args, option):
+    assert refused(capsys, "key", *args) == (
+        "localmason-admin: more than one user has a key named laptop "
+        f"(nobody, anna): add {option} NAME\n"
+    )
+    assert [key.user for key in accounts.keys()] == [None, "anna"]
+
+
+def test_giving_away_a_key_without_an_owner(left_behind, accounts, capsys):
+    done(capsys, "key", "revoke", "laptop", "--user", "anna")
+    assert done(capsys, "key", "give", "laptop", "--user", "bob") == (
+        "Gave the key laptop of nobody to bob, with the builds sent with it.\n"
+    )
+    assert [key.user for key in accounts.keys()] == ["bob"]
+
+
 @pytest.mark.parametrize(
     ("args", "message"),
     [

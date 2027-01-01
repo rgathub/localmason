@@ -153,11 +153,16 @@ def _key_list(args: argparse.Namespace, store: Store, config: Config) -> None:
             print(f"{key.user}  {key.name}  {made}  {used}")
 
 
+def _owner(key: Key) -> str:
+    """For a message. An older server can leave a key without an owner beside those of users."""
+    return key.user or "nobody"
+
+
 def _one_key(accounts: Accounts, name: str, user: str | None, option: str) -> Key:
     """The key of that name. Two users may each have one, and then the option says whose."""
     found = [key for key in accounts.keys(user) if key.name == name]
     if len(found) > 1:
-        owners = ", ".join(key.user for key in found)
+        owners = ", ".join(map(_owner, found))
         raise AccountError(
             f"more than one user has a key named {name} ({owners}): add {option} NAME"
         )
@@ -180,7 +185,7 @@ def _key_give(args: argparse.Namespace, store: Store, config: Config) -> None:
     receiver = store.accounts.user(args.user).name
     key = _one_key(store.accounts, args.name, args.owner, "--from")
     store.accounts.give_key(key.id, receiver)
-    print(f"Gave the key {key.name} of {key.user} to {receiver}, with the builds sent with it.")
+    print(f"Gave the key {key.name} of {_owner(key)} to {receiver}, with the builds sent with it.")
 
 
 def _command(
