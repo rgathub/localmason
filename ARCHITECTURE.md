@@ -40,7 +40,8 @@ covers use, and [CONTRIBUTING.md](CONTRIBUTING.md) the development workflow.
 3. The build waits in the queue. Builds start strictly in the order received, once their processors, memory and
    disk space are free. Only an admin can move one to the front, or pause the queue, which then starts nothing.
 4. Each setup command, then the command, runs in a container of its own on the same workspace. They run as user
-   64000 without capabilities, with a read-only system. Only `/work` and `/cache` are mounted.
+   64000 without capabilities, with a read-only system. Only `/work` and `/cache` are mounted. A container is removed
+   once the next one runs, and the last one when the build ends.
 5. A second thread watches the build's time and disk use, and stops it when it goes over.
 6. The result is stored, and the workspace is deleted. The log stays for 30 days.
 

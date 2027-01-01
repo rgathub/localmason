@@ -267,6 +267,18 @@ def test_output_ends_when_the_container_is_removed(build):
     assert build.runner.find(build.id, 1) is None
 
 
+def test_only_the_container_of_one_step_is_removed(build):
+    for step in 1, 2:
+        build.start("pass", step)
+        assert build.runner.wait(build.id, step).exit_code == 0
+    build.runner.remove_step(build.id, 1)
+    deadline = time.monotonic() + 60
+    while build.runner.find(build.id, 1) and time.monotonic() < deadline:
+        time.sleep(0.2)
+    assert build.runner.find(build.id, 1) is None
+    assert build.runner.find(build.id, 2) == "exited"
+
+
 def test_another_instances_container_is_left_alone(build):
     client = docker.from_env(timeout=300)
     other = client.containers.create(

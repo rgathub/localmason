@@ -178,6 +178,11 @@ class FakeRunner(Runner):
         for key in self._of(build_id):
             self._remove(self._containers.pop(key))
 
+    def remove_step(self, build_id: int, step: int) -> None:
+        self._check("remove_step")
+        if container := self._containers.pop((build_id, step), None):
+            self._remove(container)
+
     def labelled(self) -> set[int]:
         self._check("labelled")
         return {build_id for build_id, _ in list(self._containers)}

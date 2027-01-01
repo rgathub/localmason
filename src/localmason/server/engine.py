@@ -671,9 +671,22 @@ class Engine:
         # A stop during the start may have been too early to see the container.
         if self._interrupted(run):
             self._halt(run)
+        self._remove_step_before(run, step)
         result = self._follow(run, step)
         self._settle_if_killed(run, result)
         return result
+
+    def _remove_step_before(self, run: _Run, step: int) -> None:
+        """Else the containers of a build's steps would all be listed until it ends.
+
+        Not before this step is stored: until then a server that starts again needs the result of
+        the one before, which only its container has.
+        """
+        if step > 1:
+            try:
+                self._runner.remove_step(run.id, step - 1)
+            except RunnerError as error:  # it goes with the others at the end
+                logger.warning("build %s: %s", run.id, error)
 
     def _follow(self, run: _Run, step: int) -> StepResult:
         """Copy the output of a step to the log until it ends, and return its result."""

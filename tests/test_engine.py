@@ -944,6 +944,48 @@ def test_a_build_with_setup(idle):
     assert view.log_size == 14 and view.started_at == idle.now
 
 
+def test_the_container_of_a_step_goes_once_the_next_one_runs(idle):
+    idle.project(setup=(("install",), ("more",)))
+    idle.runner.script(1, 2, block=True)
+    idle.runner.script(1, 3, block=True)
+    idle.start()
+    idle.submit()
+    for step in 2, 3:
+        idle.until_started(1, step)
+        until(lambda before=step - 1: idle.runner.find(1, before) is None)
+        assert idle.runner.find(1, step) == "running"
+        idle.runner.release(1, step)
+    assert idle.finished(1).state is State.PASSED
+
+
+def test_the_container_of_a_step_stays_until_the_next_one_is_stored(idle, monkeypatch):
+    """Without it, a server that starts again would not know how the step ended."""
+    idle.project(setup=(("install",),))
+    found = []
+    start = idle.runner.start
+
+    def look(build_id, step, project, command):
+        found.append((idle.view(1).step, idle.runner.find(1, 1)))
+        start(build_id, step, project, command)
+
+    monkeypatch.setattr(idle.runner, "start", look)
+    idle.start()
+    assert idle.result(idle.submit()) == (State.PASSED, 0, None)
+    assert found == [("setup 1", None), ("command", "exited")]
+
+
+def test_a_container_that_cannot_be_removed_between_steps_goes_at_the_end(idle):
+    idle.project(setup=(("install",),))
+    idle.runner.failing.add("remove_step")
+    idle.runner.script(1, 2, block=True)
+    idle.start()
+    idle.submit()
+    idle.until_started(1, 2)
+    idle.runner.release(1, 2)
+    assert idle.result(1) == (State.PASSED, 0, None)
+    until(lambda: idle.runner.labelled() == set())
+
+
 def test_setup_failure(idle):
     idle.project(setup=(("install",), ("more",)))
     idle.runner.script(1, 1, output=[b"no such package\n"], exit_code=4)
