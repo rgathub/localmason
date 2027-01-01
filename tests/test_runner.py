@@ -183,6 +183,7 @@ class Daemon:
         self.logs = []  # what each successive request for the logs gets, as lists of chunks
         self.after_logs = lambda container: None
         self.before_inspect = lambda container: None
+        self.inspect_error = None  # (status, message)
         self.drop_create_reply = False
         self.name_taken = lambda: None
         self._next = 0
@@ -290,6 +291,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(204)
         if action == "json":
             daemon.before_inspect(container)
+            if daemon.inspect_error:
+                status, message = daemon.inspect_error
+                return self.reply(status, {"message": message})
             return self.reply(200, container)
         if action == "start":
             container["State"]["Status"] = "running"
@@ -604,6 +608,23 @@ def test_only_after_a_kill_is_docker_asked_again_about_memory(daemon, monkeypatc
     assert docker_runner().wait(7, 1) == StepResult(code, False)
     inspections = daemon.calls("GET", "/json")
     assert (len([r for r in inspections if r[1] != "/containers/json"]) > 2) == again
+
+
+def test_an_error_while_docker_is_asked_again_keeps_the_result(daemon):
+    container_id = daemon.ours("", 7, 1, status="running", exit_code=137, finished=FINISHED)
+    asked = []
+
+    def before_inspect(container):
+        if container["State"]["Status"] == "exited":
+            asked.append(container)
+        if len(asked) == 2:
+            daemon.inspect_error = (500, "try again")
+
+    daemon.before_inspect = before_inspect
+    result = docker_runner().wait(7, 1)
+    assert container_id in daemon.containers and len(asked) == 2
+    assert (result.exit_code, result.oom) == (137, False)
+    assert result.finished_at == datetime(2026, 12, 31, 10, 20, 30, 0, UTC)
 
 
 def test_a_killed_container_that_goes_while_docker_is_asked_again_keeps_its_result(daemon):

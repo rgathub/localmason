@@ -380,7 +380,7 @@ class DockerRunner(Runner):
             time.sleep(0.05)
             try:
                 state = self._state(container_id)
-            except NotFound:  # removed meanwhile, which takes nothing from what is known
+            except DOCKER_ERRORS:  # also if it was removed: the result itself is known
                 break
         return state
 
