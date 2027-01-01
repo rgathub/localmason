@@ -1,13 +1,15 @@
 """The page in a real browser, against a real server.
 
 The browser is Playwright's Chromium, or an installed one that LOCALMASON_TEST_BROWSER names, such
-as msedge. Nothing is imported from Playwright before a test needs it, so that the other tests
-also run where it is missing.
+as msedge. Without Playwright itself these tests are not collected, and all others still are.
+
+A file here must not have the name of one in the folder above, as pytest imports both by it.
 """
 
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from importlib.util import find_spec
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +20,9 @@ from test_engine import Server, files_request, github_request, until
 from localmason.server import passwords, workspace
 from localmason.server.accounts import Role
 from localmason.server.app import listen, web_config
+
+if find_spec("playwright") is None:
+    collect_ignore_glob = ["*"]
 
 PASSWORDS = {"admin": "a password of admin", "anna": "a password of anna"}
 TOKEN = "localmason-token"  # where the page keeps its sign-in
@@ -122,7 +127,6 @@ class Builds:
 
     def __init__(self, site):
         self._site = site
-        self._last = 0
         self._keys = {}
 
     def start(self, user="anna", *, github=False, project="example", command=("test",), **script):
@@ -132,15 +136,15 @@ class Builds:
         if user not in self._keys:
             self._keys[user] = accounts.create_key(f"{user}-pc", user)
         caller = accounts.identify(self._keys[user])
-        self._last = self._site.store.db.rows("SELECT MAX(id) AS id FROM builds")[0]["id"] or 0
-        self._site.runner.script(self._last + 1, 1, **{"block": True, **script})
+        last = self._site.store.db.rows("SELECT MAX(id) AS id FROM builds")[0]["id"] or 0
+        self._site.runner.script(last + 1, 1, **{"block": True, **script})
         if github:
             request = github_request(project=project)
             request = request.model_copy(update={"command": list(command)})
         else:
             request = files_request(project=project, command=command)
         view, _ = self._site.engine.submit(request, caller, None if github else server.zip())
-        assert view.id == self._last + 1
+        assert view.id == last + 1
         return view.id
 
     def until_started(self, build_id):
@@ -169,6 +173,54 @@ def builds(site):
     return Builds(site)
 
 
+class Held:
+    """The answer to the next request of a kind: the server has done it, and the page waits."""
+
+    def __init__(self, page, path, method="POST"):
+        self._method = method
+        self._request = None
+        self._answer = None
+        self._page = page
+        page.route(f"**{path}", self._take)
+
+    def _take(self, route):
+        if route.request.method == self._method and self._request is None:
+            self._request = route.request
+            self._answer = (route, route.fetch())
+        else:
+            route.fallback()
+
+    def wait(self):
+        """Until the server has answered."""
+        while self._answer is None:
+            self._page.wait_for_timeout(5)
+
+    def release(self):
+        """Let the page have the answer, and act on it."""
+        self.wait()
+        route, answer = self._answer
+        with self._page.expect_event("requestfinished", lambda r: r == self._request):
+            route.fulfill(response=answer)
+        self._settle()
+
+    def lose(self):
+        """As when the connection breaks. Needs watch.expect(0, path)."""
+        self.wait()
+        route, _ = self._answer
+        with self._page.expect_event("requestfailed", lambda r: r == self._request):
+            route.abort()
+        self._settle()
+
+    def _settle(self):
+        self._page.evaluate("new Promise(done => requestAnimationFrame(() => setTimeout(done)))")
+
+
+@pytest.fixture
+def hold():
+    """hold(page, path, method="POST") keeps back the answer to the next such request."""
+    return Held
+
+
 class Watch:
     """Collects what goes wrong in pages and is not expected."""
 
@@ -177,7 +229,7 @@ class Watch:
         self.problems = []
 
     def expect(self, status, path):
-        """Without a status, that no answer comes."""
+        """Status 0 is for an answer that does not come."""
         self.expected.add((status, path))
 
     def follow(self, page):
@@ -189,7 +241,7 @@ class Watch:
             return
         path = "/" + message.location["url"].partition("://")[2].partition("/")[2]
         if message.text.startswith("Failed to load resource") and any(
-            ("net::ERR_" if status is None else f"status of {status} ") in message.text
+            (f"status of {status} " if status else "net::") in message.text
             and path.partition("?")[0] == known
             for status, known in self.expected
         ):

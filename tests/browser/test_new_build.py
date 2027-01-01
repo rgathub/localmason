@@ -4,8 +4,9 @@ import re
 
 import pytest
 from playwright.sync_api import expect
-from test_builds import BUILDS, heading, sent
+from test_builds import BUILDS, sent
 from test_engine import until
+from test_page_signin import heading, sign_in
 
 from localmason.server.github import NOT_FOUND
 
@@ -106,24 +107,16 @@ def test_join_is_undone_by_split(signed_in):
     )
 
 
-def test_start_pressed_twice(site, signed_in, watch):
+def test_start_pressed_twice(site, signed_in, watch, hold):
     page = signed_in("anna", "#/new")
-    watch.expect(None, BUILDS)
-    lost = []
-
-    def lose(route):
-        if route.request.method == "POST" and not lost:
-            lost.append(route.fetch().status)
-            route.abort()
-        else:
-            route.continue_()
-
-    page.route(f"**{BUILDS}", lose)
+    watch.expect(0, BUILDS)
+    held = hold(page, BUILDS)
     fill(page)
     press(page)
+    held.lose()
     expect(page.get_by_role("alert")).to_contain_text("The server does not answer.")
     expect(page.get_by_role("alert")).to_contain_text("may have been started")
-    assert lost == [201]
+    assert site.store.get(1)
     press(page)
     expect(heading(page, "Build 1")).to_be_visible()
     assert site.store.get(2) is None
@@ -134,27 +127,31 @@ def test_start_pressed_twice(site, signed_in, watch):
     expect(heading(page, "Build 2")).to_be_visible()
 
 
-def test_an_answer_after_the_form_was_left(site, signed_in):
+@pytest.mark.parametrize("next_one", [None, "admin"])
+def test_an_answer_after_the_form_was_left(signed_in, hold, next_one):
     page = signed_in("anna", "#/new")
-    held = []
-    page.route(f"**{BUILDS}", held.append)
+    held = hold(page, BUILDS)
     fill(page)
     press(page)
-    until(lambda: page.evaluate("0") == 0 and held)
+    held.wait()
     page.get_by_role("link", name="Account").click()
-    with page.expect_response(f"**{BUILDS}"):
-        held[0].continue_()
-    page.evaluate("new Promise(done => setTimeout(done))")
-    expect(heading(page, "Account")).to_be_visible()
-    assert page.url.endswith("#/account")
+    if next_one:
+        page.get_by_role("button", name="Sign out").click()
+        sign_in(page, next_one)
+    expected = "Builds" if next_one else "Account"
+    expect(heading(page, expected)).to_be_visible()
+    held.release()
+    expect(heading(page, expected)).to_be_visible()
+    assert "builds/" not in page.url
 
 
-def test_something_else_after_a_lost_answer(site, signed_in, watch):
+def test_something_else_after_a_lost_answer(site, signed_in, watch, hold):
     page = signed_in("anna", "#/new")
-    watch.expect(None, BUILDS)
-    page.route(f"**{BUILDS}", lambda route: (route.fetch(), route.abort()), times=1)
+    watch.expect(0, BUILDS)
+    held = hold(page, BUILDS)
     fill(page)
     press(page)
+    held.lose()
     expect(page.get_by_role("alert")).to_contain_text("The server does not answer.")
     page.get_by_label("Command", exact=True).fill("other")
     press(page)

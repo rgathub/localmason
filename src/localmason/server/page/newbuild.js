@@ -124,7 +124,7 @@ function content(projects, like, isGone) {
   );
   const ref = field(
     "Branch, tag or commit",
-    { autocapitalize: "none", autocomplete: "off" },
+    { autocapitalize: "none", autocomplete: "off", spellcheck: false },
     {
       hint: "It has to be on GitHub.",
       check: (value) => (value.trim() ? "" : "Say what to build, such as main."),
@@ -132,7 +132,7 @@ function content(projects, like, isGone) {
   );
   const command = field(
     "Command",
-    { rows: 2, autocapitalize: "none", autocomplete: "off" },
+    { rows: 2, autocapitalize: "none", autocomplete: "off", spellcheck: false },
     {
       tag: "textarea",
       hint: "Blanks separate its arguments. Put quotes around one that has blanks.",
@@ -145,10 +145,6 @@ function content(projects, like, isGone) {
       },
     },
   );
-
-  for (const { input } of [ref, command]) {
-    input.spellcheck = false;
-  }
 
   const listName = newId();
   const list = el("ol", { className: "arguments", "aria-labelledby": listName });

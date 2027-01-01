@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from playwright.sync_api import expect
 from test_engine import until
+from test_page_signin import heading
 
 from localmason.protocol import State
 from localmason.server.database import utc
@@ -15,10 +16,6 @@ pytestmark = pytest.mark.browser
 QUEUE = "/api/v1/queue"
 BUILDS = "/api/v1/builds"
 PAUSED = "the queue is paused"
-
-
-def heading(page, text):
-    return page.get_by_role("heading", name=text, exact=True)
 
 
 def part(page, name):
@@ -185,31 +182,29 @@ def test_cancel_what_has_ended(site, builds, signed_in, watch):
     expect(row(page, "Recent", build_id)).to_contain_text("passed")
 
 
-def test_a_lost_answer_to_cancel(site, builds, signed_in, watch):
+def test_a_lost_answer_to_cancel(site, builds, signed_in, watch, hold):
     build_id = builds.start()
     page = signed_in("anna")
     path = f"{BUILDS}/{build_id}/cancel"
-    watch.expect(None, path)
-    page.route(f"**{path}", lambda route: (route.fetch(), route.abort()))
+    watch.expect(0, path)
+    held = hold(page, path)
     press(page, f"Cancel build {build_id}")
     answer(page, "Cancel the build")
+    held.lose()
     expect(page.get_by_role("status")).to_contain_text("It may be cancelled all the same")
     expect(row(page, "Recent", build_id)).to_contain_text("cancelled")
 
 
-def test_a_late_answer_shows_nothing(site, builds, signed_in):
-    """Not in the next view, and not to the next person."""
+def test_a_late_answer_shows_nothing(site, builds, signed_in, hold):
+    """In the next view. That it does not in the next sign-in is a matter of call()."""
     build_id = builds.start()
     page = signed_in("anna")
-    held = []
-    page.route(f"**{BUILDS}/{build_id}/cancel", held.append)
+    held = hold(page, f"{BUILDS}/{build_id}/cancel")
     press(page, f"Cancel build {build_id}")
     answer(page, "Cancel the build")
-    until(lambda: page.evaluate("0") == 0 and held)
+    held.wait()
     page.get_by_role("link", name="Account").click()
-    with page.expect_response(f"**{BUILDS}/{build_id}/cancel"):
-        held[0].continue_()
-    page.evaluate("new Promise(done => setTimeout(done))")
+    held.release()
     expect(page.get_by_role("status")).to_have_text("")
     expect(heading(page, "Account")).to_be_visible()
 
@@ -479,7 +474,7 @@ def test_the_server_is_away(site, builds, signed_in, watch):
     page = signed_in("anna")
     expect(row(page, "Running", first)).to_be_visible()
     for path in (QUEUE, BUILDS):
-        watch.expect(None, path)
+        watch.expect(0, path)
     site.stop()
     away = page.get_by_text("The server does not answer. Trying again…")
     expect(away).to_be_visible()

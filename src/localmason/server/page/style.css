@@ -229,7 +229,8 @@ label.check {
   font-weight: 550;
 }
 
-.problem:empty {
+.problem:empty,
+.message:empty {
   display: none;
 }
 
