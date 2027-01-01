@@ -67,6 +67,7 @@ class Config:
     unpacked_limit: int
     keep_days: int
     projects: dict[str, Project]
+    sign_in_from_host: bool = False  # also from the gateway, as which builds may be seen
 
 
 def _matching(pattern: str, message: str) -> AfterValidator:
@@ -196,6 +197,7 @@ class _File(_Table):
     # No default: a wrong one would mount another server's folders into builds.
     host_data_dir: Annotated[str, AfterValidator(_check_host_data_dir)]
     network: Annotated[str, AfterValidator(_check_network)] = "bridge"
+    sign_in_from_host: bool = False
     limits: _Limits = Field(default_factory=_Limits)
     projects: dict[ProjectName, _Project] = {}
 
@@ -237,6 +239,7 @@ def load_config(path: Path) -> Config:
         build_cpus=build_cpus,
         build_memory=build_memory,
         projects={name: _project(name, p) for name, p in file.projects.items()},
+        sign_in_from_host=file.sign_in_from_host,
         **limits.model_dump(exclude={"total_cpus", "total_memory"}),
     )
 

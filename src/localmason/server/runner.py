@@ -39,6 +39,7 @@ MIN_CPUS = 0.01
 INSTANCE_LABEL = "localmason.instance"
 BUILD_LABEL = "localmason.build"
 STEP_LABEL = "localmason.step"
+BETWEEN_CONTAINERS = "com.docker.network.bridge.enable_icc"  # a network's option
 
 DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 VENV_BIN = "/work/venv/bin"
@@ -81,6 +82,14 @@ class StepResult:
     finished_at: datetime | None = field(default=None, compare=False)
 
 
+@dataclass(frozen=True)
+class BuildNetwork:
+    """The Docker network that the containers of builds are on."""
+
+    subnets: tuple[str, ...]
+    open_between_builds: bool  # whether they can connect to each other
+
+
 class Runner(Protocol):
     """Runs each step of a build in a container of its own."""
 
@@ -114,6 +123,10 @@ class Runner(Protocol):
         ...
 
     def healthy(self) -> bool: ...
+
+    def network(self) -> BuildNetwork:
+        """The network that new builds are given, as it is now."""
+        ...
 
 
 def container_options(
@@ -428,3 +441,13 @@ class DockerRunner(Runner):
                 return connection.api.ping()
         except RunnerError:
             return False
+
+    def network(self) -> BuildNetwork:
+        name = self._config.network
+        with _docker(f"look at the network {name}"):
+            found = self._client().api.inspect_network(name)
+        ranges = (found.get("IPAM") or {}).get("Config") or []
+        return BuildNetwork(
+            subnets=tuple(each["Subnet"] for each in ranges if each.get("Subnet")),
+            open_between_builds=(found.get("Options") or {}).get(BETWEEN_CONTAINERS) != "false",
+        )

@@ -26,7 +26,13 @@ import pytest
 
 from localmason.server import runner
 from localmason.server.config import GIB, MIB, Config, Project
-from localmason.server.runner import DockerRunner, RunnerError, StepResult, container_options
+from localmason.server.runner import (
+    BuildNetwork,
+    DockerRunner,
+    RunnerError,
+    StepResult,
+    container_options,
+)
 
 HOST = "/srv/localmason"
 IMAGE = "sha256:" + "a" * 64
@@ -186,6 +192,7 @@ class Daemon:
         self.inspect_error = None  # (status, message)
         self.drop_create_reply = False
         self.name_taken = lambda: None
+        self.networks = {}  # by name, as Docker describes them
         self._next = 0
 
     def add(self, name, labels, status="exited", exit_code=0, oom=False, finished=NEVER):
@@ -262,6 +269,11 @@ class Handler(BaseHTTPRequestHandler):
             if daemon.image is None:
                 return self.reply(404, {"message": f"No such image: {IMAGE}"})
             return self.reply(200, daemon.image)
+        if path.startswith("/networks/"):
+            name = path.removeprefix("/networks/")
+            if name not in daemon.networks:
+                return self.reply(404, {"message": f"network {name} not found"})
+            return self.reply(200, daemon.networks[name])
         if path == "/containers/create":
             names = {c["Name"] for c in daemon.containers.values()}
             if "/" + query["name"] in names:
@@ -824,6 +836,43 @@ def test_output_leaves_nothing_to_fail_when_collected(daemon, monkeypatch, endin
     assert ignored == []
 
 
+# The network of builds
+
+
+ICC = "com.docker.network.bridge.enable_icc"
+
+
+@pytest.mark.parametrize(
+    ("options", "is_open"),
+    [({}, True), (None, True), ({ICC: "true"}, True), ({ICC: "false"}, False)],
+)
+def test_whether_builds_can_reach_each_other(daemon, options, is_open):
+    daemon.networks["builds"] = {
+        "IPAM": {"Config": [{"Subnet": "172.30.0.0/16", "Gateway": "172.30.0.1"}]},
+        "Options": options,
+    }
+    assert docker_runner().network() == BuildNetwork(("172.30.0.0/16",), is_open)
+
+
+def test_a_network_with_two_subnets(daemon):
+    daemon.networks["builds"] = {
+        "IPAM": {"Config": [{"Subnet": "172.30.0.0/16"}, {"Subnet": "fd00:1::/64"}]},
+        "Options": {ICC: "false"},
+    }
+    assert docker_runner().network().subnets == ("172.30.0.0/16", "fd00:1::/64")
+
+
+@pytest.mark.parametrize("config", [None, []])
+def test_a_network_without_subnets(daemon, config):
+    daemon.networks["builds"] = {"IPAM": {"Config": config}, "Options": {}}
+    assert docker_runner().network().subnets == ()
+
+
+def test_a_missing_network(daemon):
+    with pytest.raises(RunnerError, match="look at the network builds.*network builds not found"):
+        docker_runner().network()
+
+
 # Trouble with Docker
 
 
@@ -835,6 +884,7 @@ CALLS = {
     "stop": lambda r: r.stop(7),
     "remove": lambda r: r.remove(7),
     "labelled": lambda r: r.labelled(),
+    "network": lambda r: r.network(),
 }
 
 
@@ -851,6 +901,7 @@ def test_docker_cannot_be_reached(call, monkeypatch):
 def test_an_error_from_docker_is_a_runner_error(daemon, call):
     daemon.ours("", 7, 1, status="running")
     daemon.errors["json"] = (500, "the daemon is unwell")  # lists and inspections
+    daemon.errors["builds"] = daemon.errors["json"]  # the network
     with pytest.raises(RunnerError, match="the daemon is unwell"):
         CALLS[call](docker_runner())
 

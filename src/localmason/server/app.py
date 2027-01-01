@@ -39,7 +39,8 @@ from localmason.protocol import (
     LogChunk,
     State,
 )
-from localmason.server.accounts import Caller
+from localmason.server.account_api import account_routes
+from localmason.server.accounts import AccountError, Caller, NoSuchUser
 from localmason.server.admin import DEFAULT_CONFIG
 from localmason.server.config import Config, ConfigError, check_own_limits, load_config
 from localmason.server.database import DATABASE_NAME
@@ -326,9 +327,18 @@ def create_app(
     async def conflict(request: Request, error: ConflictError) -> Response:
         return error_response(409, error)
 
+    @app.exception_handler(AccountError)
+    async def refused_account(request: Request, error: AccountError) -> Response:
+        return error_response(404 if isinstance(error, NoSuchUser) else 422, error)
+
     @app.exception_handler(RequestValidationError)
     async def invalid(request: Request, error: RequestValidationError) -> Response:
-        return error_response(422, explain(error.errors()))
+        # A field that is not known may be named after anything, as after a password by mistake.
+        problems = [
+            e | {"loc": (*e["loc"][:-1], "a field")} if e["type"] == "extra_forbidden" else e
+            for e in error.errors()
+        ]
+        return error_response(422, explain(problems))
 
     @app.exception_handler(WebSocketRequestValidationError)
     async def invalid_websocket(
@@ -407,6 +417,7 @@ def create_app(
             raise HTTPException(404, "no build of these files passed with this command")
         return view
 
+    app.include_router(account_routes(config, store, engine, threads))
     return app
 
 

@@ -28,6 +28,7 @@ API = "/api/v1"
 HEALTH = f"{API}/health"
 BUILDS = f"{API}/builds"
 MESSAGE_LIMIT = 1000  # characters of an error, which may quote the request
+BODY_WITHOUT_KEY = 64 * 1024  # bytes, which is plenty for a name and a password
 PATH_LIMIT = 200  # characters of a path in the log
 CLOSING_CHECK = 0.5  # seconds between looks at whether the server stops
 STOPPING = "the server is stopping"
@@ -112,6 +113,15 @@ def unavailable(message: str, retry_after: int = 10) -> HTTPException:
     """Only for a request that is turned away before anything was done: the client takes a
     Retry-After to mean that."""
     return HTTPException(503, message, {"Retry-After": str(retry_after)})
+
+
+def nobody() -> HTTPException:
+    """For a request without a key or sign-in that is valid."""
+    return HTTPException(
+        401,
+        "a valid key is needed, in the header 'Authorization: Bearer <key>'",
+        {"WWW-Authenticate": "Bearer"},
+    )
 
 
 def _key(scope: Scope) -> str | None:
@@ -209,11 +219,7 @@ class Gate:
         key = _key(scope)
         caller = await self._threads.run(self._accounts.identify, key) if key else None
         if caller is None:
-            raise HTTPException(
-                401,
-                "a valid key is needed, in the header 'Authorization: Bearer <key>'",
-                {"WWW-Authenticate": "Bearer"},
-            )
+            raise nobody()
         scope.setdefault("state", {})["caller"] = caller
         if who is None:
             if is_http and (allowed := access.methods(path)):
@@ -235,6 +241,8 @@ class Gate:
         if not (text.isascii() and text.isdecimal()):
             raise HTTPException(400, "the Content-Length is not a number")
         limit = self._form_limit if submits and is_form(scope) else self._limits.body
+        if "caller" not in scope.get("state", {}):  # anybody, who could fill the memory
+            limit = min(limit, BODY_WITHOUT_KEY)
         # Compared by its digits first, as Python does not read numbers of any length.
         if len(text.lstrip("0")) > 18 or int(text) > limit:
             raise HTTPException(413, f"the request is larger than {limit} bytes")

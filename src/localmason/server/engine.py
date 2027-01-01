@@ -29,7 +29,7 @@ from localmason.server.accounts import Caller
 from localmason.server.config import Config, Project
 from localmason.server.github import GitHub
 from localmason.server.logs import LogFile
-from localmason.server.runner import Runner, RunnerError, StepResult
+from localmason.server.runner import BuildNetwork, Runner, RunnerError, StepResult
 from localmason.server.store import NotAllowed, RequestTaken, Store, unknown_project
 from localmason.server.workspace import (
     Folders,
@@ -171,6 +171,9 @@ class Engine:
         self._timing = timing
         self._folders = Folders(config.data_dir)
         self._hide_paths = path_hider(str(config.data_dir), config.host_data_dir)
+
+        # As of the last sweep that could read it. None until there was one.
+        self.build_network: BuildNetwork | None = None
 
         self._lock = threading.RLock()
         self._runs: dict[int, _Run] = {}
@@ -958,12 +961,32 @@ class Engine:
         while not self._closed.is_set():
             pause = self._timing.retry
             try:
+                knows_network = self._look_at_network()
                 self._sweep()
-                pause = self._timing.sweep
+                if knows_network:
+                    pause = self._timing.sweep
             except Exception as error:
                 if not self._closed.is_set():
                     logger.warning("could not look for leftovers: %s", error)
             self._closed.wait(pause)
+
+    def _look_at_network(self) -> bool:
+        """Read where builds are, from where nobody may sign in. False if Docker cannot tell."""
+        about = "the network of builds"
+        try:
+            network = self._runner.network()
+        except Exception as error:  # the rest of the sweep does not need it
+            self._tell(about, error)
+            return False
+        self._told.pop(about, None)
+        was_open = self.build_network is not None and self.build_network.open_between_builds
+        self.build_network = network
+        if network.open_between_builds and not was_open:
+            logger.warning(
+                "builds can reach each other on the network %s: see docs/unraid.md",
+                self._config.network,
+            )
+        return True
 
     def _sweep(self) -> None:
         """Remove what no current build needs: containers, files and old records.

@@ -5,6 +5,7 @@ import json
 import logging
 
 import pytest
+from fastapi import APIRouter
 from test_app import (
     BUILDS,
     HEALTH,
@@ -38,14 +39,26 @@ NEW_USER = Caller("page", ("session", 3), 3, "carl", Role.USER, frozenset(), Tru
 NEW_ADMIN = Caller("page", ("session", 4), 4, "dora", Role.ADMIN, None, True)
 
 
+def addresses(routes):
+    """All that routes answer. An included router is one entry, which holds its own routes."""
+    found = []
+    for route in routes:
+        if router := getattr(route, "original_router", None):
+            assert route.include_context.prefix == ""
+            found += addresses(router.routes)
+        else:  # fails for any other kind, which has no path
+            found += [(method, route.path) for method in getattr(route, "methods", ["WEBSOCKET"])]
+    return found
+
+
 def test_every_address_has_a_rule(server):
     """In the same order, as both the table and the app take the first that fits."""
-    routes = [
-        (method, route.path)
-        for route in make_app(server).routes
-        for method in getattr(route, "methods", ["WEBSOCKET"])
-    ]
-    assert routes == list(RULES)
+    app = make_app(server)
+    assert addresses(app.routes) == list(RULES)
+    more = APIRouter()
+    more.add_api_route("/forgotten", lambda: None)
+    app.include_router(more)
+    assert addresses(app.routes) == [*RULES, ("GET", "/forgotten")]
 
 
 @pytest.mark.parametrize(
@@ -86,6 +99,9 @@ def test_a_rule_is_only_for_its_own_method_and_path():
         ("GET", ""),
     ):
         assert rule(method, path) is None, (method, path)
+    assert rule("GET", "/api/v1/session") is Who.WHOEVER
+    assert rule("DELETE", "/api/v1/users/bob/keys/1") is Who.ADMIN
+    assert methods("/api/v1/session") == ["POST", "GET", "DELETE"]
     assert methods(BUILDS) == ["POST", "GET"]
     assert methods(f"{BUILDS}/1/events") == methods("/nothing") == []
 
@@ -120,7 +136,7 @@ def callers(server, people):
 @pytest.mark.parametrize(("address", "who"), RULES.items())
 def test_who_may_do_what(server, callers, web, address, who):
     method, path = address
-    path = path.format(build_id=9)
+    path = path.format(build_id=9, key_id=9, name="nobody")
     for key in (None, WRONG):
         assert (answer(web, method, path, key)[0] == 401) == (who is not Who.ANYONE)
     for caller, key in callers.items():

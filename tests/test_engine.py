@@ -21,7 +21,7 @@ from localmason.server import passwords, workspace
 from localmason.server.accounts import Role
 from localmason.server.config import GIB, MIB
 from localmason.server.engine import ConflictError, Engine, RequestError, Timing
-from localmason.server.runner import RunnerError
+from localmason.server.runner import BuildNetwork, RunnerError
 from localmason.server.store import Store
 from localmason.source import Entry
 
@@ -1391,6 +1391,54 @@ def test_close_is_quick_while_docker_hangs(idle, monkeypatch, call):
     until(lambda: idle.runner.remove(1) or not any(t.is_alive() for t in engine._threads))
     assert idle.view(1).state not in FINAL
     idle.store.close()
+
+
+# The network of builds
+
+
+OPEN = BuildNetwork(("172.30.0.0/16",), open_between_builds=True)
+CLOSED = replace(OPEN, open_between_builds=False)
+OPEN_WARNING = "builds can reach each other on the network builds: see docs/unraid.md"
+
+
+def sweeps(server):
+    """Wait for two more looks at the network."""
+    seen = len(server.runner.looks)
+    until(lambda: len(server.runner.looks) > seen + 1)
+
+
+def test_the_network_is_read_in_each_sweep(idle, caplog):
+    idle.runner.build_network = CLOSED
+    idle.start()
+    until(lambda: idle.engine.build_network == CLOSED)
+    sweeps(idle)
+    assert OPEN_WARNING not in caplog.messages
+    idle.runner.build_network = replace(OPEN, subnets=("172.31.0.0/16",))
+    until(lambda: idle.engine.build_network == idle.runner.build_network)
+
+
+def test_an_open_network_is_warned_of_once(idle, caplog):
+    idle.runner.build_network = OPEN
+    idle.start()
+    sweeps(idle)
+    assert caplog.messages.count(OPEN_WARNING) == 1
+
+
+def test_a_network_that_cannot_be_read_holds_up_nothing_else(idle, caplog):
+    idle.timing = replace(FAST, sweep=NEVER_AGAIN)
+    idle.runner.failing.add("network")
+    idle.start()
+    assert idle.finished(idle.submit()).state == State.PASSED
+    sweeps(idle)  # as it is soon tried again
+    assert idle.engine.build_network is None
+    about = [message for message in caplog.messages if "the fake was told to fail" in message]
+    assert len(about) == 1 and "the network of builds" in about[0]
+    idle.runner.failing.clear()
+    until(lambda: idle.engine.build_network)
+    known = idle.engine.build_network
+    idle.runner.failing.add("network")
+    time.sleep(5 * FAST.retry)
+    assert idle.engine.build_network == known
 
 
 # Cleaning up

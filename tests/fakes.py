@@ -9,7 +9,13 @@ from types import SimpleNamespace
 from typing import Literal
 
 from localmason.server.config import Project
-from localmason.server.runner import Runner, RunnerError, StepResult, container_options
+from localmason.server.runner import (
+    BuildNetwork,
+    Runner,
+    RunnerError,
+    StepResult,
+    container_options,
+)
 from localmason.source import Entry, SourceError
 
 PATIENCE = 30  # seconds: a test that forgets to release a step fails and does not hang
@@ -63,6 +69,8 @@ class FakeRunner(Runner):
         self.clock = clock  # for when steps finish
         self.started: list[Started] = []
         self.failing: set[str] = set()
+        self.build_network = BuildNetwork(("172.30.0.0/16",), open_between_builds=False)
+        self.looks: list[BuildNetwork] = []  # what each call of network() found
         self._scripts: dict[tuple[int, int], _Script] = {}
         self._containers: dict[tuple[int, int], _Container] = {}
 
@@ -176,6 +184,11 @@ class FakeRunner(Runner):
 
     def healthy(self) -> bool:
         return "healthy" not in self.failing
+
+    def network(self) -> BuildNetwork:
+        self.looks.append(self.build_network)
+        self._check("network")
+        return self.build_network
 
 
 class FakeGitHub:
