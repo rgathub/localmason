@@ -46,6 +46,40 @@ def until(condition):
     return value
 
 
+class _Closing:
+    """The times of an engine that is about to be closed.
+
+    Whether a step holds its worker is found out when the engine asks how long to wait for its
+    threads. It has begun to close then, so no other step can begin. One that was already stored
+    as begun still gets its container.
+    """
+
+    def __init__(self, server):
+        self._server = server
+        self._timing = server.engine._timing
+        self.held = None  # not asked yet
+
+    def __getattr__(self, name):
+        return getattr(self._timing, name)
+
+    @property
+    def close(self):
+        runner, engine = self._server.runner, self._server.engine
+        assert engine.closing
+
+        def starting():
+            working = {thread.name for thread in engine._threads if thread.is_alive()}
+            return any(
+                run.step and (run.id, run.step) not in runner._containers
+                for run in list(engine._runs.values())
+                if f"build {run.id}" in working
+            )
+
+        until(lambda: not starting())
+        self.held = any(runner.find(s.build_id, s.step) == "running" for s in runner.started)
+        return 0.2 if self.held else PATIENCE
+
+
 class Server:
     """An engine with stand-ins around it, which can be restarted."""
 
@@ -107,12 +141,9 @@ class Server:
     def close(self):
         """As when the server is stopped. A worker held by a blocked step is given up."""
         if self.engine:
-            held = any(
-                self.runner.find(s.build_id, s.step) == "running" for s in self.runner.started
-            )
-            self.engine._timing = replace(self.engine._timing, close=0.2 if held else PATIENCE)
+            timing = self.engine._timing = _Closing(self)
             asyncio.run(self.engine.close())
-            assert held or not any(t.is_alive() for t in self.engine._threads)
+            assert timing.held or not any(t.is_alive() for t in self.engine._threads)
             self.store.close()
             self.engine = None
 
@@ -1264,6 +1295,34 @@ def test_recovery_running(idle):
     assert idle.result(1) == (State.PASSED, 0, None)
     assert idle.text(1) == "installed\none €\ntwo\n"
     assert idle.started(1) == [1, 2]
+
+
+@pytest.mark.parametrize("start", ["right before", "after"])
+def test_recovery_of_a_step_that_starts_as_the_server_stops(idle, monkeypatch, start):
+    """It was stored as started, so the next server looks for its container."""
+    idle.runner.script(1, 1, block=True)
+    idle.start()
+    engine, start_step, go = idle.engine, idle.runner.start, threading.Event()
+    close = engine.close
+
+    def late(*args):
+        assert (go if start == "right before" else engine._closed).wait(PATIENCE)
+        start_step(*args)
+
+    async def closing():
+        if start == "right before":
+            go.set()
+            idle.until_started(1)
+        await close()
+
+    monkeypatch.setattr(idle.runner, "start", late)
+    monkeypatch.setattr(engine, "close", closing)
+    idle.submit()
+    idle.until_state(1, State.RUNNING)
+    idle.restart()
+    idle.runner.release(1, 1)
+    assert idle.result(1) == (State.PASSED, 0, None)
+    assert idle.started(1) == [1]
 
 
 def test_recovery_missing_container(idle):
