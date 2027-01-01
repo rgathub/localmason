@@ -691,3 +691,55 @@ code,
 .arguments li {
   unicode-bidi: isolate;
 }
+
+/* Users */
+
+.back {
+  margin: 1.25rem 0 0;
+}
+
+.back + h1 {
+  margin-top: 0.25rem;
+}
+
+.accounts {
+  margin-bottom: 1.75rem;
+}
+
+/* A disabled account. The text says so as well. */
+.off {
+  color: var(--problem);
+}
+
+fieldset {
+  min-width: 0;
+  margin: 0 0 1.25rem;
+  padding: 0;
+  border: 0;
+}
+
+fieldset .check,
+fieldset p {
+  margin: 0.4rem 0 0;
+}
+
+legend {
+  padding: 0;
+  font-weight: 550;
+}
+
+input[type="radio"] {
+  width: 1.1rem;
+  height: 1.1rem;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+fieldset input {
+  flex: none;
+}
+
+/* Those of a key. In .actions the gap does it. */
+td > button + button {
+  margin-left: 0.5rem;
+}

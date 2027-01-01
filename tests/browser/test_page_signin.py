@@ -309,8 +309,10 @@ def test_addresses_and_menu(signed_in):
     expect(page.get_by_role("link", name="Account")).to_have_attribute("aria-current", "page")
 
     admin = signed_in("admin", "#/users/anna")
-    expect(heading(admin, "Users")).to_be_visible()
-    expect(admin.get_by_role("link")).to_have_text(["Builds", "Users", "Account"])
+    expect(heading(admin, "anna")).to_be_visible()
+    expect(admin.get_by_role("navigation").get_by_role("link")).to_have_text(
+        ["Builds", "Users", "Account"]
+    )
 
 
 def test_problems_in_a_page_are_seen(signed_in, watch):

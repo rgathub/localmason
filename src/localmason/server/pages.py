@@ -20,6 +20,8 @@ FILES: dict[str, tuple[str, str]] = {
     "/page/builds.js": ("builds.js", "text/javascript; charset=utf-8"),
     "/page/build.js": ("build.js", "text/javascript; charset=utf-8"),
     "/page/newbuild.js": ("newbuild.js", "text/javascript; charset=utf-8"),
+    "/page/keys.js": ("keys.js", "text/javascript; charset=utf-8"),
+    "/page/users.js": ("users.js", "text/javascript; charset=utf-8"),
     "/page/style.css": ("style.css", "text/css; charset=utf-8"),
     "/page/icon.svg": ("icon.svg", "image/svg+xml"),
 }

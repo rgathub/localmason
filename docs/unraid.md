@@ -274,8 +274,9 @@ Open the server's address in a browser, such as `http://server:8090`. It also wo
 - **New build**, among the builds, starts a command on a branch, tag or commit of the project's GitHub repository.
   "Has it passed?" asks the same as `localmason check`. Files from your PC can only be sent with `localmason run`: for a
   project without a GitHub repository, the form shows the command to copy.
-- **Account** has your keys and your password.
-- **Users**, only for admins, has the accounts with their roles, projects and keys.
+- **Account** has your keys and your password, and "Sign out".
+- **Users**, only for admins, has all accounts, and a form for a new one. Open an account to change its role and
+  projects, reset its password, disable it, and make, revoke or give away its keys.
 
 Admins also see how much of the server is in use, and can do two things with the queue. "Move to front" lets a
 waiting build start before all others. "Pause queue" lets running builds finish and starts no others until an admin
@@ -378,15 +379,17 @@ docker exec localmason localmason-admin key give their-pc --user other-name --fr
 What they do, also on the page:
 
 - `user projects` sets the whole list, so name every project that they may use. With no project, it takes all
-  away. Queued builds of a project that you take away are cancelled, and its old builds are hidden from them
-  until you allow it again.
+  away. On the page, tick the projects. Queued builds of a project that you take away are cancelled, and its old
+  builds are hidden from them until you allow it again. A project that is not in the configuration any more stays on
+  the list until you untick it on the page. The command cannot name it, and so takes it away.
 - `user disable` stops all keys and sign-ins of the account at once. Its queued builds are cancelled, and its
   running builds finish. `user enable` lets it work again. Accounts are never deleted. The last enabled admin
   cannot be disabled or become a user.
-- `user reset` prints a new password and ends the account's sign-ins. Its keys go on working.
+- `user reset` shows a one-time password and ends the account's sign-ins. Its keys go on working.
 - `user role their-name user` makes an admin a user again, with only the projects on their list, which may be
   none. At that moment, their queued builds of other projects are cancelled, and old ones are hidden from them.
-  So set the list first with `user projects`, which works while the account is still an admin.
+  So set the list first with `user projects`, which works while the account is still an admin. On the page, choose
+  "User" and tick the projects, and save both at once.
 - `key revoke` stops a key from working. `--user` is needed only if several people have a key of that name.
 - `key give` passes a key to another account, with the builds that were sent with it. Allow the receiver the
   projects first: builds of a project that they may not use are hidden from them, and queued ones are

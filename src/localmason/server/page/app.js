@@ -7,6 +7,7 @@ import { builds } from "./builds.js";
 import { closeDialogs, el } from "./dom.js";
 import { newBuild } from "./newbuild.js";
 import { showFirstPassword, showSignIn } from "./signin.js";
+import { userPage, usersPage } from "./users.js";
 
 const RETRY = 2000; // milliseconds between tries to reach the server at the start
 const HOME = "#/";
@@ -137,14 +138,16 @@ function goOut() {
   );
 }
 
-// Placeholders, until these views are made.
-const only = (title) => (place) => place.replaceChildren(el("h1", null, title));
 view(/^#\/$/, builds);
 view(/^#\/builds\/(\d{1,18})$/, build);
 view(/^#\/new$/, newBuild);
 view(/^#\/new\/(\d{1,18})$/, newBuild); // filled as this build
-view(/^#\/users$/, only("Users"), admins);
-view(/^#\/users\/([^/]+)$/, only("Users"), admins);
+view(/^#\/users$/, (place) => usersPage(place, { refresh }), admins);
+view(
+  /^#\/users\/([^/]+)$/,
+  (place, who, name) => userPage(place, who, name, { refresh }),
+  admins,
+);
 view(/^#\/account$/, (place, who) =>
   account(place, who, {
     signOut: goOut,

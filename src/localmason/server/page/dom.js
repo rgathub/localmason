@@ -187,8 +187,19 @@ function finish(dialog, result) {
   dialog.remove();
 }
 
-// Open a dialog and return a promise of its result: what the pressed button gives, else "".
+let last = Promise.resolve(); // settled once no dialog is open or waits
+let round = 0; // how often all dialogs were closed
+
+// Open a dialog and return a promise of its result: what the pressed button gives, else "". While
+// another one is open it waits, as what that one shows may be lost if it is closed unread.
 function open(title, content, buttons) {
+  const mine = round;
+  const result = last.then(() => (mine === round ? openNow(title, content, buttons) : ""));
+  last = result.catch(() => {});
+  return result;
+}
+
+function openNow(title, content, buttons) {
   const id = newId();
   return new Promise((done) => {
     const dialog = el(
@@ -234,11 +245,36 @@ export async function show(title, ...content) {
   await open(title, content, [["Close", ""]]);
 }
 
-// Close all dialogs, as if nothing was answered.
+// Close the dialog that an element is in, if it still is in one.
+export function closeDialogOf(element) {
+  const dialog = element.closest("dialog");
+  if (dialog?.open) {
+    finish(dialog, "");
+  }
+}
+
+// Close all dialogs, also those that wait, as if nothing was answered.
 export function closeDialogs() {
+  round += 1;
   for (const dialog of document.querySelectorAll("dialog[open]")) {
     finish(dialog, "");
   }
+}
+
+// A listener that does nothing while its last call is still under way.
+export function oneAtATime(work) {
+  let busy = false;
+  return async () => {
+    if (busy) {
+      return;
+    }
+    busy = true;
+    try {
+      await work();
+    } finally {
+      busy = false;
+    }
+  };
 }
 
 // A text to copy, of one line or more. It cannot be changed, and is selected when it gets the
@@ -391,4 +427,14 @@ export function clean(text) {
 export function oneLine(text) {
   const marks = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
   return clean(text).replace(marks, "").replace(/\s+/g, " ").trim();
+}
+
+// A part of a view with a title, a text that says what it is for, and its content.
+export function section(title, text, ...content) {
+  return el(
+    "section",
+    null,
+    el("div", { className: "about" }, el("h2", { tabIndex: -1 }, title), el("p", null, text)),
+    el("div", null, content),
+  );
 }

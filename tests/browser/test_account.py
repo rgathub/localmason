@@ -61,7 +61,7 @@ def test_a_change_that_is_answered_after_signing_out(site, signed_in, watch, hol
     until(lambda: len(sessions(site)) == (1 if next_one else 0))  # the late one is ended
     assert stored(page) == before
     expect(heading(page, "Builds" if next_one else "Sign in")).to_be_visible()
-    expect(page.get_by_role("status")).to_be_empty()
+    assert page.get_by_role("status").inner_text() == ""  # a message would go by itself later
     page.reload()
     expect(heading(page, "Builds" if next_one else "Sign in")).to_be_visible()
 
