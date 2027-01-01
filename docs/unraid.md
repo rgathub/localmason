@@ -74,22 +74,53 @@ remove them there, nor with `docker image prune -a`.
 ## 4. Make a network for builds
 
 This step is recommended. On Docker's default network, `bridge`, builds can reach your other containers there
-directly, also on ports that you never published. Docker keeps its bridge networks apart, so give builds one
-of their own:
+directly, also on ports that you never published. They can also reach each other, and builds that run at the
+same time may belong to different users. Docker keeps its bridge networks apart, so give builds one of their
+own, on which they cannot reach each other:
 
 ```text
-docker network create localmason
+docker network create -o com.docker.network.bridge.enable_icc=false localmason
 ```
 
-Builds can still reach each other, your home network, the internet, and this machine itself: its web page, shares
-and SSH, and the ports that containers publish.
+Builds can still reach your home network, the internet, and this machine itself: its web page, shares and SSH,
+and the ports that containers publish. While builds can reach each other, the server writes a warning to its
+log, which begins with `builds can reach each other`.
 
 Unraid by default may remove networks that you made yourself when its Docker service starts. Under Settings,
 Docker, set "Preserve user defined networks" to "Yes". You can change that only while the
 Docker service is stopped, which stops all your containers.
 
 If the network is missing when a build starts, the build ends in error with Docker's message that it was not
-found. It never falls back to another network. Create the network again, and send the build again.
+found. It never falls back to another network. Create the network again, restart the server with
+`docker restart localmason`, so that it learns the network's new addresses, and send the build again.
+
+### Change a network that you already have
+
+This is for a network that was made without the option above, such as one made for version 0.1.0. To see how
+yours is set:
+
+```text
+docker network inspect -f '{{index .Options "com.docker.network.bridge.enable_icc"}}' localmason
+```
+
+`false` means that builds cannot reach each other, and there is nothing to do. An empty line or `true` means
+that they can. To change that, remove the network and make it again. This works only while no build runs. Stop
+the server first, so that no build starts meanwhile:
+
+```text
+docker stop localmason
+docker network rm localmason
+docker network create -o com.docker.network.bridge.enable_icc=false localmason
+docker start localmason
+```
+
+If the second command says that the network is in use, a build still runs on it. Nothing has changed then, and
+the third command fails too. Run the fourth, wait until the build has finished, and try again. Builds that were
+queued wait, and run afterwards.
+
+If there is no network `localmason`, and your configuration says `network = "bridge"`, make one with the
+command at the top of this step, set `network = "localmason"` in the configuration, and run
+`docker restart localmason`.
 
 ## 5. Write the configuration
 
@@ -103,6 +134,8 @@ nano config/localmason.toml
 - `host_data_dir` is the data folder as Unraid sees it. It must be the same folder that the run command below
   mounts as `/data`.
 - `network` is the network of builds. Set it to `"localmason"` if you made one in step 4.
+- `sign_in_from_host` stays `false` on Unraid and on other Linux machines. Docker Desktop and the like need
+  `true`: see [who can sign in](#who-can-sign-in).
 - `[limits]` says how much LocalMason may use in all. The example has 14 CPUs and 32 GB: change that to what
   your machine can spare.
 - `[projects.…]` are your projects. Delete the examples that you do not need. See [projects.md](projects.md).
@@ -167,21 +200,27 @@ curl http://localhost:8090/api/v1/health
 The second command should print `{"status":"ok"}`. `docker ps` shows `healthy` after a minute or so. It shows
 `unhealthy` also if the server runs and Docker does not answer it.
 
-## 8. Create a key
+## 8. Create the first admin and a key
 
-Give each PC or person a key of its own, so that you can take back one without the others:
-
-```text
-docker exec localmason localmason-admin key create my-pc
-```
-
-It is shown only this once. The server keeps no more than a hash of it. To see the names of the keys, and to
-stop one from working:
+Each person has an account, and each PC or session has a key of its owner's account. Make an admin account
+for yourself, with a name of your choice in place of `your-name`, and then a key for your PC:
 
 ```text
-docker exec localmason localmason-admin key list
-docker exec localmason localmason-admin key revoke my-pc
+docker exec localmason localmason-admin user create your-name --admin
+docker exec localmason localmason-admin key create my-pc --user your-name
 ```
+
+The first command prints a password and the second a key. Each is shown only this once. The server keeps no
+more than a hash of them. Keep the key for step 9. You do not need the password yet: it is for signing in, and
+the web page for that does not exist yet. `user reset` gives you a new one at any time.
+
+- A **user** may send builds to the projects that you allow, and sees, follows and cancels only their own
+  builds.
+- An **admin** may use all projects. Signed in, which for now works only over the server's API, an admin also
+  sees and cancels the builds of everybody, and manages accounts and keys.
+- A **key** always has the rights of a user, also an admin's key. So it sees only the builds of its owner.
+
+What you do with `localmason-admin` on the server is not written to the server's log.
 
 ## 9. Connect your PC
 
@@ -196,9 +235,71 @@ setx LOCALMASON_KEY your-key
 Open a new window after that. Then `localmason list` should say that there are no such builds. The
 [README](../README.md#quick-start) says how to install the client.
 
-**The server must not be reachable from the internet.** Anyone with a key can run commands on it, and the
-key travels unencrypted. Do not forward port 8090 in your router, and do not put it behind a public proxy or
-tunnel. To use another port, change the first number: `-p 8095:8090`, and then `http://server:8095`.
+**The server must not be reachable from the internet.** Anyone with a key can run commands on it, and keys
+and passwords travel unencrypted. Do not forward port 8090 in your router, and do not put it behind a public
+proxy or tunnel. To use another port, change the first number: `-p 8095:8090`, and then `http://server:8095`.
+
+## Users and keys
+
+To let somebody else use the server, make an account and a key for them:
+
+```text
+docker exec localmason localmason-admin user create their-name --project example
+docker exec localmason localmason-admin key create their-pc --user their-name
+```
+
+Give them the key, and they follow step 9. After `--project` come the projects from your configuration that
+they may send builds to, one or more. The name of the account comes before it. A build can read everything
+that its project gives it, such as the code and the package cache, so allow only what they may see.
+
+The other commands:
+
+```text
+docker exec localmason localmason-admin user list
+docker exec localmason localmason-admin user projects their-name example
+docker exec localmason localmason-admin user disable their-name
+docker exec localmason localmason-admin user enable their-name
+docker exec localmason localmason-admin user reset their-name
+docker exec localmason localmason-admin user role their-name admin
+docker exec localmason localmason-admin key list
+docker exec localmason localmason-admin key revoke their-pc --user their-name
+docker exec localmason localmason-admin key give their-pc --user other-name --from their-name
+```
+
+- `user projects` sets the whole list, so name every project that they may use. With no project, it takes all
+  away. Queued builds of a project that you take away are cancelled, and its old builds are hidden from them
+  until you allow it again.
+- `user disable` stops all keys and sign-ins of the account at once. Its queued builds are cancelled, and its
+  running builds finish. `user enable` lets it work again. Accounts are never deleted. The last enabled admin
+  cannot be disabled or become a user.
+- `user reset` prints a new password and ends the account's sign-ins. Its keys go on working.
+- `user role their-name user` makes an admin a user again. They may then use only the projects on their list,
+  which may be none: set them with `user projects`.
+- `key revoke` stops a key from working. `--user` is needed only if several people have a key of that name.
+- `key give` passes a key to another account, with the builds that were sent with it. Allow the receiver the
+  projects first: builds of a project that they may not use are hidden from them, and queued ones are
+  cancelled. `--from` is needed only if several people have a key of that name.
+
+A name of an account or a key is up to 64 letters, digits, `.`, `_` and `-`. Capitals make no difference in
+the name of an account. Each account can have up to 50 keys.
+
+### Who can sign in
+
+Signing in with a name and a password is only possible over the server's API for now. Keys are not affected by
+anything here.
+
+Nobody can sign in from the network of builds, so that a build cannot try passwords. A build that goes through
+this machine looks to the server like the gateway of the server's own network, so a sign-in from there is
+refused too. This also refuses a sign-in from the Docker host itself: use another PC.
+
+With Docker Desktop and the like, every PC looks like that gateway. A sign-in is then refused with a message
+that names `sign_in_from_host`. To allow it, put `sign_in_from_host = true` in the configuration, above
+`[limits]`, and restart the server. The price is that builds can then try passwords, and that all PCs that
+look like the gateway share the waits after wrong passwords.
+
+After 5 wrong passwords for one name from one address, the next tries from there have to wait, up to 1 minute
+each. Behind a proxy for HTTPS the server sees only the proxy's address, so PCs and builds look alike and
+share these waits.
 
 ## Change the configuration
 
@@ -217,6 +318,8 @@ Change `instance` only while no builds run. The server finds its containers by t
 builds would end in error, and their containers would stay and go on outside the limits.
 
 ## Upgrade
+
+If you come from version 0.1.0, also read [what is new for you](#from-version-010) before you begin.
 
 On your PC, make and copy the new `localmason.tar` as in step 2. Then, on the server, unpack it into an empty
 `source` folder and build the image under its new version, here 0.2.0:
@@ -260,6 +363,28 @@ uv tool install --reinstall .
 `localmason --version` shows the client's version, and `docker exec localmason localmason-admin --version` the
 server's. If a newer client asks for something that the server does not know yet, the server refuses the build and
 names it.
+
+### From version 0.1.0
+
+The new version has accounts, and changes the database when it first starts. **An older server must not open
+the changed database.** To return to the old version, follow [Go back](#go-back), which puts your copy from
+before the upgrade in place.
+
+- Your keys go on working, and nothing has to change on your PCs. Until there is an admin, they see all builds
+  as before.
+- Make the first admin with the first command of [step 8](#8-create-the-first-admin-and-a-key), `user create`.
+  Skip the second, as you have keys. That account gets all keys and builds. From then on, a key sees only its
+  owner's builds.
+- If some keys are used by other people, make an account for each person and give it their keys. Name after
+  `--project` every project that they send builds to. Until you have done this, their key counts as yours.
+
+  ```text
+  docker exec localmason localmason-admin user create their-name --project example
+  docker exec localmason localmason-admin key give their-pc --user their-name
+  ```
+
+- Builds on the network that you made before can reach each other. [Change the
+  network](#change-a-network-that-you-already-have) when no build runs.
 
 ### Go back
 
@@ -306,7 +431,7 @@ Back up these:
 | What | Why |
 | --- | --- |
 | `config`, `server.env` | Your configuration and the token. Keep the backup as safe as they are |
-| `data/localmason.db`, with `localmason.db-wal` and `localmason.db-shm` if they are there | Builds and keys |
+| `data/localmason.db`, with `localmason.db-wal` and `localmason.db-shm` if they are there | Builds, accounts and keys |
 | `data/logs` | The logs, if you want to keep them |
 
 Stop the server while you copy the database, so that its files fit together: `docker stop localmason`, copy,
@@ -342,7 +467,7 @@ memory = "4g"
 ```
 
 In the run command, change the name to `--name localmason-dev`, the port to `-p 8091:8090`, and the folders to
-those in `/mnt/cache/appdata/localmason-dev`. It has its own keys.
+those in `/mnt/cache/appdata/localmason-dev`. It has its own accounts and keys.
 
 The instance name is part of the name and labels of its build containers, such as
 `localmason-build-7-1-dev`, so neither server touches the builds of the other. Never run two servers with the
@@ -362,8 +487,8 @@ to another server. Remove yours with `docker rm -f NAME`. Then remove the images
 
 If you made a network for builds, remove it with `docker network rm localmason`.
 
-Last, delete the folder `/mnt/cache/appdata/localmason` with your configuration, token, keys, builds and logs.
-This cannot be undone. Delete the token on GitHub as well.
+Last, delete the folder `/mnt/cache/appdata/localmason` with your configuration, token, accounts, keys, builds
+and logs. This cannot be undone. Delete the token on GitHub as well.
 
 ## Notes on Unraid
 

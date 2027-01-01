@@ -6,8 +6,12 @@ instance = ""
 # The data folder as the server sees it, and as the Docker host sees it.
 data_dir = "/data"
 host_data_dir = "/mnt/cache/appdata/localmason/data"
-# Docker network for build containers.
+# Docker network for build containers. On "bridge" builds can reach each other and your other containers:
+# give them a network of their own, as in docs/unraid.md.
 network = "bridge"
+# true lets people sign in from the gateway of the server's network, as which every PC looks with Docker
+# Desktop and the like. Builds can then try passwords there too.
+sign_in_from_host = false
 
 [limits]
 # The most the server container and all builds may use together.

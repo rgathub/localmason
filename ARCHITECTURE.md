@@ -35,8 +35,8 @@ covers use, and [CONTRIBUTING.md](CONTRIBUTING.md) the development workflow.
 ## The life of a build
 
 1. The client makes a zip of the Git working folder (`client/snapshot.py`), or names a commit on GitHub.
-2. The server checks the key, the rights and the limits (`server/http.py`), unpacks the files safely, and works
-   out their tree ID itself (`source.py`, `server/uploads.py`), or fetches the commit (`server/github.py`).
+2. The server checks the key or sign-in, the rights and the limits (`server/http.py`), unpacks the files safely, and
+   works out their tree ID itself (`source.py`, `server/uploads.py`), or fetches the commit (`server/github.py`).
 3. The build waits in the queue. Builds start strictly in the order received, once their processors, memory and
    disk space are free.
 4. Each setup command, then the command, runs in a container of its own on the same workspace. They run as user
@@ -62,15 +62,38 @@ In `client/`:
 
 In `server/`:
 
-- **`app.py`**: the HTTP and WebSocket API, and the server program. **`http.py`**: the key, the rights, the limits
-  and the form of errors, for every request. **`access.py`**: the table of who may do what.
+- **`app.py`**: the HTTP and WebSocket API, and the server program. **`http.py`**: the key or sign-in, the rights,
+  the limits and the form of errors, for every request. **`access.py`**: the table of who may do what.
+- **`account_api.py`**: the routes `/session`, `/keys` and `/users`: signing in, and managing keys and accounts.
+  **`signin.py`**: waiting after wrong passwords, and where a sign-in may come from.
 - **`engine.py`**: the queue and the builds: scheduling, running, cancelling, recovery and cleaning up.
 - **`runner.py`**: the only code that talks to Docker.
 - **`database.py`**: the SQLite database, its tables and their upgrade. **`store.py`**: builds in it.
   **`accounts.py`**: users, keys and sign-ins in it. **`passwords.py`**: hashing passwords.
 - **`logs.py`**: one file for each build.
 - **`uploads.py`**, **`github.py`**: where files come from. **`workspace.py`**: the folders that builds use.
-- **`config.py`**: the configuration. **`admin.py`**: `localmason-admin`, which manages keys.
+- **`config.py`**: the configuration. **`admin.py`**: `localmason-admin`, which manages accounts and keys.
+
+## Who may do what
+
+An account is a **user** or an **admin**. There are two ways in. A **key** is for the client, and has the rights of a
+user, also if it belongs to an admin. A **sign-in** with name and password has the full rights of the account.
+
+- `http.py` turns each request into a `Caller` and checks it against the table in `access.py`. An address without
+  an entry there is refused, so a new route cannot be reached by mistake.
+- Every query for builds that a client asks for takes the `Caller` (`store.py`). A user sees their own builds, of
+  the projects that they may use. Another user's build answers 404 with the same text as one that does not exist, for
+  its log and events too.
+- An upload or a fetch from GitHub takes a while, so the right to send a build is checked again in the transaction
+  that queues it. The scheduler cancels queued builds whose owner is disabled or may not use their project any
+  more. It looks in the database, so this also works for changes by `localmason-admin`, which is another process.
+  An open WebSocket looks at its key or sign-in every few seconds.
+- Nobody can sign in from the network of builds, nor from the server's gateway unless `sign_in_from_host` is set.
+  After wrong passwords the next tries wait, and only two passwords are hashed at once, as each takes 32 MB.
+- Of passwords only a salted scrypt hash is stored, and of keys and sign-ins only a hash. Changes of accounts and
+  keys over the API are logged with who made them, and never with a secret. Changes by `localmason-admin` are not.
+- The database is upgraded when it is opened, in one transaction. Keys and builds from before have no owner, and
+  those keys work as before until the first admin is made, who gets them all.
 
 The full design, with the reasons for each limit, is in
 [docs/superpowers/specs](docs/superpowers/specs/2026-12-31-localmason-design.md).

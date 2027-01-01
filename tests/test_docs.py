@@ -9,6 +9,7 @@ import pytest
 
 from localmason.client import cli
 from localmason.client.snapshot import NOT_SECRET, SECRET_NAMES
+from localmason.server import admin
 from localmason.server import config as settings
 from localmason.server.config import GIB, MIB, load_config
 from localmason.server.runner import PIDS_LIMIT, SHM_SIZE, container_options
@@ -29,6 +30,12 @@ COMMANDS = {
     for text in blocks(page, "text")
     for line in text.splitlines()
     if re.match(r" *localmason (?!client|server)", line)
+}
+ADMIN_COMMANDS = {  # what follows the program's name, also behind "docker exec localmason"
+    found[1].strip()
+    for page in PAGES
+    for text in blocks(page, "text")
+    for found in re.finditer(r"\blocalmason-admin (.*)", text)
 }
 
 
@@ -132,6 +139,12 @@ def test_the_commands_are_valid():
             split = options.index("--")
             options, command = options[:split], options[split + 1 :]
         cli._parse("localmason", options, command)
+
+
+def test_the_admin_commands_are_valid():
+    assert len(ADMIN_COMMANDS) > 10
+    for line in ADMIN_COMMANDS:
+        admin._parse(shlex.split(line))
 
 
 def test_links_between_the_pages():
