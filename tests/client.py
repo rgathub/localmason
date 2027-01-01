@@ -1,7 +1,7 @@
 """Runs the client for test_cli.py in a process of its own, with shorter times.
 
-With --interruptible as its first argument it runs the client as a child, sends Ctrl+C to it for
-each line on standard input, and ends as it does.
+With --interruptible as its first argument it runs the client as a child, sends it as many Ctrl+C
+as a line on standard input says, and ends as it does.
 """
 
 import json
@@ -10,19 +10,21 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 
 from localmason.client import cli
 from localmason.client.api import Timing
 
 
-def send_interrupts(child):
-    while sys.stdin.readline():
+def send_interrupts():
+    for _ in range(int(sys.stdin.readline() or 0)):
         if os.name == "nt":
             import ctypes
 
             ctypes.windll.kernel32.GenerateConsoleCtrlEvent(0, 0)  # to all of this console
         else:
             os.killpg(0, signal.SIGINT)
+        time.sleep(0.02)
 
 
 def run_child():
@@ -33,7 +35,7 @@ def run_child():
         ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False)  # or it may be ignored
     signal.signal(signal.SIGINT, lambda *_: None)  # which the child does not inherit
     child = subprocess.Popen([sys.executable, __file__, *sys.argv[2:]], stdin=subprocess.DEVNULL)
-    threading.Thread(target=send_interrupts, args=[child], daemon=True).start()
+    threading.Thread(target=send_interrupts, daemon=True).start()
     while True:
         try:
             return child.wait(0.05)

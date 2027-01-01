@@ -159,7 +159,7 @@ The client is also installed as `lmason`, which does the same thing.
 - Output is plain lines when not in a terminal, so Claude sessions can read it. `--json` gives the final result as JSON.
 - On failure it prints the exit code, duration, source, which step failed, the last 30 log lines and the command for the full log.
 
-Exit codes: 0 only for `passed`. A failed build returns its own exit code. Reserved codes **(my call)**: 120 server error or unreachable, 121 timed out, 122 cancelled, 123 bad request or key, 124 not finished yet, which only `status` returns **(my call)**, 130 stopped with Ctrl+C **(my call)**. The final line always names the state, because a build's own code could match a reserved one.
+Exit codes: 0 only for `passed`. A failed build returns its own exit code. Reserved codes **(my call)**: 120 server error or unreachable, 121 timed out, 122 cancelled, 123 bad request or key, 124 not finished yet, which only `status` returns **(my call)**, 130 stopped with Ctrl+C **(my call)**, 143 stopped by SIGTERM **(my call)**. The final line always names the state, because a build's own code could match a reserved one.
 
 ## Deployment
 

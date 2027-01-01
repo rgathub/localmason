@@ -47,7 +47,8 @@ class Timing:
     step: float = 0.1  # the longest wait that Ctrl+C cannot end
     connect: float = 10
     transfer: float = 60  # without any of a request being taken
-    answer: float = 120  # a server that is asked to build a commit asks GitHub first
+    answer: float = 15  # of one attempt
+    answer_submission: float = 120  # as the server may have to ask GitHub first
     retry: float = 2  # before the second attempt, and twice as long before each later one
     retry_most: float = 15
     retry_after_most: float = 120  # whatever the server asks for
@@ -115,7 +116,7 @@ def check_url(url: str) -> str:
         raise Refused("LOCALMASON_URL may not hold a user name or password")
     if "?" in url or "#" in url:
         raise Refused("LOCALMASON_URL may not have a query or fragment")
-    return url.rstrip("/")
+    return f"{parts.scheme}{url[len(parts.scheme) :]}".rstrip("/")  # the scheme in lower case
 
 
 class Api:
@@ -146,10 +147,11 @@ class Api:
             headers=self.headers,
             trust_env=False,
             follow_redirects=False,
-            timeout=httpx.Timeout(
-                self.timing.answer, connect=self.timing.connect, write=self.timing.transfer
-            ),
+            timeout=self._timeout(self.timing.answer),
         )
+
+    def _timeout(self, answer: float) -> httpx.Timeout:
+        return httpx.Timeout(answer, connect=self.timing.connect, write=self.timing.transfer)
 
     def __enter__(self) -> "Api":
         return self
@@ -194,13 +196,15 @@ class Api:
     def _ask(
         self, send: Callable[[], httpx.Response], patience: float, busy: float | None = None
     ) -> httpx.Response:
-        """The answer. After trouble it tries again for so many seconds, or for as many as busy
-        says while the server answers 503."""
-        began = told = None
+        """The answer. After trouble it tries again for so many seconds. With busy, a server that
+        answers 503 gets so many instead, and other trouble in between has its own time: a server
+        that was busy for long and then drops one connection is asked again."""
+        overall = patience if busy is None else busy
+        began = began_other = told = None  # when all trouble began, and the present other trouble
         uncertain = False
         delay = self.timing.retry
         while True:
-            wait, limit = delay, patience
+            wait, waits_for_server = delay, False
             try:
                 response = send()
             except httpx.RequestError as error:
@@ -218,16 +222,22 @@ class Api:
                 said = _error_in(response) or f"HTTP status {response.status_code}"
                 problem = f"the server cannot do this now: {said}"
                 if response.status_code == 503:
-                    limit = patience if busy is None else busy
+                    waits_for_server = busy is not None
                     wait = self._retry_after(response) or delay
             now = time.monotonic()
             began = began or now
-            if now - began >= limit:
+            left = overall - (now - began)
+            if waits_for_server:
+                began_other = None
+            else:
+                began_other = began_other or now
+                left = min(left, patience - (now - began_other))
+            if left <= 0:
                 raise Unavailable(problem, uncertain=uncertain)
             if problem != told:
-                self.notice(f"{problem}. Trying again for up to {duration(limit)}.")
+                self.notice(f"{problem}. Trying again for up to {duration(left)}.")
                 told = problem
-            self.pause(wait)
+            self.pause(min(wait, left))
             delay = min(delay * 2, self.timing.retry_most)
 
     def _retry_after(self, response: httpx.Response) -> float | None:
@@ -259,10 +269,12 @@ class Api:
 
     def submit(self, request: BuildRequest, source: Path | None) -> BuildView:
         """Queue a build, once, however often it has to be sent."""
+        timeout = self._timeout(self.timing.answer_submission)
 
         def send() -> httpx.Response:
             if source is None:
-                return self._send("POST", BUILDS, json=request.model_dump(mode="json"))
+                build = request.model_dump(mode="json")
+                return self._send("POST", BUILDS, json=build, timeout=timeout)
             # Closed here also if the wait is interrupted, so that the file can be deleted.
             with source.open("rb") as file:
                 return self._send(
@@ -270,6 +282,7 @@ class Api:
                     BUILDS,
                     data={"request": request.model_dump_json()},
                     files={"source": ("source.zip", file, "application/zip")},
+                    timeout=timeout,
                 )
 
         response = self._ask(send, self.timing.submit, self.timing.submit_busy)
@@ -306,7 +319,7 @@ class Api:
         params = {"project": project, "tree": tree, "command": command}
         try:
             length = len(str(httpx.URL(self.url + PASSES, params=params)))
-            return self._get(BuildView, PASSES, **params)
+            view = self._get(BuildView, PASSES, **params)
         except httpx.InvalidURL:
             raise too_long from None
         except Refused as refusal:
@@ -320,6 +333,9 @@ class Api:
             if length >= LONG_ADDRESS:  # the connection can end before the answer is read
                 raise too_long from None
             raise
+        if view.state is not State.PASSED or view.tree != tree:
+            raise _BadAnswer()
+        return view
 
     def follow(self, build_id: int, offset: int = 0) -> Iterator[BuildView | LogChunk]:
         """The build whenever it changes, and its log, until both are complete."""
@@ -328,6 +344,12 @@ class Api:
 
 class _BadAnswer(Unavailable):
     """An answer that is not what a LocalMason server sends."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "the server sent an answer that this client cannot read: "
+            "their versions may be too far apart"
+        )
 
 
 def _reason(error: Exception) -> str:
@@ -362,10 +384,7 @@ def _read[T](kind: type[T], response: httpx.Response) -> T:
     try:
         return TypeAdapter(kind).validate_json(response.content)
     except ValidationError:
-        raise _BadAnswer(
-            "the server sent an answer that this client cannot read: "
-            "their versions may be too far apart"
-        ) from None
+        raise _BadAnswer() from None
 
 
 class _Follower:

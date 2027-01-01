@@ -18,6 +18,7 @@ QUIET = 30  # seconds without output, after which a notice says that it goes on
 PROGRESS_PAUSE = 5  # seconds between notices of progress
 SEQUENCE_LIMIT = 4096  # characters: anything longer is not a control sequence
 COMMAND_WIDTH = 200  # characters of a command that are shown
+TAIL = 30  # lines of the log of a failed build, in which each step of a progress bar is one
 
 # A sequence never holds a line break, so that one without an end cannot hide what follows it.
 _CONTROL = re.compile(
@@ -42,14 +43,14 @@ class Cleaner:
         text = self._held + text
         end = _UNFINISHED.search(text, max(0, len(text) - SEQUENCE_LIMIT))
         self._held = end[0] if end else ""
-        return self._clean(text[: end.start()] if end else text)
+        return self.clean(text[: end.start()] if end else text)
 
     def end(self) -> str:
         text, self._held = self._held, ""
-        return self._clean(text)
+        return self.clean(text)
 
     @staticmethod
-    def _clean(text: str) -> str:
+    def clean(text: str) -> str:
         # A lone \r goes back to the start of a line, as progress bars do: here it ends the line.
         return _CONTROL.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
 
@@ -134,6 +135,7 @@ class Output:
         self._err = _Stream(err)
         self._said_failure = False
         self._said_json = False
+        self._broke_line = False  # by the last notice, where the build's output stands in one
 
     def _without_key(self, text: str) -> str:
         # Anything shorter is no key, and may be part of any word.
@@ -141,6 +143,7 @@ class Output:
 
     def _write(self, text: str) -> None:
         self._out.write(text)
+        self._broke_line = self._broke_line and not text
         if self._out.failure and not self._said_failure:
             self._said_failure = True
             why = "its reader has closed it" if self._out.reader_left else self._out.failure
@@ -177,8 +180,11 @@ class Output:
         self._write(self._without_key(json.dumps(value)) + "\n")
 
     def notice(self, text: str) -> None:
-        start = "" if self._out.at_start or not self.terminal else "\n"
-        self._out.at_start = self._out.at_start or bool(start)
+        # Both outputs may go to one place, as with 2>&1, and then this must not split a line.
+        start = "" if self._out.at_start or self._broke_line else "\n"
+        self._broke_line = True
+        if self.terminal:  # elsewhere the line of standard output goes on, as it may stand alone
+            self._out.at_start = True
         self._err.write(f"{start}{self.program}: {self._without_key(one_line(text))}\n")
 
     def flush(self) -> None:
@@ -314,10 +320,12 @@ def show_build(output: Output, view: BuildView) -> None:
     unsuccessful = view.state in (State.FAILED, State.TIMED_OUT, State.ERROR)
     tail = view.tail if isinstance(view, BuildDetail) else []
     if unsuccessful and tail:
+        lines = [part for line in tail for part in Cleaner.clean(line.rstrip("\r")).split("\n")]
+        lines = lines[-TAIL:]
         output.line()
-        output.line(f"--- last {len(tail)} lines of the log ---")
-        for line in tail:
-            output.line(_CONTROL.sub("", line))
+        output.line(f"--- last {len(lines)} lines of the log ---")
+        for line in lines:
+            output.line(line)
         output.line("--- end of the log ---")
     output.line()
     output.line(f"Project:   {one_line(view.project)}")

@@ -4,11 +4,13 @@ Where exit codes, streams or Ctrl+C are the point, the client runs in a process 
 """
 
 # ruff: noqa: F811 - the fixtures are imported
+import ast
 import errno
 import io
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -25,16 +27,17 @@ import pytest
 from test_app import serve, server, uploads  # noqa: F401
 from test_engine import LOW_DISK, PATIENCE, TREE, until
 from test_snapshot import commit_all, init, no_developer_settings, write  # noqa: F401
+from test_source import git
 
 from localmason import source
-from localmason.client import cli
+from localmason.client import cli, snapshot
 from localmason.client.api import Api, Refused, Timing, Unavailable, _Follower, check_url, duration
 from localmason.client.output import Cleaner, Display, Output, show_build
 from localmason.protocol import COMMAND_BYTES, FINAL, BuildDetail, BuildView, LogChunk, State
 from localmason.source import SourceError
 
 QUICK = Timing(
-    step=0.02, connect=3, retry=0.05, retry_most=0.1, lookup=0.4, submit=1, submit_busy=2,
+    step=0.02, connect=3, answer=3, retry=0.05, retry_most=0.1, lookup=0.4, submit=1, submit_busy=2,
     poll=0.05, lost=1,
 )  # fmt: skip
 GITHUB = ("--project", "example", "--github", "owner/name@main")
@@ -72,52 +75,65 @@ class Relay:
             threading.Thread(target=self._serve, args=[sock], daemon=True).start()
 
     def _serve(self, client):
-        with client, suppress(OSError):
-            data = b""
-            while b"\r\n\r\n" not in data:
-                if not (more := client.recv(65536)):
-                    return
-                data += more
-            head, _, body = data.partition(b"\r\n\r\n")
-            text = head.decode("latin-1")
-            kind = text.split("?")[0].split(" HTTP")[0]
-            number = self.count(kind)
-            self.heads.append(text)
-            verdict = self.rule(text, number)
-            if isinstance(verdict, bytes):
-                length = int((re.findall(r"(?i)content-length: (\d+)", text) or [0])[0])
-                while len(body) < length:
-                    body += client.recv(65536)
-                client.sendall(verdict)
+        with client:
+            try:
+                with suppress(OSError):
+                    self._answer(client)
+            finally:
+                end(client)
+
+    def _answer(self, client):
+        data = b""
+        while b"\r\n\r\n" not in data:
+            if not (more := client.recv(65536)):
                 return
-            events = "upgrade: websocket" in text.lower()
-            if events:
-                self.live.append(client)
-            if not events:  # so that each request gets a connection of its own
-                head = re.sub(rb"(?i)\r\nconnection: [^\r]*", b"", head) + b"\r\nConnection: close"
-            with socket.create_connection(("127.0.0.1", self.target)) as upstream:
-                upstream.sendall(head + b"\r\n\r\n" + body)
-                gone = threading.Event()
-                threading.Thread(target=pump, args=[client, upstream, gone], daemon=True).start()
-                left = float("inf") if verdict is None else verdict
-                while data := upstream.recv(65536):
-                    passed = data if left == float("inf") else data[:left]
-                    left -= len(passed)
-                    if passed:
-                        client.sendall(passed)
-                    if left <= 0 and events:
-                        return
-                if left > 0:  # or closing it could throw away what was sent
-                    client.shutdown(socket.SHUT_WR)
-                    gone.wait(PATIENCE)
+            data += more
+        head, _, body = data.partition(b"\r\n\r\n")
+        text = head.decode("latin-1")
+        kind = text.split("?")[0].split(" HTTP")[0]
+        number = self.count(kind)
+        self.heads.append(text)
+        verdict = self.rule(text, number)
+        if isinstance(verdict, bytes):
+            length = int((re.findall(r"(?i)content-length: (\d+)", text) or [0])[0])
+            while len(body) < length:
+                body += client.recv(65536)
+            client.sendall(verdict)
+            return
+        events = "upgrade: websocket" in text.lower()
+        if events:
+            self.live.append(client)
+        if not events:  # so that each request gets a connection of its own
+            head = re.sub(rb"(?i)\r\nconnection: [^\r]*", b"", head) + b"\r\nConnection: close"
+        with socket.create_connection(("127.0.0.1", self.target)) as upstream:
+            upstream.sendall(head + b"\r\n\r\n" + body)
+            gone = threading.Event()
+            threading.Thread(target=pump, args=[client, upstream, gone], daemon=True).start()
+            left = float("inf") if verdict is None else verdict
+            while data := upstream.recv(65536):
+                passed = data if left == float("inf") else data[:left]
+                left -= len(passed)
+                if passed:
+                    client.sendall(passed)
+                if left <= 0 and events:
+                    return
+            if left > 0:  # or closing it could throw away what was sent
+                client.shutdown(socket.SHUT_WR)
+                gone.wait(PATIENCE)
 
     def cut(self):
         for sock in self.live:
-            with suppress(OSError):
-                sock.shutdown(socket.SHUT_RDWR)
+            end(sock)
 
     def close(self):
+        end(self.sock)
         self.sock.close()
+
+
+def end(sock):
+    """Closing alone does nothing on Linux while another thread waits for the socket."""
+    with suppress(OSError):  # there is no connection any more, or never was one
+        sock.shutdown(socket.SHUT_RDWR)
 
 
 def pump(come, go, gone):
@@ -130,6 +146,15 @@ def pump(come, go, gone):
 def answer(status, body=b'{"error": "said by the relay"}', *headers):
     lines = [f"HTTP/1.1 {status} x", f"Content-Length: {len(body)}", "Connection: close", *headers]
     return "\r\n".join([*lines, "", ""]).encode() + body
+
+
+@pytest.fixture(autouse=True)
+def same_signals():
+    """A client that was stopped ignores further signals, and it may have run in this process."""
+    before = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM)}
+    yield
+    for number, handler in before.items():
+        signal.signal(number, handler)
 
 
 @pytest.fixture
@@ -178,8 +203,8 @@ def start(*args, before=(), timing=QUICK, **options):
     return subprocess.Popen([sys.executable, CLIENT, *before, *args], env=env, **options)
 
 
-def finish(process):
-    out, err = process.communicate(timeout=PATIENCE)
+def finish(process, given=None):
+    out, err = process.communicate(given, timeout=PATIENCE)
     return process.returncode, out.decode(errors="replace"), err.decode(errors="replace")
 
 
@@ -268,7 +293,9 @@ def test_a_failure_is_explained(client, server):
     assert tail.splitlines() == lines[-30:]
     assert "Exit code: 7\n" in facts and "Step:      the command\n" in facts
     assert f"Source:    owner/name, commit {'c' * 40}, tree {TREE}\n" in facts
-    assert "Duration:  0 s\n" in facts
+    build = server.view(1)
+    took = duration((build.finished_at - build.started_at).total_seconds())
+    assert f"\nDuration:  {took}\n" in facts
     assert "Full log:  localmason logs 1\n" in facts
     assert last(facts) == "Build 1 failed: exit code 7"
 
@@ -456,6 +483,23 @@ def test_wrong_usage(client, server, args, words):
     assert server.store.list() == []
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("run", *GITHUB, "--", "test", "\udcff"),
+        ("check", "HEAD", "--project", "example", "--", "\udcff"),
+        ("check", "HEAD", "--project", "\udcff", "--", "test"),
+        ("list", "--project", "\udcff"),
+        ("\udcff",),
+    ],
+)
+def test_an_argument_that_is_not_unicode(client, args):
+    """As Linux passes on a byte that is not UTF-8."""
+    code, out, err = client(*args)
+    assert (code, out) == (123, "")
+    assert err == "localmason: an argument holds something that is not valid Unicode text\n"
+
+
 def test_the_name_it_was_called_by(web):
     scripts = tomllib.loads(Path(__file__).parents[1].joinpath("pyproject.toml").read_text())
     names = scripts["project"]["scripts"]
@@ -499,6 +543,12 @@ def test_a_bad_address(client, monkeypatch, url):
     monkeypatch.setenv("LOCALMASON_URL", url)
     code, out, err = client("list")
     assert (code, out) == (123, "") and "LOCALMASON_URL" in err and "secret" not in err
+
+
+def test_an_address_in_capitals(client, monkeypatch):
+    monkeypatch.setenv("LOCALMASON_URL", os.environ["LOCALMASON_URL"].replace("http", "HTTP"))
+    code, _, err = client(*RUN)
+    assert code == 0 and "lost" not in err and "live updates" not in err
 
 
 def test_good_addresses():
@@ -560,7 +610,8 @@ def closed_port():
         return sock.getsockname()[1]
 
 
-def test_a_server_that_is_not_there(client, monkeypatch):
+def test_a_server_that_is_not_there(client, repo, monkeypatch):
+    monkeypatch.chdir(repo)
     monkeypatch.setenv("LOCALMASON_URL", f"http://127.0.0.1:{closed_port()}")
     for args in (RUN, ("check", "HEAD", "--project", "example", "--", "test")):
         code, out, err = client(*args)
@@ -631,6 +682,59 @@ def test_retry_after_is_respected(client, relay):
     code, _, err = client(*RUN)
     assert code == 0 and times[1] - times[0] >= 1
     assert "busy" in err and "Trying again for up to 2 s" in err
+
+
+def test_a_short_trouble_after_a_long_wait_is_tried_again(client, relay, monkeypatch):
+    """The time for the one does not count for the other."""
+    monkeypatch.setattr(cli, "TIMING", replace(QUICK, submit=0.5, submit_busy=10))
+    began = time.monotonic()
+    lost = []
+
+    def rule(number):
+        if time.monotonic() - began < 1.2:
+            return answer(503)
+        if len(lost) < 2:
+            lost.append(number)
+            return 0 if len(lost) == 1 else answer(500)
+        return None
+
+    relay(posts(rule))
+    code, out, err = client(*RUN)
+    assert code == 0 and len(lost) == 2, err
+
+
+def test_trouble_that_changes_all_the_time_ends(client, relay, monkeypatch):
+    monkeypatch.setattr(cli, "TIMING", replace(QUICK, submit=1, submit_busy=1.5))
+    relay(posts(lambda number: answer(500 if number % 2 else 503)))
+    began = time.monotonic()
+    assert client(*RUN)[0] == 120 and 1.5 <= time.monotonic() - began < 4
+
+
+def test_a_server_cannot_ask_for_more_time_than_there_is(client, relay, monkeypatch):
+    between = relay(lambda head, number: answer(503, b'{"error": "busy"}', "Retry-After: 30"))
+    monkeypatch.setattr(cli, "TIMING", replace(QUICK, lookup=0.6))
+    began = time.monotonic()
+    code, _, err = client("status", "1")
+    assert code == 120 and time.monotonic() - began < 3
+    assert len(between.heads) == 2 and "Trying again for up to 1 s" in err
+
+
+def test_how_long_a_silent_server_is_waited_for(client, relay, monkeypatch):
+    """A submission gets more time, as the server may have to ask GitHub first."""
+    assert (Timing().answer, Timing().answer_submission) == (15, 120)
+    monkeypatch.setattr(cli, "TIMING", replace(QUICK, answer=0.3, answer_submission=10, lookup=0))
+
+    def rule(head, number):
+        if "GET /api/v1/builds?" not in head:
+            time.sleep(1.5)
+
+    relay(rule)
+    for args in (("status", "1"), ("logs", "1"), ("cancel", "1"), ("watch", "1")):
+        began = time.monotonic()
+        code, _, err = client(*args)
+        assert code == 120 and time.monotonic() - began < 1.4 and "timed out" in err
+    code, out, err = client("run", *GITHUB, "--detach", "--", "test")
+    assert code == 0 and last(out).startswith("Build 1 is "), err
 
 
 def test_a_busy_server_is_given_more_time(client, relay):
@@ -876,6 +980,57 @@ def test_which_untracked_files_are_sent(client, server, repo):
     assert (code, out) == (123, "") and "**" in err
 
 
+def test_no_usable_temporary_folder(client, relay, repo, tmp_path, monkeypatch):
+    between = relay(lambda head, number: None)
+    with monkeypatch.context() as patch:
+        patch.setattr("tempfile.tempdir", str(tmp_path / "missing"))
+        code, out, err = client(*files_run(repo))
+    assert (code, out) == (123, "") and "cannot use the temporary folder" in last(err)
+    assert between.count("POST") == 0
+
+
+def test_what_killed_clients_left_behind_is_removed(client, repo, tmp_path):
+    temp = tmp_path / "temp"
+    old = time.time() - 25 * 3600
+    stale, recent, elsewhere = "localmason-upload-abcd1_78", "localmason-upload-abcdefgh", "kept"
+    others = [
+        "localmason-upload-", "localmason-upload-abcdefg", "localmason-upload-abcdefghi",
+        "localmason-upload-ABCDEFG!", "x-localmason-upload-abcdefgh", "localmason-abcdefgh",
+    ]  # fmt: skip
+    for name in (stale, recent, *others):
+        write(temp, {f"{name}/source.zip": "x"})
+        if name != recent:
+            os.utime(temp / name, (old, old))
+    (temp / "localmason-upload-file5678").write_text("x")
+    os.utime(temp / "localmason-upload-file5678", (old, old))
+    write(tmp_path, {f"{elsewhere}/a": "x"})
+    link = temp / "localmason-upload-link5678"
+    if os.name == "nt":  # a junction, which needs no rights
+        import _winapi
+
+        _winapi.CreateJunction(str(tmp_path / elsewhere), str(link))
+    else:
+        link.symlink_to(tmp_path / elsewhere)
+    os.utime(tmp_path / elsewhere, (old, old))
+    assert client(*files_run(repo))[0] == 0
+    left = {path.name for path in temp.iterdir()}
+    assert left == {recent, *others, "localmason-upload-file5678", link.name}
+    assert (tmp_path / elsewhere / "a").exists()
+    link.unlink() if os.name != "nt" else os.rmdir(link)
+    shutil.rmtree(temp)
+    temp.mkdir()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="an open file keeps a folder only on Windows")
+def test_a_folder_that_cannot_be_removed_does_no_harm(client, repo, tmp_path):
+    stale = tmp_path / "temp" / "localmason-upload-abcdefgh"
+    write(stale, {"source.zip": "x"})
+    os.utime(stale, (0, 0))
+    with (stale / "source.zip").open():
+        assert client(*files_run(repo))[0] == 0
+    shutil.rmtree(stale)
+
+
 @pytest.mark.parametrize("limit", ["MAX_UPLOAD", "MAX_DIRECTORY"])
 def test_what_the_server_would_refuse_is_not_sent(client, relay, repo, monkeypatch, limit):
     monkeypatch.setattr(source, limit, 20)
@@ -916,12 +1071,29 @@ def test_trouble_never_looks_like_no_pass(client, relay, repo, monkeypatch, repl
     assert (status, out) == (code, "") and words in err
 
 
-@pytest.mark.parametrize("length", [70_000, 100_000])
-def test_a_command_that_is_too_long_to_look_up(client, server, repo, monkeypatch, length):
+@pytest.mark.parametrize(
+    ("length", "expected", "words"), [(30_000, 1, "No pass"), (100_000, 123, "too long to look up")]
+)
+def test_a_command_that_is_too_long_to_look_up(client, repo, monkeypatch, length, expected, words):
     monkeypatch.chdir(repo)
-    code, _, err = client("check", "HEAD", "--project", "example", "--", "x" * length)
-    assert code == 1 or (code == 123 and "too long to look up" in err)
-    assert code == 123 or length < 100_000
+    code, out, err = client("check", "HEAD", "--project", "example", "--", "x" * length)
+    assert code == expected and words in out + err
+
+
+@pytest.mark.parametrize("wrong", [{"state": "failed"}, {"state": "running"}, {"tree": "0" * 40}])
+def test_a_pass_that_is_none(client, server, relay, repo, monkeypatch, wrong):
+    monkeypatch.chdir(repo)
+    tree = git(repo, "rev-parse", "HEAD^{tree}")
+    passed = VIEW.model_copy(update={"state": State.PASSED, "tree": tree}).model_dump(mode="json")
+    reply = passed
+    relay(
+        lambda head, number: answer(200, json.dumps(reply).encode()) if "/passes" in head else None
+    )
+    look = ("check", "HEAD", "--project", "example", "--", "test")
+    assert client(*look)[0] == 0
+    reply = passed | wrong
+    code, out, err = client(*look)
+    assert (code, out) == (120, "") and "cannot read" in err
 
 
 def test_check_of_an_unknown_project(client, repo, monkeypatch):
@@ -949,12 +1121,55 @@ class Interruptible:
     def interrupt(self, times=1):
         """The result, and how long it took."""
         began = time.monotonic()
-        for _ in range(times):
-            self.process.stdin.write(b"\n")
-            self.process.stdin.flush()
-            time.sleep(0.02)
-        result = finish(self.process)
+        # All at once, as the client may have ended before the last one is sent.
+        result = finish(self.process, b"%d\n" % times)
         return *result, time.monotonic() - began
+
+
+def run_python(code, *args):
+    return subprocess.run(
+        [sys.executable, "-c", code, *args], capture_output=True, timeout=PATIENCE, text=True
+    )
+
+
+@pytest.mark.parametrize("name", ["SIGINT", "SIGTERM"])
+@pytest.mark.parametrize("module", ["pydantic", "httpx", "websockets"])
+def test_stopped_while_the_client_starts(module, name):
+    """Loading all that it needs takes about a second."""
+    code = f"""if True:
+        import signal, sys
+        from localmason.client.cli import main
+
+        class Press:
+            def find_spec(self, name, *_):
+                if name == {module!r}:
+                    sys.meta_path.remove(self)
+                    signal.raise_signal(signal.{name})
+
+        sys.meta_path.insert(0, Press())
+        sys.exit(main())"""
+    expected = 130 if name == "SIGINT" else 143
+    result = run_python(code, "status", "1")
+    assert (result.returncode, result.stdout) == (expected, "")
+    assert result.stderr == "localmason: stopped\n"
+    result = run_python(code, "status", "1", "--json")
+    assert result.returncode == expected and json.loads(result.stdout) == {"error": "stopped"}
+
+
+def test_the_states_that_list_can_filter_by():
+    assert list(cli.STATES) == [str(state) for state in State]
+
+
+@pytest.mark.parametrize("args", [["--help"], ["run", "--help"], ["list", "--help"]])
+def test_help_does_not_wait_for_what_it_does_not_need(args):
+    result = run_python(
+        "import atexit, sys\n"
+        "atexit.register(lambda: print(sorted(sys.modules), file=sys.stderr))\n"
+        "from localmason.client.cli import main; sys.exit(main())",
+        *args,
+    )
+    assert result.returncode == 0 and "usage: localmason" in result.stdout
+    assert not {"pydantic", "httpx", "websockets"} & set(ast.literal_eval(result.stderr))
 
 
 def test_ctrl_c_leaves_the_build_running(web, server):
@@ -1010,16 +1225,47 @@ def test_ctrl_c_while_the_files_are_collected(web, server, repo, tmp_path):
     assert server.store.list() == []
 
 
-def test_a_second_ctrl_c_does_not_stop_the_cleaning_up():
-    before = signal.getsignal(signal.SIGINT)
-    try:
-        with cli._one_interrupt_at_a_time():
-            with pytest.raises(KeyboardInterrupt):
-                signal.raise_signal(signal.SIGINT)
-            signal.raise_signal(signal.SIGINT)
-        signal.raise_signal(signal.SIGINT)  # nor does it change the exit code
-    finally:
-        signal.signal(signal.SIGINT, before)
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
+def test_a_second_ctrl_c_does_not_stop_the_cleaning_up(number):
+    with cli._Stop():
+        with pytest.raises(KeyboardInterrupt):
+            signal.raise_signal(number)
+        signal.raise_signal(signal.SIGINT)
+        signal.raise_signal(signal.SIGTERM)
+    signal.raise_signal(signal.SIGINT)  # nor does it change the exit code
+    signal.raise_signal(signal.SIGTERM)
+
+
+@pytest.mark.parametrize(
+    ("owner", "name", "words"),
+    [(snapshot, "take_snapshot", "before a build was sent"), (Api, "submit", "it is not known")],
+)
+def test_the_stop_signal_cleans_up_as_well(client, repo, monkeypatch, owner, name, words):
+    """That nothing is left of the files is seen to by repo."""
+    monkeypatch.setattr(owner, name, lambda *_, **options: signal.raise_signal(signal.SIGTERM))
+    code, out, err = client(*files_run(repo))
+    assert (code, out) == (143, "") and words in err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows ends a process without telling it")
+@pytest.mark.parametrize("sending", [False, True])
+def test_a_client_that_is_told_to_stop(relay, repo, tmp_path, sending):
+    begun = threading.Event()
+    marker = tmp_path / "begun"
+
+    def rule(number):
+        begun.set()
+        threading.Event().wait(PATIENCE)
+
+    relay(posts(rule))
+    if not sending:
+        git(repo, "config", "filter.slow.clean", f"touch '{marker}'; sleep 60")
+        write(repo, {".gitattributes": "slow.txt filter=slow\n", "slow.txt": "x\n"})
+    process = start(*files_run(repo))
+    until(begun.is_set if sending else marker.exists)
+    process.terminate()
+    code, out, err = finish(process)
+    assert (code, out) == (143, "") and "stopped" in err and "Traceback" not in err
 
 
 def test_ctrl_c_that_ends_git_first(client, repo, monkeypatch):
@@ -1027,12 +1273,8 @@ def test_ctrl_c_that_ends_git_first(client, repo, monkeypatch):
         threading.Timer(0.02, signal.raise_signal, [signal.SIGINT]).start()
         raise SourceError("git add failed")
 
-    monkeypatch.setattr(cli, "take_snapshot", fail)
-    before = signal.getsignal(signal.SIGINT)
-    try:
-        assert client(*files_run(repo))[0] == 130
-    finally:
-        signal.signal(signal.SIGINT, before)
+    monkeypatch.setattr("localmason.client.snapshot.take_snapshot", fail)
+    assert client(*files_run(repo))[0] == 130
 
 
 # Output
@@ -1212,6 +1454,44 @@ def test_the_key_is_taken_out_of_messages():
     assert "lm_secret" not in out.getvalue() + err.getvalue()
 
 
+def test_a_notice_never_splits_a_line():
+    """Both streams in one, as with 2>&1."""
+    both = io.StringIO()
+    output = Output("localmason", both, both, as_json=False)
+    for text in ("41 pas", "sed\n"):
+        output.raw(text)
+        output.notice("one")
+        output.notice("two")
+    assert both.getvalue() == (
+        "41 pas\nlocalmason: one\nlocalmason: two\nsed\nlocalmason: one\nlocalmason: two\n"
+    )
+    out = io.StringIO()
+    output = Output("localmason", out, io.StringIO(), as_json=False)
+    output.raw("41 pas")
+    output.notice("one")
+    output.raw("sed\n")
+    output.notice("one")
+    output.raw("end")
+    output.notice("one")
+    output.line("last")
+    assert out.getvalue() == "41 passed\nend\nlast\n"
+
+
+def test_progress_in_the_last_lines():
+    out = io.StringIO()
+    tail = ["first", "10%\r50%\r\x1b[1m100%\x1b[0m", "", "last"]
+    failed = VIEW.model_copy(update={"state": State.FAILED, "exit_code": 1})
+    detail = BuildDetail(**failed.model_dump(), tail=tail)
+    show_build(Output("localmason", out, io.StringIO(), as_json=False), detail)
+    text = out.getvalue().split("lines of the log ---\n")[1].split("--- end")[0]
+    assert text == "first\n10%\n50%\n100%\n\nlast\n"
+    assert "--- last 6 lines of the log ---" in out.getvalue()
+    detail.tail = ["\r".join(map(str, range(100)))]
+    out.truncate(0)
+    show_build(Output("localmason", out, io.StringIO(), as_json=False), detail)
+    assert "last 30 lines" in out.getvalue() and "\n69\n" not in out.getvalue()
+
+
 def test_text_of_the_server_cannot_forge_a_line():
     out = io.StringIO()
     failed = VIEW.model_copy(
@@ -1226,7 +1506,7 @@ def test_an_unexpected_error_is_not_taken_for_a_result(web, capsys, server, monk
         raise RuntimeError(f"broken with {server.key}")
 
     monkeypatch.setattr(Api, "find_pass", broken)
-    monkeypatch.setattr(cli, "tree_of", lambda folder, commit: TREE)
+    monkeypatch.setattr("localmason.client.snapshot.tree_of", lambda folder, commit: TREE)
     code = cli.main(["check", "HEAD", "--project", "example", "--json", "--", "test"])
     out, err = capsys.readouterr()
     assert code == 120 and "unexpected error" in json.loads(out)["error"]

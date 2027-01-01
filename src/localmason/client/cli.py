@@ -1,33 +1,29 @@
-"""The localmason command, which is also installed as lmason."""
+"""The localmason command, which is also installed as lmason.
+
+Loading httpx, pydantic and websockets takes about a second. The functions import what needs them,
+so that --help does not wait for it and Ctrl+C in that second is handled like any other.
+"""
+
+from __future__ import annotations
 
 import argparse
+import json
 import os
 import signal
 import sys
-import tempfile
 import threading
 import time
-import traceback
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from uuid import uuid4
+from typing import TYPE_CHECKING
 
-from pydantic import ValidationError
-
-from localmason.client.api import Api, ClientError, Refused, Timing, Unavailable
-from localmason.client.output import Display, Output, finished, show_build, show_list
-from localmason.client.snapshot import Snapshot, take_snapshot, tree_of
-from localmason.protocol import (
-    COMMAND_ARGUMENTS,
-    COMMAND_BYTES,
-    FINAL,
-    BuildRequest,
-    BuildView,
-    State,
-)
-from localmason.source import SourceError
+if TYPE_CHECKING:
+    from localmason.client.api import Api, Timing
+    from localmason.client.output import Display, Output
+    from localmason.client.snapshot import Snapshot
+    from localmason.protocol import BuildRequest, BuildView
 
 SERVER_TROUBLE = 120
 TIMED_OUT = 121
@@ -35,10 +31,15 @@ CANCELLED = 122
 BAD_REQUEST = 123
 NOT_FINISHED = 124
 INTERRUPTED = 130
+TERMINATED = 143
 LISTED = 100  # untracked files that are named before an upload
 SECOND_PRESS = 2  # seconds after Ctrl+C in which another one does not cut the cleaning up short
+UPLOAD_PREFIX = "localmason-upload-"  # of the temporary folders
+UPLOAD_KEPT = 24 * 3600  # seconds, after which one was left behind by a client that was killed
+# As in protocol.State, which would have to be loaded.
+STATES = ("queued", "preparing", "running", "passed", "failed", "timed_out", "cancelled", "error")
 
-TIMING = Timing()  # tests replace it
+TIMING: Timing | None = None  # tests set it
 
 RESULT_CODES = """\
 exit codes:
@@ -50,20 +51,23 @@ exit codes:
   123      wrong usage, settings, key or request
   124      the build is not finished yet (status only)
   130      stopped with Ctrl+C, which leaves the build as it is
+  143      told to stop by the system (SIGTERM), which leaves the build as it is
 A command can use the same codes, so the last line of the output names the state."""
 REQUEST_CODES = """\
 exit codes:
   0        the request worked: this says nothing about the result of a build
   120      the server cannot be reached or failed
   123      wrong usage, settings, key or request
-  130      stopped with Ctrl+C"""
+  130      stopped with Ctrl+C
+  143      told to stop by the system (SIGTERM)"""
 CHECK_CODES = """\
 exit codes:
   0        there is such a pass
   1        there is none
   120      the server cannot be reached or failed
   123      wrong usage, settings, key or request, or no such commit
-  130      stopped with Ctrl+C"""
+  130      stopped with Ctrl+C
+  143      told to stop by the system (SIGTERM)"""
 SETTINGS = """\
 settings, from the environment:
   LOCALMASON_URL   address of the server, such as http://server:8090
@@ -77,11 +81,15 @@ EXCLUDE_HELP = (
 )
 
 
+class _WrongUsage(Exception):
+    pass
+
+
 class _Parser(argparse.ArgumentParser):
     """Explains wrong usage without ending the program."""
 
     def error(self, message: str) -> None:
-        raise Refused(f"{message}. See: {self.prog} --help")
+        raise _WrongUsage(f"{message}. See: {self.prog} --help")
 
 
 @dataclass
@@ -98,6 +106,8 @@ class Session:
 
     def end(self, view: BuildView) -> int:
         """Print the build as the result of the call."""
+        from localmason.client.output import show_build
+
         self.build = view
         if self.output.as_json:
             self.output.json(view.model_dump(mode="json"))
@@ -107,6 +117,8 @@ class Session:
 
 
 def exit_code(view: BuildView) -> int:
+    from localmason.protocol import State
+
     match view.state:
         case State.PASSED:
             return 0
@@ -125,6 +137,8 @@ def exit_code(view: BuildView) -> int:
 
 
 def run(session: Session) -> int:
+    from localmason.client.api import Refused
+
     args, api = session.args, session.api
     if args.github is not None:
         if args.tracked_only or args.exclude or args.allow_secret:
@@ -140,10 +154,8 @@ def run(session: Session) -> int:
         # Before anything is sent, although the tree is not known yet.
         _request(session, {"kind": "files", "tree": "0" * 40, "head": None, "dirty": True})
         api.check()
-        with tempfile.TemporaryDirectory(
-            prefix="localmason-upload-", ignore_cleanup_errors=True
-        ) as folder:
-            snapshot = _snapshot(session, Path(folder) / "source.zip")
+        with _upload_folder() as folder:
+            snapshot = _snapshot(session, folder / "source.zip")
             source = {
                 "kind": "files",
                 "tree": snapshot.tree,
@@ -158,7 +170,51 @@ def run(session: Session) -> int:
     return _follow(session)
 
 
+@contextmanager
+def _upload_folder() -> Iterator[Path]:
+    import tempfile
+
+    from localmason.client.api import Refused
+
+    _remove_old_uploads()
+    try:
+        folder = tempfile.TemporaryDirectory(prefix=UPLOAD_PREFIX, ignore_cleanup_errors=True)
+    except OSError as error:
+        raise Refused(f"cannot use the temporary folder: {error}") from None
+    with folder as name:
+        yield Path(name)
+
+
+def _remove_old_uploads() -> None:
+    """Remove what this user's clients that were killed have left. Trouble with it is no matter."""
+    import re
+    import shutil
+    import tempfile
+
+    with suppress(OSError), os.scandir(tempfile.gettempdir()) as entries:
+        for entry in entries:
+            # As tempfile makes the names. A link could lead anywhere, and is none of ours.
+            if (
+                not re.fullmatch(re.escape(UPLOAD_PREFIX) + "[a-z0-9_]{8}", entry.name)
+                or entry.is_junction()
+                or not entry.is_dir(follow_symlinks=False)
+            ):
+                continue
+            with suppress(OSError):
+                facts = entry.stat(follow_symlinks=False)
+                mine = os.name == "nt" or facts.st_uid == os.getuid()
+                if mine and time.time() - facts.st_mtime > UPLOAD_KEPT:
+                    shutil.rmtree(entry.path, ignore_errors=True)
+
+
 def _request(session: Session, source: dict) -> BuildRequest:
+    from uuid import uuid4
+
+    from pydantic import ValidationError
+
+    from localmason.client.api import Refused
+    from localmason.protocol import COMMAND_ARGUMENTS, COMMAND_BYTES, BuildRequest
+
     if not session.command[0]:
         raise Refused("the command is empty")
     try:
@@ -180,6 +236,9 @@ def _request(session: Session, source: dict) -> BuildRequest:
 
 
 def _snapshot(session: Session, out: Path) -> Snapshot:
+    from localmason.client.snapshot import take_snapshot
+    from localmason.source import SourceError
+
     args, notice = session.args, session.output.notice
     folder = Path(args.files)
     notice(f"collecting the files of the Git repository at {folder.absolute()}")
@@ -209,6 +268,8 @@ def _snapshot(session: Session, out: Path) -> Snapshot:
 
 
 def _submit(session: Session, request: BuildRequest, source: Path | None) -> None:
+    from localmason.client.api import ClientError
+
     session.asked = "the build"
     session.display.activity = "sending the build, and waiting for the server to accept it"
     try:
@@ -226,6 +287,9 @@ def _submit(session: Session, request: BuildRequest, source: Path | None) -> Non
 
 
 def _follow(session: Session) -> int:
+    from localmason.client.api import ClientError
+    from localmason.protocol import FINAL, BuildView
+
     api, build_id = session.api, session.build.id
     try:
         for item in api.follow(build_id):
@@ -255,6 +319,8 @@ def watch(session: Session) -> int:
 
 
 def logs(session: Session) -> int:
+    from localmason.protocol import FINAL
+
     output, api = session.output, session.api
     view = api.get(session.args.id)
     offset = 0
@@ -271,6 +337,9 @@ def logs(session: Session) -> int:
 
 
 def cancel(session: Session) -> int:
+    from localmason.client.api import Unavailable
+    from localmason.protocol import FINAL
+
     session.asked = "the cancel"
     try:
         view = session.api.cancel(session.args.id)
@@ -286,6 +355,8 @@ def cancel(session: Session) -> int:
 
 
 def list_builds(session: Session) -> int:
+    from localmason.client.output import show_list
+
     args = session.args
     views = session.api.list(args.project, args.state, args.limit)
     if session.output.as_json:
@@ -298,6 +369,8 @@ def list_builds(session: Session) -> int:
 
 
 def check(session: Session) -> int:
+    from localmason.client.snapshot import tree_of
+
     args, output = session.args, session.output
     tree = tree_of(Path.cwd(), args.commit)
     session.api.check()
@@ -330,7 +403,12 @@ def _limit(text: str) -> int:
     return int(text[:9])
 
 
-def _parse(program: str, options: Sequence[str]) -> argparse.Namespace:
+def _parse(program: str, options: list[str], command: list[str] | None) -> argparse.Namespace:
+    """Raises _WrongUsage, and SystemExit after --help."""
+    try:
+        "".join([*options, *(command or [])]).encode()
+    except UnicodeEncodeError:  # as Linux passes on a byte that is not UTF-8
+        raise _WrongUsage("an argument holds something that is not valid Unicode text") from None
     parser = _Parser(
         prog=program,
         description="Run commands on a LocalMason build server and see their results.",
@@ -410,7 +488,7 @@ def _parse(program: str, options: Sequence[str]) -> argparse.Namespace:
 
     sub = add(list_builds, "list", "list the latest builds, newest first", REQUEST_CODES)
     sub.add_argument("--project", metavar="NAME", help="only of this project")
-    sub.add_argument("--state", choices=[str(state) for state in State], help="only in this state")
+    sub.add_argument("--state", choices=STATES, help="only in this state")
     sub.add_argument("--limit", type=_limit, default=20, metavar="N", help="at most so many: 20")
 
     sub = add(
@@ -423,40 +501,58 @@ def _parse(program: str, options: Sequence[str]) -> argparse.Namespace:
     )
     sub.add_argument("commit", metavar="COMMIT", help="a commit, branch or tag")
     sub.add_argument("--project", required=True, metavar="NAME", help="as the server knows it")
-    return parser.parse_args(options)
+    args = parser.parse_args(options)
+    if args.takes_command and not command:
+        raise _WrongUsage(
+            f'the command to run is missing: put it after "--". See: {args.prog} --help'
+        )
+    if command is not None and not args.takes_command:
+        raise _WrongUsage(f'nothing may follow "--" here. See: {args.prog} --help')
+    return args
 
 
 def _connect() -> Api:
+    from localmason.client.api import Api, Refused
+
     values = {name: os.environ.get(name, "") for name in ("LOCALMASON_URL", "LOCALMASON_KEY")}
     if missing := [name for name, value in values.items() if not value]:
         raise Refused(f"{' and '.join(missing)} must be set in the environment")
     return Api(values["LOCALMASON_URL"], values["LOCALMASON_KEY"], timing=TIMING)
 
 
-@contextmanager
-def _one_interrupt_at_a_time() -> Iterator[None]:
-    """People press Ctrl+C more than once, and the second one must not stop the cleaning up."""
-    if (
-        threading.current_thread() is not threading.main_thread()
-        or signal.getsignal(signal.SIGINT) is not signal.default_int_handler
-    ):
-        yield
-        return
-    last = float("-inf")
+class _Stop:
+    """Raises KeyboardInterrupt for Ctrl+C and for SIGTERM, so that both clean up.
 
-    def interrupt(number: int, frame: object) -> None:
-        nonlocal last
-        if time.monotonic() - last >= SECOND_PRESS:
-            last = time.monotonic()
+    People press Ctrl+C more than once, and the second one must not stop the cleaning up.
+    """
+
+    def __init__(self) -> None:
+        self.exit_code = INTERRUPTED
+        self.call: _Call | None = None  # once there is one to explain it
+        self._last = float("-inf")
+        self._before: dict[int, object] = {}
+
+    def _stop(self, number: int, frame: object) -> None:
+        if time.monotonic() - self._last >= SECOND_PRESS:
+            self._last = time.monotonic()
+            self.exit_code = INTERRUPTED if number == signal.SIGINT else TERMINATED
             raise KeyboardInterrupt
 
-    signal.signal(signal.SIGINT, interrupt)
-    try:
-        yield
-    finally:
-        # After Ctrl+C the program is about to end, and another one must not change its exit code.
-        pressed = last != float("-inf")
-        signal.signal(signal.SIGINT, signal.SIG_IGN if pressed else signal.default_int_handler)
+    def __enter__(self) -> _Stop:
+        if threading.current_thread() is threading.main_thread():
+            for number in (signal.SIGINT, signal.SIGTERM):
+                # Whoever ignores or handles one of them has a reason for it.
+                before = signal.getsignal(number)
+                if before in (signal.SIG_DFL, signal.default_int_handler):
+                    self._before[number] = before
+                    signal.signal(number, self._stop)
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        # Once stopped, the program is about to end, and nothing may change its exit code.
+        stopped = self._last != float("-inf")
+        for number, before in self._before.items():
+            signal.signal(number, signal.SIG_IGN if stopped else before)
 
 
 @dataclass
@@ -464,16 +560,20 @@ class _Call:
     """What is known when something goes wrong."""
 
     output: Output
+    args: argparse.Namespace | None  # None if they are wrong
     session: Session | None = None
 
     def fail(self, message: str) -> None:
         """Explain why there is no result. What is known of a build is said as well."""
+        from localmason.client.output import finished
+        from localmason.protocol import FINAL
+
         output, build = self.output, self.session and self.session.build
         output.notice(message)
         if output.as_json:
             known = build.model_dump(mode="json") if build else {}
             output.json(known | {"error": message})
-        elif build and self.session.args.call in (run, watch):
+        elif build and self.args.call in (run, watch):
             output.line(
                 finished(build)
                 if build.state in FINAL
@@ -482,13 +582,15 @@ class _Call:
             )
 
     def interrupted(self) -> str:
+        from localmason.protocol import FINAL
+
         session, program = self.session, self.output.program
         if session and session.asked:
             return (
                 f"stopped before the server confirmed {session.asked}, so it is not known "
                 f"whether it took it: see {program} list"
             )
-        if session and session.build and session.args.call in (run, watch):
+        if session and session.build and self.args.call in (run, watch):
             build = session.build
             if build.state in FINAL:
                 return f"stopped. Build {build.id} has ended: see {program} status {build.id}"
@@ -496,22 +598,57 @@ class _Call:
                 f"stopped following. Build {build.id} goes on. To follow it again: "
                 f"{program} watch {build.id}. To cancel it: {program} cancel {build.id}"
             )
-        if session and session.args.call is run:
+        if self.args and self.args.call is run:
             return "stopped before a build was sent to the server"
         return "stopped"
 
 
-def _main(call: _Call, program: str, options: list[str], command: list[str] | None) -> int:
-    args = _parse(program, options)
-    if args.takes_command and not command:
-        raise Refused(f'the command to run is missing: put it after "--". See: {args.prog} --help')
-    if command is not None and not args.takes_command:
-        raise Refused(f'nothing may follow "--" here. See: {args.prog} --help')
-    with _connect() as api:
-        display = Display(call.output)
-        api.notice, api.idle = display.notice, display.tick
-        call.session = Session(args, command or [], call.output, api, display)
-        return args.call(call.session)
+def _start(stop: _Stop, program: str, options: list[str], command: list[str] | None) -> int:
+    args = wrong = None
+    try:
+        args = _parse(program, options, command)
+    except _WrongUsage as error:
+        wrong = str(error)
+    from localmason.client.output import Output
+
+    output = Output(program, sys.stdout, sys.stderr, as_json="--json" in options)
+    output.secret = os.environ.get("LOCALMASON_KEY", "")
+    call = stop.call = _Call(output, args)
+    if wrong:
+        call.fail(wrong)
+        return BAD_REQUEST
+    return _run(call, command or [])
+
+
+def _run(call: _Call, command: list[str]) -> int:
+    from localmason.client.api import Refused, Unavailable
+    from localmason.client.output import Display
+    from localmason.source import SourceError
+
+    output = call.output
+    try:
+        with _connect() as api:
+            display = Display(output)
+            api.notice, api.idle = display.notice, display.tick
+            call.session = Session(call.args, command, output, api, display)
+            return call.args.call(call.session)
+    except Unavailable as error:
+        if call.session and (build := call.session.build):
+            error = (
+                f"{error}. Build {build.id} may still be running: "
+                f"see {output.program} watch {build.id}"
+            )
+        call.fail(str(error))
+        return SERVER_TROUBLE
+    except (Refused, SourceError) as error:
+        call.fail(str(error))
+        return BAD_REQUEST
+    except Exception as error:
+        import traceback
+
+        output.trace(traceback.format_exc())
+        call.fail(f"unexpected error in the client: {type(error).__name__}: {error}")
+        return SERVER_TROUBLE
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -520,33 +657,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     split = argv.index("--") if "--" in argv else len(argv)
     options, command = argv[:split], argv[split + 1 :] if split < len(argv) else None
     program = "lmason" if Path(sys.argv[0]).stem.lower() == "lmason" else "localmason"
-    output = Output(program, sys.stdout, sys.stderr, as_json="--json" in options)
-    output.secret = os.environ.get("LOCALMASON_KEY", "")
-    call = _Call(output)
-    with _one_interrupt_at_a_time():
+    with _Stop() as stop:
         try:
-            return _main(call, program, options, command)
+            return _start(stop, program, options, command)
         except SystemExit as end:  # after --help
-            output.flush()
+            try:
+                sys.stdout.flush()
+            except (OSError, ValueError, AttributeError):  # its reader has left, or there is none
+                from localmason.client.output import Output
+
+                Output(program, sys.stdout, None, as_json=False).flush()
             return end.code or 0
         except KeyboardInterrupt:
-            call.fail(call.interrupted())
-            return INTERRUPTED
-        except Unavailable as error:
-            if call.session and (build := call.session.build):
-                error = (
-                    f"{error}. Build {build.id} may still be running: "
-                    f"see {program} watch {build.id}"
-                )
-            call.fail(str(error))
-            return SERVER_TROUBLE
-        except (Refused, SourceError) as error:
-            call.fail(str(error))
-            return BAD_REQUEST
-        except Exception as error:
-            output.trace(traceback.format_exc())
-            call.fail(f"unexpected error in the client: {type(error).__name__}: {error}")
-            return SERVER_TROUBLE
+            if stop.call:
+                stop.call.fail(stop.call.interrupted())
+                return stop.exit_code
+            # Still starting. Output is not loaded, which would take as long as the rest.
+            with suppress(OSError, ValueError):
+                print(f"{program}: stopped", file=sys.stderr, flush=True)
+                if "--json" in options:
+                    print(json.dumps({"error": "stopped"}), flush=True)
+            return stop.exit_code
 
 
 if __name__ == "__main__":

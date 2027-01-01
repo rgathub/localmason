@@ -6,7 +6,7 @@ requires-python = ">=3.13"
 dependencies = [
     "httpx",
     "pydantic",
-    "websockets",
+    "websockets>=15.0",  # connect(proxy=...), and pings of its synchronous client
 ]
 
 [project.optional-dependencies]
