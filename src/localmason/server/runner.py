@@ -374,14 +374,20 @@ class DockerRunner(Runner):
             )
 
     def _with_late_oom(self, container_id: str, state: dict) -> dict:
-        """Docker learns that memory ran out apart from the exit, and sometimes after it."""
+        """Docker learns that memory ran out apart from the exit, and sometimes after it.
+
+        Asked over a connection of its own, which waits no longer than is left. If Docker fails,
+        or the container is removed, the result itself is known all the same.
+        """
         deadline = time.monotonic() + OOM_WAIT
-        while not state["OOMKilled"] and time.monotonic() < deadline:
-            time.sleep(0.05)
-            try:
-                state = self._state(container_id)
-            except DOCKER_ERRORS:  # also if it was removed: the result itself is known
-                break
+        with (
+            suppress(*DOCKER_ERRORS),
+            closing(docker.from_env(timeout=OOM_WAIT)) as connection,
+        ):
+            while not state["OOMKilled"] and (left := deadline - time.monotonic()) > 0:
+                connection.api.timeout = left
+                state = connection.api.inspect_container(container_id)["State"]
+                time.sleep(FOLLOW_PAUSE / 4)
         return state
 
     def _each(self, build_id: int, action: Callable[[str], None]) -> None:

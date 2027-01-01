@@ -627,6 +627,28 @@ def test_an_error_while_docker_is_asked_again_keeps_the_result(daemon):
     assert result.finished_at == datetime(2026, 12, 31, 10, 20, 30, 0, UTC)
 
 
+def test_a_slow_docker_is_asked_again_only_within_the_limit(daemon, monkeypatch):
+    monkeypatch.setattr(runner, "OOM_WAIT", 0.5)
+    daemon.ours("", 7, 1, status="running", exit_code=137)
+    asked = []
+
+    def before_inspect(container):
+        if container["State"]["Status"] == "exited":
+            asked.append(container)
+            if len(asked) > 1:
+                released.wait(10)
+
+    released = threading.Event()
+    daemon.before_inspect = before_inspect
+    begin = time.monotonic()
+    try:
+        assert docker_runner().wait(7, 1) == StepResult(137, False)
+        assert time.monotonic() - begin < 5
+        assert len(asked) == 2
+    finally:
+        released.set()
+
+
 def test_a_killed_container_that_goes_while_docker_is_asked_again_keeps_its_result(daemon):
     container_id = daemon.ours("", 7, 1, status="running", exit_code=137, finished=FINISHED)
 
