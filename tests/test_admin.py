@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from contextlib import closing
 from importlib.metadata import version
 
@@ -7,6 +8,7 @@ import old_database
 import pytest
 from test_app import BUILDS, PATIENCE, Program, bearer
 
+from localmason.server import accounts as accounts_module
 from localmason.server import admin, passwords
 from localmason.server.accounts import Role
 from localmason.server.store import Store
@@ -107,6 +109,24 @@ def test_one_of_each_is_not_said_in_the_plural(data_dir, capsys):
     assert code == 0 and "now owns 1 key and 0 builds." in err
 
 
+def test_the_server_can_write_while_the_password_is_hashed(data_dir, capsys, monkeypatch):
+    hash_password, wrote = accounts_module.hash_password, []
+
+    def hashing(password):
+        with closing(sqlite3.connect(data_dir / "localmason.db", timeout=0)) as server:
+            try:
+                server.execute("BEGIN IMMEDIATE")
+                wrote.append(True)
+            except sqlite3.OperationalError:
+                wrote.append(False)
+        return hash_password(password)
+
+    monkeypatch.setattr(accounts_module, "hash_password", hashing)
+    assert run(capsys, "user", "create", "anna", "--admin")[0] == 0
+    assert run(capsys, "user", "create", "bob")[0] == 0
+    assert wrote == [True, True]
+
+
 def test_a_new_user_with_projects(people, accounts, capsys):
     args = ("--project", "other", "example", "--project", "other")
     code, out, _ = run(capsys, "user", "create", "carol", *args)
@@ -130,7 +150,8 @@ def test_a_user_that_is_not_made(people, accounts, capsys, args, message):
 
 
 def test_the_first_account_is_not_a_user(data_dir, accounts, capsys):
-    assert "must be an admin" in refused(capsys, "user", "create", "bob")
+    err = refused(capsys, "user", "create", "bob")
+    assert "the first account must be an admin: add --admin" in err
     assert accounts.users() == []
 
 
@@ -164,6 +185,16 @@ def test_user_reset(people, accounts, capsys):
 def test_reset_of_a_disabled_user_says_what_else_it_takes(people, accounts, capsys):
     accounts.change_user("bob", disabled=True)
     code, _, err = run(capsys, "user", "reset", "BOB")
+    assert code == 0
+    assert "bob is disabled" in err and "localmason-admin user enable bob" in err
+
+
+@pytest.mark.parametrize(
+    "args", [["user", "role", "BOB", "admin"], ["key", "create", "laptop", "--user", "BOB"]]
+)
+def test_a_disabled_account_is_named_as_such(people, accounts, capsys, args):
+    accounts.change_user("bob", disabled=True)
+    code, _, err = run(capsys, *args)
     assert code == 0
     assert "bob is disabled" in err and "localmason-admin user enable bob" in err
 

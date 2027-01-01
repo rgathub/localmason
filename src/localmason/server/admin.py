@@ -43,17 +43,36 @@ def _password(password: str, name: str) -> None:
     )
 
 
+def _note_disabled(user: User) -> None:
+    """So that nobody takes an account for a way in which is none."""
+    if user.disabled:
+        print(
+            f"{user.name} is disabled: no sign-in and no key of this account works until you "
+            f"run: localmason-admin user enable {user.name}",
+            file=sys.stderr,
+        )
+
+
 def _user_create(args: argparse.Namespace, store: Store, config: Config) -> None:
     _check_projects(config, args.project)
     accounts = store.accounts
     role = Role.ADMIN if args.admin else Role.USER
-    # One transaction, so that nothing is added between counting and handing over.
-    with store.db.transaction():
-        first = not accounts.has_admin()
-        keys, builds = accounts.ownerless()
-        password = accounts.create_user(args.name, role, args.project)
+    counted = []  # keys and builds, if there is no admin yet
+
+    def count() -> None:
+        # In the transaction that hands them over, and after the slow hash, which is not in it.
+        if not accounts.has_admin():
+            counted.extend(accounts.ownerless())
+
+    try:
+        password = accounts.create_user(args.name, role, args.project, check=count)
+    except AccountError as error:
+        if counted and not args.admin:
+            raise AccountError(f"{error}: add --admin") from None
+        raise
     _password(password, args.name)
-    if first:
+    if counted:
+        keys, builds = counted
         print(
             f"{args.name} is the first admin, and now owns "
             f"{_count(keys, 'key')} and {_count(builds, 'build')}.",
@@ -81,12 +100,7 @@ def _user_reset(args: argparse.Namespace, store: Store, config: Config) -> None:
     password = store.accounts.reset_password(args.name)
     user = store.accounts.user(args.name)
     _password(password, user.name)
-    if user.disabled:
-        print(
-            f"{user.name} is disabled, and cannot sign in until you run: "
-            f"localmason-admin user enable {user.name}",
-            file=sys.stderr,
-        )
+    _note_disabled(user)
 
 
 def _user_enable(args: argparse.Namespace, store: Store, config: Config) -> None:
@@ -105,6 +119,7 @@ def _user_role(args: argparse.Namespace, store: Store, config: Config) -> None:
         print(f"{user.name} is now an admin, and may use all projects.")
     else:
         print(f"{user.name} is now a user, and {_may_use(user.projects)}.")
+    _note_disabled(user)
 
 
 def _user_projects(args: argparse.Namespace, store: Store, config: Config) -> None:
@@ -124,6 +139,8 @@ def _key_create(args: argparse.Namespace, store: Store, config: Config) -> None:
         raise AccountError("say whose key it is: --user NAME")
     print(store.accounts.create_key(args.name, args.user))
     print("Save this key now. It cannot be shown again.", file=sys.stderr)
+    if args.user is not None:
+        _note_disabled(store.accounts.user(args.user))
 
 
 def _key_list(args: argparse.Namespace, store: Store, config: Config) -> None:
@@ -195,7 +212,7 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
         nargs="+",
         action="extend",
         default=[],
-        help="a project that it may send builds to",
+        help="projects that it may send builds to; NAME has to come before this",
     )
     _command(actions, "list", _user_list, "list the accounts")
     reset = _command(actions, "reset", _user_reset, "print a new password for an account")
