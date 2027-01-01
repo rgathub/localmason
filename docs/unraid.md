@@ -51,7 +51,7 @@ tar -xf localmason.tar -C source
 
 ```text
 cd /mnt/cache/appdata/localmason/source
-docker build -t localmason:0.1.0 .
+docker build -t localmason:0.2.0 .
 ```
 
 Your projects need images too. This repository has one for Java and one for PanelGlide, and official images
@@ -103,9 +103,9 @@ yours is set:
 docker network inspect -f '{{index .Options "com.docker.network.bridge.enable_icc"}}' localmason
 ```
 
-`false` means that builds cannot reach each other, and there is nothing to do. An empty line or `true` means
-that they can. To change that, remove the network and make it again. This works only while no build runs. Stop
-the server first, so that no build starts meanwhile:
+`false` means that builds cannot reach each other on it. Then there is nothing to do, if your configuration
+says `network = "localmason"`. An empty line or `true` means that they can. To change that, remove the network
+and make it again. This works only while no build runs. Stop the server first, so that no build starts meanwhile:
 
 ```text
 docker stop localmason
@@ -118,9 +118,9 @@ If the second command says that the network is in use, a build still runs on it.
 the third command fails too. Run the fourth, wait until the build has finished, and try again. Builds that were
 queued wait, and run afterwards.
 
-If there is no network `localmason`, and your configuration says `network = "bridge"`, make one with the
-command at the top of this step, set `network = "localmason"` in the configuration, and run
-`docker restart localmason`.
+If your configuration says `network = "bridge"`, builds do not use the network `localmason`. Set
+`network = "localmason"` in the configuration and run `docker restart localmason`. If there is no such network
+yet, make it first with the command at the top of this step.
 
 ## 5. Write the configuration
 
@@ -174,7 +174,7 @@ docker run -d --init --name localmason --restart unless-stopped \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v /mnt/cache/appdata/localmason/data:/data \
   -v /mnt/cache/appdata/localmason/config:/config:ro \
-  localmason:0.1.0
+  localmason:0.2.0
 ```
 
 Leave out the `--env-file` line if you have no token.
@@ -273,14 +273,16 @@ docker exec localmason localmason-admin key give their-pc --user other-name --fr
   running builds finish. `user enable` lets it work again. Accounts are never deleted. The last enabled admin
   cannot be disabled or become a user.
 - `user reset` prints a new password and ends the account's sign-ins. Its keys go on working.
-- `user role their-name user` makes an admin a user again. They may then use only the projects on their list,
-  which may be none: set them with `user projects`.
+- `user role their-name user` makes an admin a user again, with only the projects on their list, which may be
+  none. At that moment, their queued builds of other projects are cancelled, and old ones are hidden from them.
+  So set the list first with `user projects`, which works while the account is still an admin.
 - `key revoke` stops a key from working. `--user` is needed only if several people have a key of that name.
 - `key give` passes a key to another account, with the builds that were sent with it. Allow the receiver the
   projects first: builds of a project that they may not use are hidden from them, and queued ones are
   cancelled. `--from` is needed only if several people have a key of that name.
 
-A name of an account or a key is up to 64 letters, digits, `.`, `_` and `-`. Capitals make no difference in
+A name of an account or a key is up to 64 letters, digits, `.`, `_` and `-`, and begins with a letter or a
+digit. Capitals make no difference in
 the name of an account. Each account can have up to 50 keys.
 
 ### Who can sign in
@@ -293,13 +295,13 @@ this machine looks to the server like the gateway of the server's own network, s
 refused too. This also refuses a sign-in from the Docker host itself: use another PC.
 
 With Docker Desktop and the like, every PC looks like that gateway. A sign-in is then refused with a message
-that names `sign_in_from_host`. To allow it, put `sign_in_from_host = true` in the configuration, above
-`[limits]`, and restart the server. The price is that builds can then try passwords, and that all PCs that
-look like the gateway share the waits after wrong passwords.
+that names `sign_in_from_host`. To allow it, set `sign_in_from_host = true` in the configuration. If the line
+is not there yet, add it above `[limits]`. Then restart the server. The price is that builds can then try
+passwords, and that all PCs that look like the gateway share the waits after wrong passwords.
 
 After 5 wrong passwords for one name from one address, the next tries from there have to wait, up to 1 minute
-each. Behind a proxy for HTTPS the server sees only the proxy's address, so PCs and builds look alike and
-share these waits.
+each. Behind a proxy for HTTPS the server sees only the proxy's address, so it cannot tell builds from PCs.
+It then cannot refuse builds, so they can try passwords, and they share these waits with your PCs.
 
 ## Change the configuration
 
@@ -370,6 +372,8 @@ The new version has accounts, and changes the database when it first starts. **A
 the changed database.** To return to the old version, follow [Go back](#go-back), which puts your copy from
 before the upgrade in place.
 
+Do these once the new version runs:
+
 - Your keys go on working, and nothing has to change on your PCs. Until there is an admin, they see all builds
   as before.
 - Make the first admin with the first command of [step 8](#8-create-the-first-admin-and-a-key), `user create`.
@@ -390,7 +394,14 @@ before the upgrade in place.
 
 This puts the whole of `data` and `config` aside as `after-0.2.0`, and a copy of `before-0.2.0` in their place.
 So no old database file ever gets beside a newer one, which could damage the database. Wait until no build
-runs, as the workspaces are moved away too:
+runs, as the workspaces are moved away too.
+
+**What changed since the copy is undone, also for accounts and keys:**
+
+- Accounts and keys that were made since then are gone.
+- Keys that were revoked since then work again, and so do accounts that were disabled.
+- Passwords, roles and allowed projects are as they were then.
+- Version 0.1.0 has no accounts. If you go back to it, every key sees and can do everything again.
 
 ```text
 cd /mnt/cache/appdata/localmason &&
@@ -418,11 +429,13 @@ is no container `localmason`, leave out the line that stops it. After `STOPPED`,
 
 After `DONE`, run the command of step 7 with the old version. Then:
 
+- Revoke again the keys that must not work, and disable again such accounts, before you tell anybody that the
+  server is back. `docker exec localmason localmason-admin key list` shows the keys.
 - Look at `localmason list` before you send anything again. Of the builds that were queued or running when the
   copy was made, those from GitHub may run by themselves, and uploaded files have to be sent again.
 - Do not use any build number that you noted since the copy. The server gives these numbers again, to other builds.
-- Builds, keys and changes of the configuration since the copy are only in `after-0.2.0`. Keep it until you need
-  nothing from it. It also has the package caches, so the next builds download their packages again.
+- Builds, accounts, keys and changes of the configuration since the copy are only in `after-0.2.0`. Keep it
+  until you need nothing from it. It also has the package caches, so the next builds download their packages again.
 
 ## Back up
 
@@ -439,7 +452,8 @@ Stop the server while you copy the database, so that its files fit together: `do
 
 To restore it, rename `before-0.2.0` and `after-0.2.0` if they are there. Put the backup's `data` and `config` into a
 new folder with exactly the name `before-0.2.0`, and follow [Go back](#go-back). Start the version that the backup
-was made with. Put `server.env` back separately.
+was made with. Put `server.env` back separately. What [Go back](#go-back) says about accounts and keys applies
+to a restored backup too.
 
 Leave out the rest of `data`. `workspaces` and `cache` can be very large and change all the time. `scratch`,
 `uploads` and `trash` are only for the moment, and `server.lock` is empty. If you use a backup tool for
@@ -483,7 +497,7 @@ docker ps -a --filter label=localmason.build
 
 The second command lists containers of builds that are still there. Names that end in an instance name belong
 to another server. Remove yours with `docker rm -f NAME`. Then remove the images with
-`docker image rm localmason:0.1.0`, and the same for those of your projects.
+`docker image rm localmason:0.2.0`, and the same for older versions and for those of your projects.
 
 If you made a network for builds, remove it with `docker network rm localmason`.
 

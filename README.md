@@ -24,7 +24,7 @@ localmason client  -- HTTP -->  localmason server  -- Docker -->  one container 
 - **Accounts.** Each person has their own keys. A user sends builds only to the projects that an admin allows,
   and sees only their own builds.
 
-Version 1 gives you the result and the log. It does not give you files that a build made, build Docker
+This version gives you the result and the log. It does not give you files that a build made, build Docker
 images, run Windows or GPU jobs, or have a web page.
 
 ## Quick start
@@ -73,8 +73,8 @@ localmason check HEAD --project example -- python -m pytest
 | `check` | Asks whether a command has passed on exactly the files of a commit, with the project's present settings |
 
 A key belongs to an account, and these commands know only the builds of that account, also `check`. The build
-of another user is like one that does not exist. Only keys from version 0.1.0 see all builds, until the first
-admin is made.
+of another user is like one that does not exist. Until the first admin is made, keys have
+no account and see all builds.
 
 Everything after the first `--` is the command, and it is passed on unchanged. No shell reads it on the
 server. For shell features, run a shell: `-- sh -c "make && make test"`.

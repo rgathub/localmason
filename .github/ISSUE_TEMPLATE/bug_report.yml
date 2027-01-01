@@ -19,7 +19,7 @@ body:
     attributes:
       label: Versions
       description: From `localmason --version`, and `docker exec localmason localmason-admin --version` on the server.
-      placeholder: e.g. both 0.1.0
+      placeholder: e.g. both 0.2.0
     validations:
       required: true
   - type: dropdown

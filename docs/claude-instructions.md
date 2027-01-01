@@ -44,8 +44,8 @@ localmason check HEAD --project example -- python -m pytest
   change code because of it. If the last line is `Build N ended in error`, read its reason, which may ask you
   to send the build again. If the connection was lost, use `localmason watch N`. If no build number was printed,
   see `localmason list` before you send it again. If it happens again, tell the user.
-- 121: timed out. 122: cancelled. 123: wrong usage, settings or key: read the message. If it says that you may
-  not use the project, tell the user: only an admin can allow it.
+- 121: timed out. 122: cancelled. 123: wrong usage, settings or key: read the message. If it says that there is no
+  such project or that you may not use it, check the name, then tell the user: an admin has to add or allow it.
 - 124, only from `status`: not finished yet, which is neither a pass nor a failure. Use `watch`.
 - 130 or 143: the client was stopped, and a build that was sent goes on. Use `localmason watch N`. If no build
   number was printed, see `localmason list` first.
