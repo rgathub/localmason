@@ -184,7 +184,8 @@ class Server:
         until(lambda: self.view(build_id).state in FINAL)
         name = f"build {build_id}"
         until(lambda: not any(t.name == name and t.is_alive() for t in self.engine._threads))
-        return self.view(build_id)
+        with self.engine._lock:  # which is held while a queued build is ended
+            return self.view(build_id)
 
     def result(self, build_id):
         view = self.finished(build_id)
