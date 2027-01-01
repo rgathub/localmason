@@ -205,7 +205,8 @@ export function build(main, session, id) {
 
   async function readLog(now) {
     // After a restart the server may fetch the source again, and begin the log anew.
-    const anew = now.log_size < stored;
+    // The size at the end is exact, and then shows it also if the stored one lagged behind.
+    const anew = now.log_size < stored || (isOver(now) && now.log_size < offset);
     stored = now.log_size;
     // At first, and if the tab was hidden while very much came.
     if (offset === null || anew || now.log_size - offset > KEPT) {

@@ -83,10 +83,19 @@ function end(sent) {
   }
 }
 
+let holding = Promise.resolve(); // settled once nothing is under way that holdSignIn() got
+
+// Let a sign-out in another tab wait here until this promise is settled, which is returned. For what
+// ends the sign-in by itself and then shows something that must not get lost.
+export function holdSignIn(work) {
+  holding = Promise.allSettled([holding, work]);
+  return work;
+}
+
 // Another tab has signed out, which is for all that share the sign-in.
 addEventListener("storage", ({ key, oldValue, newValue }) => {
   if (key === TOKEN && newValue === null) {
-    end(oldValue);
+    holding.then(() => end(oldValue));
   }
 });
 

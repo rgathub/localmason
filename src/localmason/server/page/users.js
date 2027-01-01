@@ -4,7 +4,7 @@
 // the page. So look at that after each answer, before anything shows. After the sign-in has ended,
 // call() sees to that.
 
-import { ApiError, call, explainEnd, session, SIGNED_OUT } from "./api.js";
+import { ApiError, call, explainEnd, holdSignIn, session, SIGNED_OUT } from "./api.js";
 import {
   ask,
   closeDialogOf,
@@ -371,7 +371,7 @@ function parts(user, projects, { heading, own, send, alone, find, refresh }) {
   // next request may lead to the sign-in form: so explain it before that, with maybe. late() is called
   // in place of done() if the view has gone.
   function sendAlone(method, address, body, maybe, done, late = () => {}) {
-    return alone(async (sendNow) => {
+    const work = alone(async (sendNow) => {
       let answer;
       try {
         answer = await sendNow(method, address, body);
@@ -391,6 +391,7 @@ function parts(user, projects, { heading, own, send, alone, find, refresh }) {
         late();
       }
     });
+    return holdSignIn(work);
   }
 
   function leave(body) {
@@ -587,7 +588,10 @@ function giveButton(key, done, { heading, owner, send, settled }) {
       }
       return;
     }
-    await settled();
+    for (let seen; seen !== settled(); ) { // more may have begun meanwhile
+      seen = settled();
+      await seen;
+    }
     if (!heading.isConnected) {
       return;
     }

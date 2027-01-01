@@ -3,8 +3,9 @@
 import re
 
 import pytest
-from conftest import SESSION
+from conftest import SESSION, TOKEN
 from playwright.sync_api import expect
+from test_builds import QUEUE, look
 from test_engine import until
 from test_page_signin import NEW, ask, heading, sign_in
 
@@ -650,6 +651,63 @@ def test_give_does_not_hide_ones_own_new_password(site, signed_in, hold, watch, 
     one_time = one_time_password(page)
     expect(heading(page, "Sign in")).to_be_visible()
     choose_password(page, "admin", one_time, then="admin")
+
+
+@pytest.mark.parametrize("when", ["its next poll", "it is shown again", "before the answer"])
+def test_another_window_does_not_hide_ones_own_new_password(site, builds, page, watch, hold, when):
+    """It finds the sign-in gone, and removes it from what the two share."""
+    if when == "its next poll":
+        builds.start("admin")  # so that it asks often
+    page.goto(f"{site.url}/#/users/admin")
+    sign_in(page, "admin", remember=True)
+    expect(page.get_by_role("button", name="Reset the password")).to_be_visible()
+    other = page.context.new_page()
+    watch.follow(other)
+    other.goto(f"{site.url}/#/")
+    expect(other.get_by_text("Nothing waits.")).to_be_visible()
+    for path in (SESSION, QUEUE, f"{API}/builds"):
+        watch.expect(401, path)
+    held = hold(page, f"{API}/users/admin/reset") if when == "before the answer" else None
+    start_reset(page)
+    if held:
+        held.wait()
+    else:
+        expect(page.get_by_role("dialog").get_by_label(ONE_TIME, exact=True)).to_be_visible()
+    if when != "its next poll":
+        look(other)
+    expect(heading(other, "Sign in")).to_be_visible()
+    page.wait_for_function(f"localStorage.getItem('{TOKEN}') === null")
+    page.evaluate("new Promise(done => setTimeout(done, 100))")  # the event comes by itself
+    if held:
+        held.release()
+    expect(page.get_by_role("dialog").get_by_label(ONE_TIME, exact=True)).to_be_visible()
+    one_time = one_time_password(page)
+    expect(heading(page, "Sign in")).to_be_visible()
+    choose_password(page, "admin", one_time, then="admin")
+
+
+def test_give_waits_for_what_began_while_it_waited(site, signed_in, hold, watch):
+    site.store.accounts.create_key("same", "admin")
+    page = signed_in("admin", "#/users/admin")
+    button = page.get_by_role("button", name="Give same")
+    expect(button).to_be_visible()
+    users = hold(page, API + "/users", "GET")
+    button.click()
+    users.wait()
+    press(page, "Disable the account")
+    answer_and_keep_open(page, "Disable it")
+    watch.expect(422, f"{API}/users/admin")
+    refusal = hold(page, f"{API}/users/admin", "PATCH")
+    users.release()
+    refusal.wait()
+    press(page, "Reset the password")
+    refusal.release()
+    expect(page.locator("main [role=alert]").filter(has_text=LAST)).to_have_count(1)
+    answer_and_keep_open(page, "Reset it")
+    expect(page.get_by_role("dialog").get_by_label(ONE_TIME, exact=True)).to_be_visible()
+    watch.expect(401, SESSION)
+    one_time_password(page)
+    expect(heading(page, "Sign in")).to_be_visible()
 
 
 def test_leaving_while_ones_own_password_is_reset(signed_in, watch):

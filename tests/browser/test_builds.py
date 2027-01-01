@@ -613,6 +613,19 @@ def test_a_log_that_begins_anew(site, builds, signed_in):
     expect(log(page)).to_have_text("the new one\n")
 
 
+def test_a_log_that_began_anew_before_its_size_was_stored(site, builds, signed_in, monkeypatch):
+    with monkeypatch.context() as lagging:
+        lagging.setattr(site.engine, "_store_log_state", lambda run: None)
+        build_id = builds.start(output=[b"the old output\n" * 20])
+        page = signed_in("anna", f"#/builds/{build_id}")
+        expect(log(page)).to_contain_text("the old output")
+        site.engine._runs[build_id].log.rewind(0)
+        write(site, build_id, "the new one\n")
+    builds.end(build_id)
+    expect(fact(page, "State")).to_contain_text("passed")
+    expect(log(page)).to_have_text("the new one\n")
+
+
 def test_a_long_line_is_not_cut_inside_a_character(site, builds, signed_in):
     build_id = builds.start(output=[b"a"])
     page = signed_in("anna", f"#/builds/{build_id}")
