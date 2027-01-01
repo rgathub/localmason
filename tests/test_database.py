@@ -8,6 +8,7 @@ import old_database
 import pytest
 from test_store import at_once
 
+from localmason.server import database
 from localmason.server.database import Database, utc
 from localmason.server.store import Store
 
@@ -40,6 +41,7 @@ def old_builds(path):
     for row in rows:
         row.pop("user_id", None)
         row.pop("key_id", None)
+        row.pop("rank", None)
     return rows
 
 
@@ -57,7 +59,7 @@ def test_an_old_database_keeps_keys_and_builds(path):
         ]
         assert store.accounts.keys()[1].created_at == datetime(2026, 12, 1, 1, tzinfo=UTC)
     assert len(before) == 3 and old_builds(path) == before
-    assert contents(path)[0] == (1,)
+    assert contents(path)[0] == (2,)
 
 
 def test_the_upgrade_finds_the_key_of_each_old_build(path):
@@ -70,6 +72,27 @@ def test_the_upgrade_finds_the_key_of_each_old_build(path):
         [laptop] = [key.id for key in store.accounts.keys() if key.name == "laptop"]
         rows = store.db.rows("SELECT key_id FROM builds ORDER BY id")
         assert [row["key_id"] for row in rows] == [None, laptop, None]
+
+
+def test_an_older_database_gets_the_queue(path, monkeypatch):
+    """One of version 1, which has accounts and no order of the queue but that of arrival."""
+    old_database.make(path)
+    with monkeypatch.context() as patch:
+        patch.setattr(database, "_UPGRADES", database._UPGRADES[:1])
+        with closing(Database(path)) as db:
+            names = [row["name"] for row in db.rows("PRAGMA table_info(builds)")]
+            others = ", ".join(f'"{name}"' for name in names if name not in ("id", "request_id"))
+            for request_id in ("a", "b"):
+                db.execute(
+                    f"INSERT INTO builds (request_id, {others}) "
+                    f"SELECT ?, {others} FROM builds WHERE id = 3",
+                    (request_id,),
+                )
+    assert contents(path)[0] == (1,)
+    with closing(Store(path)) as store:
+        assert [(build.id, build.position) for build in store.queued()] == [(3, 1), (4, 2), (5, 3)]
+        assert store.paused() is None
+    assert contents(path)[0] == (2,)
 
 
 def tables(path):
@@ -85,7 +108,9 @@ def tables(path):
 def test_a_new_database_is_like_an_upgraded_one(path, tmp_path):
     old_database.make(tmp_path / "old.db")
     assert tables(path) == tables(tmp_path / "old.db")
-    assert {"builds", "builds_state", "keys", "keys_name", "sessions", "users"} <= set(tables(path))
+    assert {"builds", "builds_state", "keys", "keys_name", "pause", "sessions", "users"} <= set(
+        tables(path)
+    )
 
 
 def test_opening_twice_changes_nothing(path):
@@ -131,8 +156,8 @@ def test_an_upgrade_that_breaks_off_leaves_the_old_database(path, monkeypatch):
             failed = ran[-1]
         else:
             break
-    assert last > 5 and failed == "PRAGMA user_version = 1"
-    assert contents(path)[0] == (1,) and len(contents(path)[2]["keys"]) == 2
+    assert last > 5 and failed == "PRAGMA user_version = 2"
+    assert contents(path)[0] == (2,) and len(contents(path)[2]["keys"]) == 2
 
 
 def test_a_process_that_dies_in_the_upgrade_leaves_the_old_database(path):
@@ -158,7 +183,7 @@ def test_a_process_that_dies_in_the_upgrade_leaves_the_old_database(path):
 def test_a_newer_database_is_refused(path):
     old_database.make(path)
     with closing(sqlite3.connect(path)) as db:
-        db.execute("PRAGMA user_version = 2")
+        db.execute("PRAGMA user_version = 3")
     before = contents(path)
     with pytest.raises(sqlite3.DatabaseError, match="newer version of LocalMason"):
         Database(path)

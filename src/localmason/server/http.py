@@ -8,19 +8,22 @@ it runs those, and because it has to cover WebSockets and unknown paths as well.
 import asyncio
 import logging
 import math
+import re
 import threading
 import time
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
+from typing import Annotated
 
+from fastapi import Path as InPath
 from starlette.exceptions import HTTPException
-from starlette.requests import ClientDisconnect
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from localmason.server import access
-from localmason.server.accounts import Caller
+from localmason.server.accounts import Accounts, Caller
 from localmason.server.config import MIB
 from localmason.server.engine import INTERNAL_ERROR, Engine
 from localmason.server.store import Store
@@ -33,6 +36,10 @@ BODY_WITHOUT_KEY = 64 * 1024  # bytes, which is plenty for a name and a password
 PATH_LIMIT = 200  # characters of a path in the log
 CLOSING_CHECK = 0.5  # seconds between looks at whether the server stops
 STOPPING = "the server is stopping"
+# What the page asks for every few seconds.
+_REGULAR = re.compile(rf"{API}/queue|{BUILDS}(/[0-9]+(/logs)?)?")
+
+BuildId = Annotated[int, InPath(ge=0, le=2**63 - 1)]
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +140,38 @@ def nobody() -> HTTPException:
         "a valid key is needed, in the header 'Authorization: Bearer <key>'",
         {"WWW-Authenticate": "Bearer"},
     )
+
+
+def no_build(build_id: int) -> HTTPException:
+    """The same for a build that the caller may not see as for one that does not exist."""
+    return HTTPException(404, f"there is no build {build_id}")
+
+
+class Rights:
+    """Looks again whether a caller may still do what Gate has let pass.
+
+    A change is made in another thread call than the checks before it, and the caller may lose the
+    right to it in between. So as_now() is called once more in the transaction of the change.
+    """
+
+    def __init__(self, accounts: Accounts, threads: Threads):
+        self._accounts = accounts
+        self._threads = threads
+
+    def as_now(self, request: Request) -> Caller:
+        """The caller, unless it has lost the right to this request since it was begun."""
+        caller = self._accounts.again(request.state.caller)
+        if caller is None:
+            raise nobody()
+        if why := access.refusal(access.rule(request.method, request.scope["path"]), caller):
+            raise HTTPException(403, why)
+        return caller
+
+    async def check_again(self, request: Request) -> None:
+        """For a router's dependencies: Gate has checked the caller, but before the body came,
+        which can take any time."""
+        if hasattr(request.state, "caller"):  # not for who signs in
+            request.state.caller = await self._threads.run(self.as_now, request)
 
 
 def _key(scope: Scope) -> str | None:
@@ -318,7 +357,7 @@ class Gate:
                 await error_response(500, INTERNAL_ERROR)(scope, body.receive, reply)
         finally:
             seconds = time.monotonic() - began
-            level = logging.DEBUG if scope["path"] == HEALTH and status == 200 else logging.INFO
+            level = logging.DEBUG if _is_regular(scope, status) else logging.INFO
             logger.log(level, "%s %s, %.2f s", _name(scope), status or "cut off", seconds)
 
     async def _websocket(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -362,6 +401,17 @@ class Gate:
 def _is_known(scope: Scope) -> bool:
     """Whether the request came with a valid key or sign-in."""
     return "caller" in scope.get("state", {})
+
+
+def _is_regular(scope: Scope, status: int | None) -> bool:
+    """Whether a request is one of very many, and went well, so that its line can be left out."""
+    if status != 200:
+        return False
+    if scope["path"] == HEALTH:
+        return True
+    caller = scope.get("state", {}).get("caller")
+    asks_as_page = scope["method"] == "GET" and caller is not None and caller.signed_in
+    return asks_as_page and _REGULAR.fullmatch(scope["path"]) is not None
 
 
 def is_form(scope: Scope) -> bool:

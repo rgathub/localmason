@@ -111,6 +111,13 @@ _UPGRADES = (
         "UPDATE builds SET key_id = (SELECT keys.id FROM keys "
         "WHERE keys.name = builds.client AND keys.created_at <= builds.created_at)",
     ),
+    (
+        # Builds start by rank and then by ID. Only one that is moved gets a rank, below all others.
+        "ALTER TABLE builds ADD COLUMN rank INTEGER NOT NULL DEFAULT 0",
+        # A row means that the queue is paused, by whom and since when.
+        "CREATE TABLE pause "
+        "(id INTEGER PRIMARY KEY CHECK (id = 1), user TEXT NOT NULL, since TEXT NOT NULL)",
+    ),
 )
 
 

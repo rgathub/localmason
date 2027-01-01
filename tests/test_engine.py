@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import random
 import threading
@@ -20,7 +21,7 @@ from localmason.server import engine as engine_module
 from localmason.server import passwords, workspace
 from localmason.server.accounts import Role
 from localmason.server.config import GIB, MIB
-from localmason.server.engine import ConflictError, Engine, RequestError, Timing
+from localmason.server.engine import ConflictError, Engine, RequestError, Timing, Usage
 from localmason.server.runner import BuildNetwork, RunnerError
 from localmason.server.store import Store
 from localmason.source import Entry
@@ -405,6 +406,149 @@ def test_the_scheduler_survives_trouble(server, monkeypatch, caplog):
     build_id = server.submit()
     assert server.finished(build_id).state == State.PASSED
     assert "disk trouble" in caplog.text
+
+
+# Moving builds to the front, and pausing
+
+
+PAUSED = "the queue is paused"
+
+
+def allow():
+    pass
+
+
+class Refused(Exception):
+    pass
+
+
+def refuse():
+    raise Refused
+
+
+def test_the_moved_build_starts_next(idle, caplog):
+    caplog.set_level(logging.INFO)
+    idle.limits(max_running=1)
+    idle.start()
+    idle.runner.script(1, 1, block=True)
+    for _ in range(3):
+        idle.submit()
+    idle.until_started(1)
+    assert idle.engine.move_first(3, allow).position == 1
+    idle.until_waiting(3)
+    idle.until_waiting(2, "waiting for 2 builds ahead or free CPU and memory")
+    idle.runner.release(1, 1)
+    for build_id in (2, 3):
+        assert idle.finished(build_id).state == State.PASSED
+    assert [s.build_id for s in idle.runner.started] == [1, 3, 2]
+    starts = [message for message in caplog.messages if message.endswith("starts")]
+    assert starts == [f"build {n} of laptop starts" for n in (1, 3, 2)]  # the key, without a user
+
+
+def test_only_a_queued_build_can_be_moved(server):
+    server.runner.script(1, 1, block=True)
+    server.submit()
+    server.until_started(1)
+    with pytest.raises(ConflictError, match="build 1 is not queued any more: running"):
+        server.engine.move_first(1, allow)
+    with pytest.raises(KeyError):
+        server.engine.move_first(9, allow)
+    server.runner.release(1, 1)
+    server.finished(1)
+    with pytest.raises(ConflictError, match="passed"):
+        server.engine.move_first(1, allow)
+
+
+def test_a_paused_queue_starts_nothing(idle):
+    idle.limits(max_running=1)
+    idle.start()
+    idle.runner.script(1, 1, block=True)
+    idle.submit()
+    idle.submit()
+    idle.until_started(1)
+    assert idle.engine.pause("anna", allow) is True
+    assert idle.engine.pause("eve", allow) is False
+    idle.until_waiting(2, PAUSED)
+    idle.runner.release(1, 1)
+    assert idle.finished(1).state == State.PASSED
+    idle.submit()
+    idle.until_waiting(3, PAUSED)
+    idle.until_waiting(2, PAUSED)
+    assert idle.started(2) == idle.started(3) == []
+    assert idle.engine.resume(allow) is True
+    assert idle.engine.resume(allow) is False
+    for build_id in (2, 3):
+        assert idle.finished(build_id).state == State.PASSED
+    assert [s.build_id for s in idle.runner.started] == [1, 2, 3]
+
+
+def test_a_pause_survives_a_restart(server):
+    server.engine.pause("anna", allow)
+    server.submit()
+    server.restart()
+    server.until_waiting(1, PAUSED)
+    server.submit()
+    server.until_waiting(2, PAUSED)
+    assert server.runner.started == [] and server.store.paused().user == "anna"
+    server.engine.resume(allow)
+    assert server.finished(2).state == State.PASSED
+
+
+def test_the_pause_comes_before_other_reasons_to_wait(idle):
+    idle.free = 0
+    idle.runner.failing.add("labelled")
+    idle.start()
+    idle.submit()
+    idle.until_waiting(1, LOW_DISK)
+    idle.engine.pause("anna", allow)
+    idle.until_waiting(1, PAUSED)
+    idle.free = 100 * GIB
+    idle.engine.resume(allow)
+    idle.until_waiting(1, NO_DOCKER)
+    idle.engine.pause("anna", allow)
+    idle.until_waiting(1, PAUSED)
+    idle.runner.failing.clear()
+
+
+def test_a_paused_queue_still_drops_builds(idle, people):
+    idle.engine.pause("anna", allow)
+    view, _ = idle.engine.submit(files_request(), people["bob"], idle.zip())
+    idle.until_waiting(view.id, PAUSED)
+    idle.store.accounts.change_user("bob", disabled=True)
+    state, _, reason = idle.result(view.id)
+    assert (state, reason) == (State.CANCELLED, "the account bob is disabled")
+
+
+def test_a_refused_change_of_the_queue_changes_nothing(server):
+    server.engine.pause("anna", allow)
+    server.submit()
+    server.submit()
+    with pytest.raises(Refused):
+        server.engine.move_first(2, refuse)
+    with pytest.raises(Refused):
+        server.engine.move_first(9, refuse)  # nor is it told that there is none
+    with pytest.raises(Refused):
+        server.engine.resume(refuse)
+    assert [view.id for view in server.store.queued()] == [1, 2]
+    assert server.store.paused().user == "anna"
+    server.engine.resume(allow)
+    with pytest.raises(Refused):
+        server.engine.pause("anna", refuse)
+    assert server.store.paused() is None
+
+
+def test_what_the_running_builds_use(server):
+    config, project = server.config, server.config.projects["example"]
+    server.runner.script(1, 1, block=True)
+    server.submit()
+    server.until_started(1)
+    used = Usage(project.cpus, config.build_cpus, project.memory, config.build_memory, 100 * GIB)
+    assert server.engine.usage() == used
+    server.free = OSError("stale file handle")
+    assert server.engine.usage() == replace(used, free_disk=None)
+    server.runner.release(1, 1)
+    server.finished(1)
+    assert server.engine.usage() == replace(used, cpus=0, memory=0, free_disk=None)
 
 
 # Submitting

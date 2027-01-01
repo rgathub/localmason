@@ -13,6 +13,7 @@ says what is new for you.
   its owner's builds. Keys from a server without accounts go on working, and the first admin gets them.
 - A new server starts with the admin `admin` and the password `localmason`, which has to be changed at the first
   sign-in. Until then the server warns in its log.
+- Signed-in admins can pause the queue, also over a restart, and move a waiting build to its front, over the API.
 - The guide makes the network of builds so that builds cannot reach each other, and the server warns if they can.
 - A command-line client, `localmason`, also installed as `lmason`: `run`, `status`, `watch`, `logs`, `cancel`,
   `list` and `check`, which tells whether exactly the files of a commit have passed.

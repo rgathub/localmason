@@ -16,11 +16,10 @@ from fastapi import Path as InPath
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException
 
-from localmason.server import access
 from localmason.server.accounts import AccountError, Accounts, Caller, Role, User
 from localmason.server.config import Config
 from localmason.server.engine import Engine
-from localmason.server.http import API, Threads, nobody, unavailable
+from localmason.server.http import API, Rights, Threads, unavailable
 from localmason.server.passwords import MOST, check_rules
 from localmason.server.signin import Patience, own_gateways, refused_from, same_address
 from localmason.server.store import Store
@@ -181,24 +180,11 @@ def account_routes(config: Config, store: Store, engine: Engine, threads: Thread
     accounts = store.accounts
     passwords = Passwords(Patience())
 
-    def as_now(request: Request) -> Caller:
-        """The caller, unless it has lost the right to this request since it was begun."""
-        caller = accounts.again(request.state.caller)
-        if caller is None:
-            raise nobody()
-        if why := access.refusal(access.rule(request.method, request.scope["path"]), caller):
-            raise HTTPException(403, why)
-        return caller
-
-    async def check_again(request: Request) -> None:
-        """Gate has checked the caller, but before the body came, which can take any time."""
-        if hasattr(request.state, "caller"):  # not for who signs in
-            request.state.caller = await threads.run(as_now, request)
-
-    # A change is made in another thread call, before which the caller may lose the right to it.
-    # So as_now() is called again in the transaction of the change. Only signing out and a new
-    # password do without: they look at the sign-in itself.
-    routes = APIRouter(prefix=API, dependencies=[Depends(check_again)])
+    rights = Rights(accounts, threads)
+    # Called again in the transaction of each change. Only signing out and a new password do
+    # without: they look at the sign-in itself.
+    as_now = rights.as_now
+    routes = APIRouter(prefix=API, dependencies=[Depends(rights.check_again)])
 
     def session_of(caller: Caller) -> Session:
         return Session(

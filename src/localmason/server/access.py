@@ -43,6 +43,11 @@ RULES: dict[tuple[str, str], Who] = {
     ("POST", "/api/v1/users/{name}/reset"): Who.ADMIN,
     ("GET", "/api/v1/users/{name}/keys"): Who.ADMIN,
     ("DELETE", "/api/v1/users/{name}/keys/{key_id}"): Who.ADMIN,
+    ("GET", "/api/v1/queue"): Who.KNOWN,
+    ("POST", "/api/v1/queue/pause"): Who.ADMIN,
+    ("POST", "/api/v1/queue/resume"): Who.ADMIN,
+    ("POST", "/api/v1/builds/{build_id}/first"): Who.ADMIN,
+    ("GET", "/api/v1/projects"): Who.KNOWN,
 }
 # Compiled by Starlette, so that a path fits here exactly if it fits the route.
 _PATTERNS = [(method, compile_path(path)[0], who) for (method, path), who in RULES.items()]

@@ -38,7 +38,7 @@ covers use, and [CONTRIBUTING.md](CONTRIBUTING.md) the development workflow.
 2. The server checks the key or sign-in, the rights and the limits (`server/http.py`), unpacks the files safely, and
    works out their tree ID itself (`source.py`, `server/uploads.py`), or fetches the commit (`server/github.py`).
 3. The build waits in the queue. Builds start strictly in the order received, once their processors, memory and
-   disk space are free.
+   disk space are free. Only an admin can move one to the front, or pause the queue, which then starts nothing.
 4. Each setup command, then the command, runs in a container of its own on the same workspace. They run as user
    64000 without capabilities, with a read-only system. Only `/work` and `/cache` are mounted.
 5. A second thread watches the build's time and disk use, and stops it when it goes over.
@@ -66,6 +66,8 @@ In `server/`:
   the limits and the form of errors, for every request. **`access.py`**: the table of who may do what.
 - **`account_api.py`**: the routes `/session`, `/keys` and `/users`: signing in, and managing keys and accounts.
   **`signin.py`**: waiting after wrong passwords, and where a sign-in may come from.
+- **`queue_api.py`**: the routes `/queue`, `/projects` and `/builds/{id}/first`: what the queue looks like, pausing it
+  and moving a build to its front.
 - **`engine.py`**: the queue and the builds: scheduling, running, cancelling, recovery and cleaning up.
 - **`runner.py`**: the only code that talks to Docker.
 - **`database.py`**: the SQLite database, its tables and their upgrade. **`store.py`**: builds in it.

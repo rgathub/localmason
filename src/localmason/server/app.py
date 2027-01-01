@@ -20,7 +20,6 @@ from typing import Annotated
 
 import uvicorn
 from fastapi import FastAPI, Query, Request, Response, WebSocket
-from fastapi import Path as InPath
 from fastapi.exceptions import RequestValidationError, WebSocketRequestValidationError
 from starlette.exceptions import HTTPException
 from starlette.websockets import WebSocketDisconnect, WebSocketState
@@ -50,12 +49,15 @@ from localmason.server.http import (
     API,
     BUILDS,
     HEALTH,
+    BuildId,
     Gate,
     Limits,
     Threads,
     error_response,
     explain,
+    no_build,
 )
+from localmason.server.queue_api import queue_routes
 from localmason.server.runner import DockerRunner
 from localmason.server.store import Store, unknown_project
 from localmason.server.uploads import FRAMING, Submissions
@@ -67,7 +69,6 @@ CLOSE_PATIENCE = 3  # seconds for a WebSocket's last message to go out before it
 FINISH_CLOSE_PATIENCE = 60  # the same after the whole log, which a slow client is still reading
 FINISH_PATIENCE = 4  # seconds for open requests to finish when the server stops
 
-BuildId = Annotated[int, InPath(ge=0, le=2**63 - 1)]
 Offset = Annotated[int, Query(ge=0, le=2**63 - 1)]
 ObjectId = Annotated[str | None, Query(pattern=r"^[0-9a-f]{40}$")]
 
@@ -319,7 +320,7 @@ def create_app(
 
     def found[T](value: T | None, build_id: int) -> T:
         if value is None:
-            raise HTTPException(404, f"there is no build {build_id}")
+            raise no_build(build_id)
         return value
 
     @app.exception_handler(HTTPException)  # Starlette's own, so for unknown paths as well
@@ -366,8 +367,12 @@ def create_app(
         project: str | None = None,
         state: State | None = None,
         limit: Annotated[int, Query(ge=1, le=200)] = 50,
+        finished: bool = False,
+        user: str | None = None,
     ) -> list[BuildView]:
-        return await threads.run(store.list, request.state.caller, project, state, limit)
+        return await threads.run(
+            store.list, request.state.caller, project, state, limit, finished, user
+        )
 
     @app.get(BUILDS + "/{build_id}")
     async def get_build(request: Request, build_id: BuildId) -> BuildDetail:
@@ -420,6 +425,7 @@ def create_app(
         return view
 
     app.include_router(account_routes(config, store, engine, threads))
+    app.include_router(queue_routes(config, store, engine, threads))
     return app
 
 

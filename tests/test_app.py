@@ -836,7 +836,7 @@ def test_the_list_has_50_builds_unless_asked_for_more(server, monkeypatch):
     asked = []
     monkeypatch.setattr(server.store, "list", lambda *args: asked.append(args) or [])
     ask(server, "GET", BUILDS)
-    assert asked == [(server.caller, None, None, 50)]
+    assert asked == [(server.caller, None, None, 50, False, None)]
 
 
 @pytest.mark.parametrize(

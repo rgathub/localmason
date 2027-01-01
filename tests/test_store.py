@@ -180,6 +180,44 @@ def test_queue_positions(store):
     assert [(b.id, b.position) for b in store.list(caller_of(store), limit=1)] == [(ids[2], 2)]
 
 
+def order(store):
+    return [(build.id, build.position) for build in store.queued()]
+
+
+def test_a_build_moved_to_the_front(store):
+    for _ in range(3):
+        add(store)
+    assert store.move_first(3) is True
+    assert order(store) == [(3, 1), (1, 2), (2, 3)]
+    assert store.move_first(2) is True
+    assert order(store) == [(2, 1), (3, 2), (1, 3)]
+    assert [store.get(i).position for i in (1, 2, 3)] == [3, 1, 2]
+    add(store)  # which goes to the end
+    store.finish(2, State.CANCELLED)
+    store.update(3, state=State.RUNNING)
+    assert order(store) == [(1, 1), (4, 2)]
+    for build_id in (2, 3, 99):
+        assert store.move_first(build_id) is False
+    assert order(store) == [(1, 1), (4, 2)]
+
+
+def test_pausing_twice_keeps_the_first(store, path):
+    assert store.paused() is None
+    before = datetime.now(UTC)
+    store.pause("anna")
+    first = store.paused()
+    assert first.user == "anna" and before <= first.since <= datetime.now(UTC)
+    store.pause("eve")
+    assert store.paused() == first
+    with closing(Store(path)) as other:
+        assert other.paused() == first
+    for _ in range(2):
+        store.resume()
+        assert store.paused() is None
+    store.pause("eve")
+    assert store.paused().user == "eve"
+
+
 def test_active(store):
     ids = [add(store).id for _ in range(4)]
     store.update(ids[2], state=State.RUNNING)
@@ -196,6 +234,17 @@ def test_list_is_newest_first_and_filtered(store):
     assert listed(store, state=State.QUEUED) == [ids[2], ids[1]]
     assert listed(store, project="a", state=State.FAILED) == [ids[0]]
     assert listed(store, limit=2) == [ids[2], ids[1]]
+
+
+def test_finished_builds_only(store):
+    ids = [add(store).id for _ in range(5)]
+    store.finish(ids[0], State.PASSED)
+    store.finish(ids[1], State.ERROR)
+    store.update(ids[2], state=State.RUNNING)
+    store.update(ids[3], state=State.PREPARING)
+    assert listed(store, finished=True) == [ids[1], ids[0]]
+    assert listed(store, finished=True, state=State.PASSED) == [ids[0]]
+    assert listed(store, finished=True, state=State.QUEUED) == []
 
 
 def test_list_shows_twenty_by_default(store):
@@ -454,6 +503,36 @@ def test_who_sees_a_build(store, people):
         found = [store.visible(build_id, caller) for build_id in builds.values()]
         assert sorted((view.id for view in found if view), reverse=True) == seen[name]
         assert store.visible(99, caller) is None
+
+
+def test_the_list_of_one_user(store, people):
+    """The name only narrows what the caller sees anyway."""
+    builds = {name: submit(store, people[name], request())[0].id for name in people}
+    assert listed(store, people["page"], user="bob") == [builds["bob"]]
+    assert listed(store, people["page"], user="BOB") == [builds["bob"]]
+    assert listed(store, people["page"], user="nobody") == []
+    assert listed(store, people["bob"], user="bob") == [builds["bob"]]
+    assert listed(store, people["bob"], user="carl") == []
+    assert listed(store, people["anna"], user="bob") == []  # a key, though an admin's
+
+
+def test_the_queue_that_a_caller_sees(store, people):
+    carls, bobs, running, started, annas = (
+        add(store, user=name).id for name in ("carl", "bob", "bob", "carl", "anna")
+    )
+    add(store, user="bob")
+    store.finish(6, State.PASSED)
+    store.update(running, state=State.RUNNING)
+    store.update(started, state=State.PREPARING)
+    store.move_first(annas)
+
+    def seen(name):
+        running, queued = store.queue(people[name])
+        return [build.id for build in running], [(build.id, build.position) for build in queued]
+
+    assert seen("page") == ([running, started], [(annas, 1), (carls, 2), (bobs, 3)])
+    assert seen("bob") == ([running], [(bobs, 3)])
+    assert seen("anna") == ([], [(annas, 1)])
 
 
 def test_the_builds_of_a_project_that_is_taken_away_are_hidden(store, people):
