@@ -231,10 +231,10 @@ def test_reset_a_password(site, signed_in, new_page, watch):
     expect(heading(theirs, "Builds")).to_be_visible()
 
     press(page, "Reset the password")
+    watch.expect(401, SESSION)  # from now on, as the list of builds asks by itself
     answer_and_keep_open(page, "Reset it")
     password = one_time_password(page)
     expect(page.locator("main p").filter(has_text="made on")).to_contain_text("one-time password")
-    watch.expect(401, SESSION)
     ask(theirs)
     expect(theirs.get_by_text("You were signed out.")).to_be_visible()
     choose_password(theirs, "anna", password)

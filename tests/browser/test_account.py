@@ -24,13 +24,13 @@ def change(page, old, new, again=None):
 def test_change_the_password(site, signed_in, new_page, watch):
     page, other = signed_in("anna", "#/account"), signed_in("anna")
     expect(heading(other, "Builds")).to_be_visible()
+    watch.expect(401, SESSION)  # from the change on, as the list of builds asks by itself
     change(page, PASSWORDS["anna"], NEW)
     expect(page.get_by_role("status")).to_contain_text(CHANGED)
     expect(page.get_by_label("Old password")).to_have_value("")
     page.reload()
     account_is_shown(page)
 
-    watch.expect(401, SESSION)
     ask(other)
     expect(other.get_by_text("You were signed out.")).to_be_visible()
     sign_in(other, "anna", PASSWORDS["anna"])
