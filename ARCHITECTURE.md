@@ -66,7 +66,9 @@ In `server/`:
   of errors, for every request.
 - **`engine.py`**: the queue and the builds: scheduling, running, cancelling, recovery and cleaning up.
 - **`runner.py`**: the only code that talks to Docker.
-- **`store.py`**: builds and keys in SQLite. **`logs.py`**: one file for each build.
+- **`database.py`**: the SQLite database, its tables and their upgrade. **`store.py`**: builds in it.
+  **`accounts.py`**: users, keys and sign-ins in it. **`passwords.py`**: hashing passwords.
+- **`logs.py`**: one file for each build.
 - **`uploads.py`**, **`github.py`**: where files come from. **`workspace.py`**: the folders that builds use.
 - **`config.py`**: the configuration. **`admin.py`**: `localmason-admin`, which manages keys.
 

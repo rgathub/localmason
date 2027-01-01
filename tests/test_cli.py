@@ -918,7 +918,7 @@ def test_a_key_that_is_revoked_meanwhile(client, server):
     def revoke():
         until_running(server)
         time.sleep(0.2)
-        server.store.revoke_key("laptop")
+        server.revoke("laptop")
 
     threading.Thread(target=revoke).start()
     began = time.monotonic()

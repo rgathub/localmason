@@ -41,6 +41,7 @@ from localmason.protocol import (
 )
 from localmason.server.admin import DEFAULT_CONFIG
 from localmason.server.config import Config, ConfigError, check_own_limits, load_config
+from localmason.server.database import DATABASE_NAME
 from localmason.server.engine import ConflictError, Engine, RequestError
 from localmason.server.github import GitHub
 from localmason.server.http import (
@@ -54,7 +55,7 @@ from localmason.server.http import (
     explain,
 )
 from localmason.server.runner import DockerRunner
-from localmason.server.store import DATABASE_NAME, Store
+from localmason.server.store import Store
 from localmason.server.uploads import FRAMING, Submissions
 
 CONNECTIONS = 500  # at once, so that they cannot use up the server's memory and open files
@@ -170,7 +171,7 @@ class Follower:
         self._build_id = build_id
         self._offset = offset
         self._reader = reader
-        self._store = store
+        self._accounts = store.accounts
         self._engine = engine
         self._threads = threads
         self._limits = limits
@@ -236,11 +237,11 @@ class Follower:
 
     async def _until_refused(self) -> int:
         """Until the server stops or the key is revoked."""
-        key = self._websocket.state.key
+        caller = self._websocket.state.caller
         next_check = 0.0
         while not self._engine.closing:
             if time.monotonic() >= next_check:
-                if await self._threads.run(self._store.key_name, key) is None:
+                if await self._threads.run(self._accounts.again, caller) is None:
                     return CLOSE_BAD_KEY
                 next_check = time.monotonic() + self._limits.key_check
             await asyncio.sleep(self._limits.poll)
@@ -514,10 +515,10 @@ def only_server(data_dir: Path) -> Iterator[None]:
 
 
 class _Formatter(logging.Formatter):
-    """Takes out keys, should one get into a message in spite of all."""
+    """Takes out keys and sign-ins, should one get into a message in spite of all."""
 
     def format(self, record: logging.LogRecord) -> str:
-        return re.sub(r"lm_[\w-]{20,}", "lm_...", super().format(record))
+        return re.sub(r"(lms?_)[\w-]{20,}", r"\1...", super().format(record))
 
 
 def _set_up_logging() -> None:

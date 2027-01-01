@@ -49,6 +49,7 @@ UPLOAD_LIMIT = 200_000
 HEALTH = "/api/v1/health"
 BUILDS = "/api/v1/builds"
 WRONG = "lm_" + "x" * 43
+SIGN_IN = "lms_" + "x" * 43
 
 
 @pytest.fixture
@@ -61,7 +62,7 @@ def server(tmp_path, monkeypatch):
     server = Server(data)
     server.limits(upload_limit=UPLOAD_LIMIT)
     server.start()
-    server.key = server.store.create_key("laptop")
+    server.key = server.store.accounts.create_key("laptop")
     yield server
     server.close()
     for build_id in server.runner.labelled():  # ends the threads that were given up
@@ -261,8 +262,8 @@ ROUTES = [
 
 def test_nothing_but_health_answers_without_a_key(server, web):
     server.submit()
-    revoked = server.store.create_key("old")
-    server.store.revoke_key("old")
+    revoked = server.store.accounts.create_key("old")
+    server.revoke("old")
     refused = [
         {},
         {"Authorization": ""},
@@ -311,7 +312,7 @@ def test_a_key_in_the_address_is_refused(server, web, name):
 
 def test_a_revoked_key_stops_working(server, web):
     assert web.http.get(BUILDS).status_code == 200
-    server.store.revoke_key("laptop")
+    server.revoke("laptop")
     assert web.http.get(BUILDS).status_code == 401
 
 
@@ -344,10 +345,10 @@ def test_an_upload_is_refused_before_it_is_read(server, web):
 def test_revoking_a_key_ends_its_websockets_only(server, web):
     server.runner.script(1, 1, block=True)
     server.submit()
-    other = server.store.create_key("desktop")
+    other = server.store.accounts.create_key("desktop")
     with web.follow(1) as mine, web.follow(1, key=other) as theirs:
         mine.recv(PATIENCE)
-        server.store.revoke_key("laptop")
+        server.revoke("laptop")
         with pytest.raises(ConnectionClosed) as end:
             while True:
                 mine.recv(PATIENCE)
@@ -958,7 +959,7 @@ def test_an_unexpected_error_is_logged_and_not_shown(server, monkeypatch, caplog
     assert "secret" not in error_of(ask(server, "GET", BUILDS), 500)
     assert "trouble in /mnt/secret" in caplog.text
     caplog.clear()
-    monkeypatch.setattr(server.store, "key_name", fail)
+    monkeypatch.setattr(server.store.accounts, "identify", fail)
     assert "secret" not in error_of(ask(server, "GET", BUILDS), 500)
     assert "trouble in /mnt/secret" in caplog.text
 
@@ -1187,7 +1188,7 @@ def slow_reader(server, web, monkeypatch):
 
 
 def test_a_slow_reader_is_not_read_ahead_for(server, web, slow_reader):
-    other = server.store.create_key("desktop")
+    other = server.store.accounts.create_key("desktop")
     with web.follow(1, key=other, max_size=None) as events:  # which is not held up
         found = messages(events)
     assert sum(len(m["chunk"]["text"]) for m in found[1:]) == server.size
@@ -1197,7 +1198,7 @@ def test_a_slow_reader_is_not_read_ahead_for(server, web, slow_reader):
 
 def test_a_revoked_key_ends_a_slow_reader(server, web, slow_reader):
     follower = until(lambda: [t for t in web.web.server_state.tasks])
-    server.store.revoke_key("laptop")
+    server.revoke("laptop")
     until(lambda: all(task.done() for task in follower))
 
 
@@ -1257,7 +1258,7 @@ def test_waiting_for_a_slow_client_at_the_end_can_be_cut_short(server, at_its_en
     web = at_its_end
     assert not web.follower.done()
     if why == "revoked":
-        server.store.revoke_key("laptop")
+        server.revoke("laptop")
     elif why == "gone":
         web.client.close()
     else:
@@ -1272,16 +1273,16 @@ def test_a_revoked_client_that_is_slow_gets_the_reason(server, web, monkeypatch)
     server.until_started(1)
     monkeypatch.setattr(app_module, "CLOSE_PATIENCE", PATIENCE)
     (server.data / "logs" / "1.log").write_bytes(b"x" * 8 * MIB)
-    key_name, found = server.store.key_name, []
+    again, found = server.store.accounts.again, []
 
-    def noted(key):
-        found.append(key_name(key))
+    def noted(caller):
+        found.append(again(caller))
         return found[-1]
 
-    monkeypatch.setattr(server.store, "key_name", noted)
+    monkeypatch.setattr(server.store.accounts, "again", noted)
     with web.follow_unread(1, 65536) as sock:
-        until(lambda: len(found) > 1)  # once before the connection is accepted, and once after
-        server.store.revoke_key("laptop")
+        until(lambda: found)  # the connection is accepted
+        server.revoke("laptop")
         until(lambda: found[-1] is None)
         assert last_bytes(sock) == closing_frame(CLOSE_BAD_KEY)
 
@@ -1483,7 +1484,7 @@ def program(tmp_path):
 
 def new_key(data):
     with closing(Store(data / "localmason.db")) as store:
-        return store.create_key("laptop")
+        return store.accounts.create_key("laptop")
 
 
 @pytest.mark.parametrize("hang", [False, True])
@@ -1496,6 +1497,7 @@ def test_the_program_serves_until_it_is_told_to_stop(program, hang):
         assert client.get(HEALTH).status_code == (503 if hang else 200)
         assert client.get(f"{BUILDS}?key={key}").status_code == 401
         assert client.get(f"{BUILDS}/%0Aforged/{key}", headers=bearer(key)).status_code == 404
+        assert client.get(f"{BUILDS}/{SIGN_IN}", headers=bearer(key)).status_code == 422
         request = files_request().model_dump_json()
         files = {"source": b"uploaded-content"}
         response = client.post(BUILDS, data={"request": request}, files=files, headers=bearer(key))
@@ -1514,7 +1516,7 @@ def test_the_program_serves_until_it_is_told_to_stop(program, hang):
     code, output = started.ended()
     assert code == 0 and time.monotonic() - began < 12
     assert "Traceback" not in output
-    assert key not in output and "?" not in output
+    assert key not in output and SIGN_IN not in output and "?" not in output
     assert "github-token-value" not in output and "uploaded-content" not in output
     for line in output.splitlines():
         assert line[:4].isdecimal() and line.split()[2] in ("INFO", "WARNING"), line

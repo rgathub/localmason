@@ -179,7 +179,7 @@ class Gate:
         form_limit: int,
     ):
         self._app = app
-        self._store = store
+        self._accounts = store.accounts
         self._engine = engine
         self._threads = threads
         self._limits = limits
@@ -202,14 +202,14 @@ class Gate:
         if scope["type"] == "http" and scope["method"] == "GET" and path == HEALTH.encode():
             return
         key = _key(scope)
-        client = await self._threads.run(self._store.key_name, key) if key else None
-        if client is None:
+        caller = await self._threads.run(self._accounts.identify, key) if key else None
+        if caller is None:
             raise HTTPException(
                 401,
                 "a valid key is needed, in the header 'Authorization: Bearer <key>'",
                 {"WWW-Authenticate": "Bearer"},
             )
-        scope.setdefault("state", {}).update(client=client, key=key)
+        scope.setdefault("state", {}).update(client=caller.client, caller=caller)
 
     def _measure(self, scope: Scope) -> tuple[int, int]:
         """The length of a request's body and the limit for it."""

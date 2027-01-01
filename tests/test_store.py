@@ -372,14 +372,14 @@ def test_data_survives_reopening(path):
     store = Store(path)
     view = add(store)
     store.update(view.id, step_index=2)
-    key = store.create_key("laptop")
+    key = store.accounts.create_key("laptop")
     view = store.get(view.id)
     store.close()
 
     reopened = Store(path)
     assert reopened.get(view.id) == view
     assert reopened.internal(view.id).step_index == 2
-    assert reopened.key_name(key) == "laptop"
+    assert reopened.accounts.identify(key).client == "laptop"
     reopened.close()
 
 
@@ -387,44 +387,3 @@ def test_database_uses_wal(store, path):
     other = sqlite3.connect(path)
     assert other.execute("PRAGMA journal_mode").fetchone() == ("wal",)
     other.close()
-
-
-def test_keys(store, path):
-    before = datetime.now(UTC)
-    key = store.create_key("laptop")
-    other = store.create_key("desktop")
-    assert key.startswith("lm_") and len(key) == 46
-    assert key != other
-    assert (store.key_name(key), store.key_name(other)) == ("laptop", "desktop")
-    assert store.key_name(key + "x") is None
-    assert store.key_name("") is None
-    assert [name for name, _ in store.list_keys()] == ["laptop", "desktop"]
-    assert all(before <= created <= datetime.now(UTC) for _, created in store.list_keys())
-    # Neither the database nor its write-ahead log holds a usable key.
-    files = list(path.parent.glob(path.name + "*"))
-    assert any(b"laptop" in file.read_bytes() for file in files)
-    assert not any(key.encode() in file.read_bytes() for file in files)
-
-
-def test_revoked_key(store):
-    key = store.create_key("laptop")
-    assert store.revoke_key("laptop") is True
-    assert store.key_name(key) is None
-    assert store.list_keys() == []
-    assert store.revoke_key("laptop") is False
-    assert store.key_name(store.create_key("laptop")) == "laptop"
-
-
-def test_duplicate_key_name_refused(store):
-    key = store.create_key("laptop")
-    with pytest.raises(ValueError, match="already"):
-        store.create_key("laptop")
-    assert store.key_name(key) == "laptop"
-    assert len(store.list_keys()) == 1
-
-
-@pytest.mark.parametrize("name", ["", "-x", "a b", "a/b", "a\n", "a" * 65])
-def test_bad_key_name_refused(store, name):
-    with pytest.raises(ValueError, match="key name"):
-        store.create_key(name)
-    assert store.list_keys() == []

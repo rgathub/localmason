@@ -77,6 +77,10 @@ class Server:
     def limits(self, **settings):
         self.config = replace(self.config, **settings)
 
+    def revoke(self, name):
+        [key_id] = [key.id for key in self.store.accounts.keys() if key.name == name]
+        assert self.store.accounts.revoke_key(key_id)
+
     def start(self):
         self.store = Store(self.data / "localmason.db")
         self.runner.clock = lambda: self.now

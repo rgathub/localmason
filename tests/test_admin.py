@@ -1,9 +1,11 @@
 import json
+from contextlib import closing
 from importlib.metadata import version
 
 import pytest
 
 from localmason.server import admin
+from localmason.server.accounts import Role
 from localmason.server.store import Store
 
 
@@ -34,7 +36,7 @@ def test_create_prints_the_key_once(data_dir, capsys):
     assert "cannot be shown again" in err
     assert key not in err
     store = Store(data_dir / "localmason.db")
-    assert store.key_name(key) == "laptop"
+    assert store.accounts.identify(key).client == "laptop"
     store.close()
 
     code, out, err = run(capsys, "key", "list")
@@ -56,11 +58,22 @@ def test_revoke(data_dir, capsys):
     code, out, _ = run(capsys, "key", "revoke", "laptop")
     assert code == 0 and "laptop" in out
     store = Store(data_dir / "localmason.db")
-    assert store.key_name(key.strip()) is None
+    assert store.accounts.identify(key.strip()) is None
     store.close()
     code, out, err = run(capsys, "key", "revoke", "laptop")
     assert (code, out) == (1, "")
     assert "no key named laptop" in err
+
+
+def test_revoke_needs_a_name_that_only_one_user_has(data_dir, capsys):
+    with closing(Store(data_dir / "localmason.db")) as store:
+        for user in ("anna", "bob"):
+            store.accounts.create_user(user, Role.ADMIN)
+            store.accounts.create_key("laptop", user)
+        code, out, err = run(capsys, "key", "revoke", "laptop")
+        assert (code, out) == (1, "")
+        assert "several users have a key named laptop" in err
+        assert len(store.accounts.keys()) == 2
 
 
 @pytest.mark.parametrize("name, message", [("a b", "key name"), ("laptop", "already")])

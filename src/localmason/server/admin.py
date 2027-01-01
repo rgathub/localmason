@@ -9,7 +9,8 @@ from importlib.metadata import version
 from pathlib import Path
 
 from localmason.server.config import ConfigError, load_config
-from localmason.server.store import DATABASE_NAME, Store
+from localmason.server.database import DATABASE_NAME
+from localmason.server.store import Store
 
 DEFAULT_CONFIG = "/config/localmason.toml"
 
@@ -43,15 +44,19 @@ def main(argv: list[str] | None = None) -> int:
     database = config.data_dir / DATABASE_NAME
     try:
         with closing(Store(database)) as store:
+            accounts = store.accounts
             if args.action == "create":
-                print(store.create_key(args.name))
+                print(accounts.create_key(args.name))
                 print("Save this key now. It cannot be shown again.", file=sys.stderr)
             elif args.action == "list":
-                for name, created in store.list_keys():
-                    print(f"{name}  created {created:%Y-%m-%d %H:%M} UTC")
-            elif not store.revoke_key(args.name):
-                return _fail(f"there is no key named {args.name}")
+                for key in accounts.keys():
+                    print(f"{key.name}  created {key.created_at:%Y-%m-%d %H:%M} UTC")
             else:
+                found = [key.id for key in accounts.keys() if key.name == args.name]
+                if len(found) > 1:
+                    return _fail(f"several users have a key named {args.name}")
+                if not (found and accounts.revoke_key(found[0])):
+                    return _fail(f"there is no key named {args.name}")
                 print(f"Revoked the key {args.name}.")
     except ValueError as error:
         return _fail(error)
