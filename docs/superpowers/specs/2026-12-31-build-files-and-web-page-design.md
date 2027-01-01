@@ -24,7 +24,8 @@ made by the designer and not by the owner.
 
 - Keeping releases for good, or publishing them.
 - Files of failed builds **(my call)**. Their log says what went wrong. This can be added later.
-- Starting builds or changing the settings of projects on the page.
+- Changing the settings of projects on the page: they decide what a build may do, and stay in a file on the server.
+- Sending uncommitted files from the page. A browser does not know what Git ignores, so it could send secrets.
 - Signing up without an admin, sign-in with other services, e-mail, groups, and roles other than the two below.
 - Protecting users of one project from each other. They share its package cache, so they have to trust each other.
 - Use from the internet. It stays plain HTTP on a trusted network.
@@ -252,13 +253,33 @@ RECENT                          user: all   project: all   result: all
 ```
 
 - This is what an admin sees. A user sees only their own builds, and no buttons for the queue.
+- **New build**: project, branch, tag or commit on GitHub, and the command. Next to it, "Has it passed?" asks the same
+  as `localmason check`.
+- **Account**: change one's password, which needs the old one, and sign out. The first sign-in with a one-time or the
+  default password shows only the form for a new password.
 - **Keys**: one's own keys, with "New key" and "Revoke". A new key is shown with the two lines that set up the client.
-- **Users**, for admins: accounts with role, projects and keys, and making, changing, resetting and disabling them.
+- **Users**, for admins: accounts with role, projects and keys, and making, changing, resetting, disabling and enabling
+  them. An admin can also make a key for somebody, revoke one, and give one to another account.
 - A build opens in a view of its own: command, source, times, step, result and reason, and the log, which follows the
   output while it runs. A link with the build's number opens it directly.
-- The log starts with its last 256 KB, and "Full log" loads the rest. Colour codes are removed.
+- The log starts with its last 256 KB, and "Download whole log" saves all of it as a text file, as it can have 200 MB.
+  Colour codes are removed.
 - It works on a phone, with a keyboard and with a screen reader, and follows the system's light or dark setting.
-- Recent builds are the last 50, with a filter for project and result.
+- Recent builds are the last 50, with a filter for project and result, and "Show more" up to 200.
+
+### Every command, and where it is on the page
+
+The owner asked on 2027-01-01 for user management and, where possible, everything that the commands can do.
+
+| Command | On the page |
+| --- | --- |
+| `run --github`, `--detach` | New build |
+| `run --files`, with `--tracked-only`, `--exclude`, `--allow-secret` | Not possible, see "Not goals". The page shows the command to copy |
+| `check` | "Has it passed?", for a project with a GitHub repository and a commit that is on GitHub |
+| `status`, `watch`, `logs`, `cancel`, `list` | The list of builds and the view of one build |
+| `--json` | Nothing: it is for programs |
+| `localmason-admin user create`, `list`, `reset`, `enable`, `disable`, `role`, `projects` | Users |
+| `localmason-admin key create`, `list`, `revoke`, `give` | Keys, and Users for those of others |
 
 ## What it can do
 
@@ -292,6 +313,8 @@ running or queued. It stops while its tab is hidden.
 - Commands, logs, names and reasons are text from builds. They are only ever inserted as text, never as HTML.
 - The page's answers have a strict Content-Security-Policy: scripts, styles and connections from the server itself only,
   no inline scripts, and no framing by other sites. Nothing is loaded from the internet.
+- The page comes over plain HTTP, where browsers turn off some functions, such as writing to the clipboard and
+  `crypto.randomUUID`. It works without them.
 - Only `GET /` and the page's own fixed files and the sign-in are served without a key, and they hold no data. A
   download address works once, for one zip. All else needs a key or a sign-in, and unknown paths still answer 401
   without one.
@@ -308,6 +331,12 @@ call)**. It is a small page, the image needs no Node, and there are no packages 
 | `GET /queue` | Paused or not, by whom and since when. CPUs and memory in use and in all. Free disk space. The server's version |
 | `POST /queue/pause`, `POST /queue/resume` | Both can be repeated without harm |
 | `POST /builds/{id}/first` | Move a queued build to the front. 409 if it is no longer queued |
+| `GET /projects` | The projects that the caller may use, each with its GitHub repository |
+| `GET /passes` with `ref` | In place of a tree or a commit: the server asks GitHub for the files of a branch, tag or commit |
+| `POST /users/{name}/keys` | Admins only: make a key for an account |
+| `POST /users/{name}/keys/{id}/give` | Admins only: give a key, with the builds sent with it, to another account |
+
+CPUs, memory, disk space and who paused the queue are for admins only.
 
 `GET /queue` also has all running and waiting builds in order, and `GET /builds` gets a filter for finished ones, so
 that a long queue does not push out the recent builds. The queue is ordered by a new rank and then by number, and
@@ -328,7 +357,8 @@ read it afterwards, so the upgrade guide's copy of the data folder is the way ba
 `docker-compose.yml` gets the mount. The upgrade recreates the server container, which the guide already
 describes. Queued builds stay, and running ones go on.
 
-The three parts are built and merged in order: users, files, page. Each works without the next.
+The three parts are built and merged in this order: users, page, files (the owner moved the page forward on
+2027-01-01). Each works without the next. The page gets its "Files" buttons together with the files.
 
 ## Tests
 
