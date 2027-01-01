@@ -277,3 +277,13 @@ export function day(text) {
   const shown = new Date(text).toLocaleDateString("en-GB", { ...DAY, ...zone });
   return el("time", { dateTime: text }, shown);
 }
+
+// A part of a view with a title, a text that says what it is for, and its content.
+export function section(title, text, ...content) {
+  return el(
+    "section",
+    null,
+    el("div", { className: "about" }, el("h2", { tabIndex: -1 }, title), el("p", null, text)),
+    el("div", null, content),
+  );
+}

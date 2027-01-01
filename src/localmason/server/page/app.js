@@ -4,6 +4,7 @@ import { AWAY, onSignedOut, session, signOut } from "./api.js";
 import { account } from "./account.js";
 import { closeDialogs, el } from "./dom.js";
 import { showFirstPassword, showSignIn } from "./signin.js";
+import { userPage, usersPage } from "./users.js";
 
 const RETRY = 2000; // milliseconds between tries to reach the server at the start
 const HOME = "#/";
@@ -122,8 +123,12 @@ async function goOut() {
 const only = (title) => (place) => place.replaceChildren(el("h1", null, title));
 view(/^#\/$/, only("Builds"));
 view(/^#\/builds\/(\d{1,18})$/, (place, _, id) => only(`Build ${id}`)(place));
-view(/^#\/users$/, only("Users"), admins);
-view(/^#\/users\/([^/]+)$/, only("Users"), admins);
+view(/^#\/users$/, (place) => usersPage(place, { refresh }), admins);
+view(
+  /^#\/users\/([^/]+)$/,
+  (place, who, name) => userPage(place, who, name, { refresh }),
+  admins,
+);
 view(/^#\/account$/, (place, who) =>
   account(place, who, {
     signOut: goOut,
