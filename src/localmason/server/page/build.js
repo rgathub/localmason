@@ -1,7 +1,7 @@
 // One build: what it is, what has become of it, and its log.
 
 import { call, look, repeat } from "./api.js";
-import { age, el, setText, setTime } from "./dom.js";
+import { age, clean, el, setText, setTime } from "./dom.js";
 import { badge, cancelButton, details, isOver, sender, stepOf, took } from "./builds.js";
 import { join } from "./newbuild.js";
 
@@ -10,25 +10,12 @@ const START = 256 * 1024; // bytes of the end of the log that are shown at first
 const BLOCK = 64 * 1024; // characters in one element, as a new text lays out all of its element
 const LINE = 4 * BLOCK; // characters after which a line without an end is broken all the same
 const KEPT = 3_000_000; // characters in the page, before the oldest go
+const TOLD = 1500; // milliseconds after which the server has stored how long the log is
 const SEQUENCE_LIMIT = 4096; // characters: anything longer is not a control sequence
 
-// As in client/output.py. A sequence never holds a line break, so that one without an end cannot
-// hide what follows it.
-const CONTROL = new RegExp(
-  "(?:\\x1b\\[|\\x9b)[0-?]*[ -/]*[@-~]" + // colours and the cursor
-    "|\\x1b[\\]PX^_][^\\x07\\x1b\\n]*(?:\\x07|\\x1b\\\\)" + // titles, links and the like
-    "|\\x1b[ -/]*[0-OQ-WYZ\\\\`-~]" +
-    "|[\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f]",
-  "g",
-);
-// The end of a text that may be the beginning of one of these, or of a line break.
+// The end of a text that may be the beginning of a control code, or of a line break.
 const UNFINISHED =
   /(?:(?:\x1b\[|\x9b)[0-?]*[ -/]*|\x1b[\]PX^_][^\x07\x1b\n]*\x1b?|\x1b[ -/]*|\r)$/;
-
-function clean(text) {
-  // A lone \r goes back to the start of a line, as progress bars do: here it ends the line.
-  return text.replace(/\r\n?/g, "\n").replace(CONTROL, "");
-}
 
 // Removes the control codes from a text that comes in parts, however it is split.
 function cleaner() {
@@ -83,7 +70,10 @@ function output() {
       const atEnd = element.scrollHeight - element.scrollTop - element.clientHeight < 5;
       for (let at = 0; at < text.length; ) {
         const line = text.indexOf("\n", at + BLOCK);
-        const end = Math.min(line < 0 ? text.length : line + 1, at + LINE);
+        let end = Math.min(line < 0 ? text.length : line + 1, at + LINE);
+        if (end < text.length && /[\ud800-\udbff]/.test(text[end - 1])) {
+          end -= 1; // or it would cut a character in two
+        }
         add(text.slice(at, end));
         at = end;
       }
@@ -98,6 +88,7 @@ function output() {
       }
       return dropped;
     },
+    isEmpty: () => size === 0,
     clear() {
       element.replaceChildren();
       size = 0;
@@ -135,7 +126,7 @@ export function build(main, session, id) {
       return { row, value };
     };
     const state = badge();
-    const more = el("span");
+    const more = el("span", { className: "long" });
     fact("State", state.element, " ", more);
     fact("Project", build.project);
     fact("Command", el("code", null, clean(join(build.command))));
@@ -200,7 +191,7 @@ export function build(main, session, id) {
         cut.hidden = !now.log_cut;
       },
       empty(over) {
-        const isEmpty = !log.element.textContent;
+        const isEmpty = log.isEmpty();
         setText(none, over ? "It has no output." : "There is no output yet.");
         none.hidden = !isEmpty;
         log.element.hidden = isEmpty;
@@ -210,11 +201,15 @@ export function build(main, session, id) {
 
   let offset = null; // of the next output, in bytes
   let codes = cleaner();
+  let readAt = 0; // when the log was read last
   let partial = false; // whether what comes next begins in the middle of a line
 
   async function readLog(now) {
+    // After a restart the server may fetch the source again, and begin the log anew.
+    const shorter =
+      now.log_size < offset && (isOver(now) || performance.now() - readAt > TOLD);
     // At first, and if the tab was hidden while very much came.
-    if (offset === null || now.log_size - offset > KEPT) {
+    if (offset === null || shorter || now.log_size - offset > KEPT) {
       offset = Math.max(0, now.log_size - START - 1); // one more, which may be a line break
       partial = offset > 0;
       codes = cleaner();
@@ -227,6 +222,7 @@ export function build(main, session, id) {
         return true;
       }
       offset = part.next_offset;
+      readAt = performance.now();
       let text = part.text;
       if (partial && text) {
         text = text.slice(text.indexOf("\n") + 1) || text; // there may be only one very long line

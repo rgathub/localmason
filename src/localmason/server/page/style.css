@@ -684,3 +684,10 @@ code,
 .answer {
   margin: 1rem 0 0;
 }
+
+/* Text of a build must not turn the direction of what stands beside it. */
+.long,
+code,
+.arguments li {
+  unicode-bidi: isolate;
+}

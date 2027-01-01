@@ -9,6 +9,7 @@ import {
   el,
   field,
   newId,
+  oneLine,
   say,
   setText,
   setTime,
@@ -53,9 +54,9 @@ export function stepOf(build) {
 // Why a build has its state, or what it does, in a few words.
 export function details(build) {
   const code = build.exit_code === null ? "" : `exit code ${build.exit_code}`;
-  const reason = forPage(build.reason ?? "");
+  const reason = oneLine(forPage(build.reason ?? ""));
   const progress =
-    build.progress === null ? "" : `${build.progress}% ${build.progress_message ?? ""}`.trim();
+    build.progress === null ? "" : oneLine(`${build.progress}% ${build.progress_message ?? ""}`);
   const parts = {
     queued: [`place ${build.position}`, build.waiting_reason],
     preparing: [build.step && stepOf(build), progress],
@@ -130,7 +131,7 @@ function link(build) {
 }
 
 function commandOf(build) {
-  const text = join(build.command).replace(/[\s\x00-\x1f\x7f-\x9f]+/g, " ");
+  const text = oneLine(join(build.command));
   return el(
     "code",
     { className: "long" },
@@ -143,13 +144,28 @@ function goingRow(build, isGone, then, moveFirst) {
   const state = badge();
   const more = el("span", { className: "long" });
   const time = el("time");
+  let isFirst = false;
+  let moving = false;
+  const showFirst = () => first.setAttribute("aria-disabled", String(moving || isFirst));
   const first = el(
     "button",
     {
       type: "button",
       className: "quiet",
       "aria-label": `Move build ${build.id} to the front`,
-      onclick: () => first.getAttribute("aria-disabled") !== "true" && moveFirst(build),
+      onclick: async () => {
+        if (moving || isFirst) {
+          return;
+        }
+        moving = true;
+        showFirst();
+        try {
+          await moveFirst(build);
+        } finally {
+          moving = false;
+          showFirst();
+        }
+      },
     },
     "Move to front",
   );
@@ -170,7 +186,8 @@ function goingRow(build, isGone, then, moveFirst) {
       const from = now.started_at ?? now.created_at;
       setTime(time, from, more.textContent ? `· ${age(from)}` : age(from));
       first.hidden = !(isAdmin && queued);
-      first.setAttribute("aria-disabled", String(now.position === 1));
+      isFirst = now.position === 1;
+      showFirst();
     },
   };
 }
@@ -241,6 +258,7 @@ export function builds(main, session) {
   let limit = FEW;
   let filled = false; // whether the filters have their choices
 
+  const title = el("h1", { tabIndex: -1 }, "Builds");
   const trouble = el("p", { className: "message", role: "alert", hidden: true });
   const usage = el("p", { className: "usage" });
   const pausedText = el("span");
@@ -257,7 +275,7 @@ export function builds(main, session) {
   const server = el("div", { className: "who", hidden: true }, usage, pause);
   let isPaused = false;
 
-  const all = ["all", "all"];
+  const all = ["", "(all)"]; // which no project or user can be called
   const filter = (label, choices) =>
     field(label, { onchange: poll }, { tag: "select", choices: [all, ...choices] });
   const project = filter("Project", []);
@@ -292,7 +310,7 @@ export function builds(main, session) {
   function query() {
     const wanted = new URLSearchParams({ finished: "true", limit });
     for (const [name, { input }] of Object.entries({ project, state: result, user })) {
-      if (input.value !== "all") {
+      if (input.value) {
         wanted.set(name, input.value);
       }
     }
@@ -361,7 +379,7 @@ export function builds(main, session) {
     running.show(runs.map(({ id }) => rows.get(id)));
     queue.show(waits.map(({ id }) => rows.get(id)));
     if (asked === query()) { // else the next answer is the right one
-      const filtered = [project, result, user].some(({ input }) => input.value !== "all");
+      const filtered = [project, result, user].some(({ input }) => input.value);
       setText(
         recent.none,
         filtered ? "No build fits this choice." : "No build has ended yet.",
@@ -370,8 +388,10 @@ export function builds(main, session) {
       more.hidden = limit === MANY || over.length < limit;
       last.hidden = limit !== MANY || over.length < limit;
     }
-    if (section && !focused.isConnected) {
-      section.heading.focus({ preventScroll: true });
+    if (!focused.isConnected || focused.closest("[hidden]")) {
+      const row = focused.isConnected && focused.closest("tr");
+      const next = row && row.querySelector("button:not([hidden])");
+      (next || section?.heading || title).focus({ preventScroll: true });
     }
   }
 
@@ -379,12 +399,16 @@ export function builds(main, session) {
     if (!filled) {
       await fill();
     }
-    const now = await look("/queue");
+    const now = gone ? null : await look("/queue");
+    if (gone) {
+      return null;
+    }
     const asked = query();
     const over = await look(asked);
-    if (!gone) {
-      show(now, over, asked);
+    if (gone) {
+      return null;
     }
+    show(now, over, asked);
     return now.running.length || now.queued.length ? BUSY : IDLE;
   }
 
@@ -427,7 +451,7 @@ export function builds(main, session) {
     el(
       "div",
       { className: "who" },
-      el("h1", null, "Builds"),
+      title,
       el("a", { className: "button", href: "#/new" }, "New build"),
     ),
     trouble,

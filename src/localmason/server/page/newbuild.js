@@ -53,6 +53,60 @@ export function join(command) {
     .join(" ");
 }
 
+// An argument that a program on Windows reads as it is from its command line, with "" or \" for a
+// double quote.
+function forWindows(argument, quote) {
+  return `"${argument.replace(/(\\*)"/g, `$1$1${quote}`).replace(/(\\+)$/, "$1$1")}"`;
+}
+
+// The lines that send a build of files, as [label, line], to paste into a shell. One line is right
+// in PowerShell and in sh if it can be. None if the command has characters that cannot be pasted.
+export function toCopy(project, command) {
+  if (command.some((argument) => /[\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(argument))) {
+    return [];
+  }
+  // PowerShell splits a bare -a.b and -a:b in two.
+  const isPlain = (argument) => /^(?!-.*[.:])[\w.\/:=+-]+$/.test(argument);
+  const line = (quote, start = "localmason") =>
+    [
+      `${start} run --project ${project} --files . --`,
+      ...command.map((argument) => (isPlain(argument) ? argument : quote(argument))),
+    ].join(" ");
+  // PowerShell takes these curly quotes for single ones as well. Its older versions lose an empty
+  // argument and double quotes, and end one wrongly that has blanks and a backslash at its end.
+  const isHard = command.some(
+    (argument) => !argument || /["'\u2018-\u201b\n]|\s.*\\$/.test(argument),
+  );
+  // Git Bash makes a path of Windows from one that begins with a slash.
+  const hasPath = command.some((argument) => /(^|[^\w.-])\//.test(argument));
+  if (!isHard && !hasPath) {
+    return [["Command to copy", line((argument) => `'${argument}'`)]];
+  }
+  const inSh = line(
+    (argument) => `'${argument.replaceAll("'", "'\\''")}'`,
+    hasPath ? "MSYS_NO_PATHCONV=1 localmason" : "localmason",
+  );
+  // All versions of PowerShell pass on what is quoted for Windows already, if the newer ones are
+  // told to do as the older ones do.
+  const quoted = (argument) => `'${argument.replace(/['\u2018-\u201b]/g, "$&$&")}'`;
+  const hard = (argument) => {
+    const doubled = quoted(forWindows(argument, '""'));
+    // Each version counts quotes in its own way to see whether a blank is inside of them. Only
+    // after a backslash there is no form that is right for both ways.
+    return /\\"/.test(argument)
+      ? `$(if ($PSVersionTable.PSVersion.Major -gt 5) { ${quoted(forWindows(argument, '\\"'))} } ` +
+          `else { ${doubled} })`
+      : doubled;
+  };
+  const inPowerShell = isHard
+    ? `& { $PSNativeCommandArgumentPassing = 'Legacy'; ${line(hard)} }`
+    : line(quoted);
+  return [
+    ["For PowerShell", inPowerShell],
+    ["For Git Bash, Linux and macOS", inSh],
+  ];
+}
+
 // A text of the server as it is true here: the client can send files, and the page cannot.
 export function forPage(text) {
   return text.replace("push it first, or use --files", "push it first");
@@ -151,6 +205,7 @@ function content(projects, like, isGone) {
   const preview = el("div", null, el("p", { id: listName, className: "hint" }, "Arguments"), list);
   const answer = el("p", { className: "answer", role: "status" });
   const local = el("div", { className: "local" });
+  const changedNote = el("p", { className: "message", hidden: true });
   const ask = el("button", { type: "button", className: "quiet", onclick: check }, "Has it passed?");
 
   const chosen = () => projects.find(({ name }) => name === project.input.value);
@@ -235,7 +290,7 @@ function content(projects, like, isGone) {
   function changed() {
     asked += 1;
     answer.replaceChildren();
-    let found = [];
+    let found = []; // also if a quote is open
     try {
       found = split(command.input.value);
     } catch {
@@ -249,27 +304,39 @@ function content(projects, like, isGone) {
     }
     local.hidden = !isLocal();
     if (isLocal()) {
-      const typed = command.input.value.trim() || "COMMAND";
-      const line = secret(
-        "Command to copy",
-        `localmason run --project ${chosen().name} --files . -- ${typed}`,
-      );
-      line.querySelector(".secret").autofocus = false; // it is no dialog
+      const lines = found[0] ? toCopy(chosen().name, found) : [];
+      const boxes = lines.map(([label, line]) => secret(label, line));
+      for (const box of boxes) {
+        box.querySelector(".secret").autofocus = false; // it is no dialog
+      }
       local.replaceChildren(
         el(
           "p",
           null,
           `The project ${chosen().name} has no GitHub repository, so the page has no files to ` +
-            "build. Send them from a computer that has them: run this in the project's folder.",
+            "build. Send them from a computer that has them.",
         ),
-        line,
+        el(
+          "p",
+          null,
+          lines.length
+            ? "Run this in the project's folder:"
+            : found[0]
+              ? "This command has characters that cannot be pasted into a shell."
+              : "Type the command, and the line to run there shows here.",
+        ),
+        ...boxes,
       );
     } else {
       local.replaceChildren();
     }
   }
 
-  const shown = form([project, ref, command, preview, local], "Start the build", start);
+  const shown = form(
+    [project, ref, command, changedNote, preview, local],
+    "Start the build",
+    start,
+  );
   const press = shown.querySelector("button[type=submit]");
   press.after(" ", ask, answer);
   shown.addEventListener("input", changed);
@@ -279,6 +346,12 @@ function content(projects, like, isGone) {
     project.input.value = projects.some(({ name }) => name === like.project) ? like.project : "";
     ref.input.value = like.commit ?? "";
     command.input.value = join(like.command);
+    // A text field knows only one kind of line break.
+    const kept = split(command.input.value);
+    changedNote.hidden = JSON.stringify(kept) === JSON.stringify(like.command);
+    changedNote.textContent =
+      `This command is not exactly the one of build ${like.id}: some of its line breaks are of ` +
+      "a kind that this field cannot keep.";
   }
   changed();
   return [shown];

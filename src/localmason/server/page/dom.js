@@ -1,5 +1,7 @@
 // Helpers that build what the page shows. All text becomes text nodes, never HTML.
 
+import { now } from "./api.js";
+
 // Make an element. A property is set as such if the element has it, else as an attribute; one that
 // is null is left out, and so is false, except for a property that is true or false. A function
 // named on… listens to that event. Children are elements, strings, numbers or lists of them; null
@@ -45,8 +47,9 @@ export function say(message) {
 }
 
 // A labelled input with a place for a hint and for what is wrong with it. Properties are those of
-// the input. tag may be "select", with choices as [value, text], or "textarea". check gets the value, and returns what is wrong or "". Returns {row, input, fail}:
-// the row to show, and fail(message) to say that it is wrong, with "" for right.
+// the input. tag may be "select", with choices as [value, text], or "textarea". check gets the
+// value, and returns what is wrong or "". Returns {row, input, fail, check}: the row to show, and
+// fail(message) to say that it is wrong, with "" for right.
 export function field(
   label,
   properties,
@@ -311,9 +314,9 @@ export function duration(seconds) {
   return minutes ? `${minutes} min ${all % 60} s` : `${all} s`;
 }
 
-// Milliseconds since a time of the API. The clocks of both computers may differ a little.
+// Milliseconds since a time of the API, by the clock of the server.
 function since(time) {
-  return Math.max(0, Date.now() - new Date(time));
+  return Math.max(0, now() - new Date(time));
 }
 
 // How long ago a time of the API is, as in "4 min".
@@ -366,4 +369,26 @@ export function arrange(parent, children) {
   if (focused !== document.activeElement && focused.isConnected) {
     focused.focus({ preventScroll: true });
   }
+}
+
+// As in client/output.py. A sequence never holds a line break, so that one without an end cannot
+// hide what follows it.
+const CONTROL = new RegExp(
+  "(?:\\x1b\\[|\\x9b)[0-?]*[ -/]*[@-~]" + // colours and the cursor
+    "|\\x1b[\\]PX^_][^\\x07\\x1b\\n]*(?:\\x07|\\x1b\\\\)" + // titles, links and the like
+    "|\\x1b[ -/]*[0-OQ-WYZ\\\\`-~]" +
+    "|[\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f]",
+  "g",
+);
+// A text of a build without its control codes.
+export function clean(text) {
+  // A lone \r goes back to the start of a line, as progress bars do: here it ends the line.
+  return text.replace(/\r\n?/g, "\n").replace(CONTROL, "");
+}
+
+// A text of a build as part of a line, also without the marks that turn the direction of what
+// stands after them.
+export function oneLine(text) {
+  const marks = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+  return clean(text).replace(marks, "").replace(/\s+/g, " ").trim();
 }

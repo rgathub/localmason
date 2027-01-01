@@ -85,6 +85,42 @@ def test_a_change_whose_answer_is_lost(signed_in, watch, hold):
     expect(heading(page, "Account")).to_be_visible()
 
 
+def test_a_lost_answer_is_forgotten_once_the_sign_in_still_works(site, signed_in, watch):
+    page = signed_in("anna", "#/account")
+    watch.expect(0, CHANGE)
+    page.route(f"**{CHANGE}", lambda route: route.abort())  # it never reached the server
+    change(page, PASSWORDS["anna"], NEW)
+    expect(page.get_by_role("alert")).to_contain_text("may have been changed")
+    with page.expect_response(f"**{SESSION}"):
+        ask(page)
+    watch.expect(401, SESSION)
+    site.store.accounts.reset_password("anna")
+    ask(page)
+    expect(heading(page, "Sign in")).to_be_visible()
+    expect(page.get_by_role("alert")).to_have_text(SIGNED_OUT)
+
+
+def test_a_change_does_not_undo_the_sign_out_of_another_tab(site, page, watch, hold):
+    page.goto(f"{site.url}/#/account")
+    sign_in(page, "anna", remember=True)
+    expect(heading(page, "Account")).to_be_visible()
+    other = page.context.new_page()
+    watch.follow(other)
+    other.goto(f"{site.url}/#/account")
+    expect(heading(other, "Account")).to_be_visible()
+    held = hold(page, CHANGE)
+    change(page, PASSWORDS["anna"], NEW)
+    held.wait()
+    watch.expect(401, SESSION)  # the change has ended the sign-in that is signed out
+    other.get_by_role("button", name="Sign out").click()
+    expect(heading(other, "Sign in")).to_be_visible()
+    held.release()
+    expect(heading(page, "Sign in")).to_be_visible()
+    expect(page.get_by_role("alert")).to_have_text(SIGNED_OUT)
+    assert stored(page) == [None, None]
+    until(lambda: not sessions(site))
+
+
 def test_a_request_during_the_change_does_not_sign_out(signed_in, watch):
     """It is sent with the old sign-in, and answered after that has ended."""
     page = signed_in("anna", "#/account")

@@ -31,6 +31,7 @@ let replaced = null; // the token before the last change of the password
 let changing = Promise.resolve(); // settled once no change of the password is under way
 let signedOut = () => {};
 let why = SIGNED_OUT; // what to tell if the sign-in ends now
+let ahead = 0; // milliseconds that the clock of the server is ahead of the one here
 let current = {}; // another object for each sign-in, and for each time without one
 
 // Returns a function that tells whether the sign-in of now still lasts, which it also does after a
@@ -45,6 +46,11 @@ function another() {
   current = {};
   changing = Promise.resolve();
   why = SIGNED_OUT;
+}
+
+// The time by the clock of the server, in milliseconds, as times of the API have to be seen.
+export function now() {
+  return Date.now() + ahead;
 }
 
 // What to do when the sign-in has ended without signOut(): after a time, or as the server says so.
@@ -98,6 +104,9 @@ async function send(method, path, body, sent, patience = PATIENCE) {
   } catch {
     throw new ApiError(0, AWAY);
   }
+  const difference = Date.parse(response.headers.get("Date")) - Date.now();
+  // The header has only seconds, and the answer took a moment.
+  ahead = Math.abs(difference) > 2000 ? difference : 0;
   let data = null;
   try {
     data = text ? JSON.parse(text) : null;
@@ -128,6 +137,7 @@ async function send(method, path, body, sent, patience = PATIENCE) {
 export async function call(method, path, body, patience) {
   const sent = token;
   const same = thisSignIn();
+  const before = why;
   let data = null;
   let failure = null;
   try {
@@ -149,6 +159,9 @@ export async function call(method, path, body, patience) {
   }
   if (failure) {
     throw failure;
+  }
+  if (before === why) {
+    why = SIGNED_OUT; // the sign-in works, so a lost answer to a change does not matter any more
   }
   return data;
 }
@@ -187,6 +200,9 @@ export async function changePassword(old, password) {
   const remember = localStorage.getItem(TOKEN) === sent;
   const same = thisSignIn();
   const change = send("POST", "/session/password", { old, new: password }, sent).then((answer) => {
+    if (remember && localStorage.getItem(TOKEN) !== sent) {
+      end(sent); // another tab has signed out meanwhile, and that is for all of them
+    }
     if (!same()) {
       // Nobody waits for the new sign-in any more, so it must not stay valid either.
       send("DELETE", "/session", undefined, answer.token).catch(() => {});

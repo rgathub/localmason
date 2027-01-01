@@ -1,11 +1,16 @@
 """Starting a build from GitHub, and asking whether one has passed."""
 
+import json
+import os
 import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from playwright.sync_api import expect
 from test_builds import BUILDS, sent
-from test_engine import until
 from test_page_signin import heading, sign_in
 
 from localmason.server.github import NOT_FOUND
@@ -248,24 +253,101 @@ def test_a_project_without_github(signed_in):
     expect(page.get_by_role("button", name="Start the build")).to_be_hidden()
     expect(page.get_by_role("button", name="Has it passed?")).to_be_hidden()
     expect(page.get_by_label("Branch, tag or commit")).to_be_hidden()
-    page.get_by_label("Command", exact=True).fill("python a.py")
+    command = page.get_by_label("Command", exact=True)
     line = page.get_by_label("Command to copy")
+    expect(line).to_have_count(0)
+    command.fill("python a.py")
     expect(line).to_have_value("localmason run --project local --files . -- python a.py")
-    expect(page.get_by_label("Command", exact=True)).to_be_focused()
+    expect(command).to_be_focused()
+    command.fill("a && echo $HOME")
+    expect(line).to_have_value("localmason run --project local --files . -- a '&&' echo '$HOME'")
+    command.fill('a "b')
+    expect(page.locator(".secret")).to_have_count(0)
+    command.fill("""a "it's\"""")
+    expect(page.get_by_label("For PowerShell")).to_be_visible()
+    expect(page.get_by_label("For Git Bash, Linux and macOS")).to_be_visible()
+    expect(line).to_have_count(0)
     page.get_by_label("Project").select_option("example")
-    expect(line).to_be_hidden()
+    expect(page.locator(".secret")).to_have_count(0)
     expect(page.get_by_role("button", name="Start the build")).to_be_visible()
+
+
+COMMANDS = [
+    ["a", "&&", "echo", "$HOME", "$(x)", "`x`", "*", "a\\b", "x;y|z>w", "%PATH%", "#a", "~", "@a"],
+    ["python", "-c", "-a.b", "--x:y", "a,b", "1.50", "{1}", "(2)", "a b", "!x", "ü"],
+    ["a", "", "it's", 'say "x"', 'it\'s "x" \\', 'a\\"b c\\', "a b\\", "\\\\", "", "--"],
+    ["a", 'x" y z', '" ', ' "" b "c" d\\\\" e', '{"a b": "c"}', '"'],
+    ["python", "-c", "print('a')\nprint(\"$b\")\n"],
+    ["a", "\u2018x\u2019 b", "/work/venv/bin/python", "--a=/b c"],
+]
+
+
+def shells():
+    """[name, program, whether it is PowerShell] of those that are on this computer."""
+    found = [(name, shutil.which(name), True) for name in ("powershell", "pwsh")]
+    if os.name == "nt":  # where "bash" may be that of another system
+        git = shutil.which("git")
+        bash = Path(git).parents[1] / "bin" / "bash.exe" if git else None
+        found.append(("bash", bash if bash and bash.exists() else None, False))
+    else:
+        found.append(("sh", shutil.which("sh"), False))
+    return [shell for shell in found if shell[1]]
+
+
+@pytest.mark.parametrize("command", COMMANDS, ids=range(len(COMMANDS)))
+def test_shells_read_the_line_as_it_is_meant(signed_in, tmp_path, command):
+    page = signed_in("anna")
+    lines = dict(
+        page.evaluate(
+            "command => import('/page/newbuild.js').then(({ toCopy }) => toCopy('local', command))",
+            command,
+        )
+    )
+    tell = tmp_path / "tell.py"
+    tell.write_text(
+        "import json, pathlib, sys\n"
+        "pathlib.Path(__file__).with_name('told').write_text(json.dumps(sys.argv[1:]))\n"
+    )
+    assert shells()
+    for name, program, is_powershell in shells():
+        line = (
+            lines.get("Command to copy")
+            or lines["For PowerShell" if is_powershell else "For Git Bash, Linux and macOS"]
+        )
+        assert line.count("localmason run ") == 1
+        call = f"'{Path(sys.executable).as_posix()}' '{tell.as_posix()}' run "
+        line = line.replace("localmason run ", f"& {call}" if is_powershell else call)
+        script = tmp_path / ("line.ps1" if is_powershell else "line.sh")
+        script.write_bytes(line.encode("utf-8-sig" if is_powershell else "utf-8"))
+        before = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"] if is_powershell else []
+        subprocess.run([program, *before, str(script)], check=True, timeout=60, cwd=tmp_path)
+        told = json.loads((tmp_path / "told").read_text())
+        assert told == ["run", "--project", "local", "--files", ".", "--", *command], (name, line)
+        (tmp_path / "told").unlink()
+
+
+def test_a_command_that_cannot_be_kept(site, builds, signed_in):
+    build_id = builds.finished(github=True, command=("echo", "a\r\nb"))
+    page = signed_in("anna", f"#/new/{build_id}")
+    note = page.get_by_text(f"not exactly the one of build {build_id}")
+    expect(note).to_be_visible()
+    other = builds.finished(github=True, command=("echo", "a\nb"))
+    page.goto(f"{site.url}/#/new/{other}")
+    expect(page.get_by_label("Command", exact=True)).to_have_value("echo 'a\nb'")
+    expect(note).to_have_count(0)
 
 
 def test_the_projects_cannot_be_loaded(signed_in, watch):
     watch.expect(503, "/api/v1/projects")
-    page = signed_in("anna")
+    page = signed_in("anna", "#/account")
     page.route(
         "**/api/v1/projects", lambda route: route.fulfill(status=503, json={"error": "not now"})
     )
-    page.get_by_role("link", name="New build").click()
+    page.goto(page.url.replace("#/account", "#/new"))
+    expect(heading(page, "New build")).to_be_visible()
     expect(page.get_by_text("not now")).to_be_visible()
+    again = page.get_by_role("button", name="Load the form again")
+    expect(again).to_be_visible()
     page.unroute("**/api/v1/projects")
-    press(page, "Load the form again")
-    expect(page.get_by_label("Project")).to_be_visible()
-    until(lambda: page.get_by_label("Project").locator("option").count() == 3)
+    again.click()
+    expect(page.get_by_label("Project").locator("option")).to_have_count(3)

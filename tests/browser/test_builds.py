@@ -9,6 +9,7 @@ from test_engine import until
 from test_page_signin import heading
 
 from localmason.protocol import State
+from localmason.server.accounts import Role
 from localmason.server.database import utc
 
 pytestmark = pytest.mark.browser
@@ -269,7 +270,68 @@ def test_move_to_front(site, builds, signed_in):
     assert [view.id for view in site.store.queued()] == [third, first, second]
 
 
+def test_the_focus_after_the_moved_build_starts(site, builds, signed_in):
+    first, second = builds.start(), builds.start()
+    builds.until_started(second)
+    builds.start()
+    last = builds.start()
+    page = signed_in("admin")
+    button = page.get_by_role("button", name=f"Move build {last} to the front")
+    button.click()
+    expect(part(page, "Queue").get_by_role("link").first).to_have_text(f"#{last}")
+    expect(button).to_be_focused()
+    builds.end(first)
+    expect(row(page, "Running", last)).to_be_visible()
+    expect(page.get_by_role("button", name=f"Cancel build {last}")).to_be_focused()
+
+
+def test_move_to_front_pressed_twice(site, builds, signed_in, hold):
+    site.engine.pause("admin", lambda: None)
+    builds.start()
+    last = builds.start()
+    page = signed_in("admin")
+    posts = sent(page)
+    button = page.get_by_role("button", name=f"Move build {last} to the front")
+    held = hold(page, f"{BUILDS}/{last}/first")
+    button.dblclick()
+    held.wait()
+    look(page)
+    expect(button).to_have_attribute("aria-disabled", "true")
+    button.click(force=True)
+    held.release()
+    expect(page.get_by_role("status")).to_contain_text("is the next one")
+    assert posts == [f"{BUILDS}/{last}/first"]
+
+
+def test_the_list_asks_nothing_more_once_it_is_left(builds, signed_in, hold):
+    builds.start()
+    page = signed_in("anna")
+    expect(part(page, "Running").get_by_role("link")).to_have_count(1)
+    held = hold(page, QUEUE, "GET")
+    look(page)
+    held.wait()
+    page.get_by_role("link", name="Account").click()
+    expect(heading(page, "Account")).to_be_visible()
+    asked = sent(page, "GET")
+    held.release()
+    assert [path for path in asked if path.startswith(BUILDS)] == []
+
+
+def test_times_are_by_the_clock_of_the_server(builds, signed_in):
+    build_id = builds.finished()
+    page = signed_in("anna", "#/account")
+    page.add_init_script(
+        "const real = Date.now.bind(Date); Date.now = () => real() + 3 * 3600 * 1000"
+    )
+    page.goto(page.url.replace("#/account", "#/"))
+    page.reload()
+    expect(row(page, "Recent", build_id).locator("time")).to_have_text(
+        re.compile(r"^\d+ (s|min) ago$")
+    )
+
+
 def test_filters_and_show_more(site, builds, signed_in):
+    site.store.accounts.create_user("all", Role.USER)  # a name like any other
     failed = builds.finished("admin", exit_code=1)
     other = builds.finished("admin", project="other")
     mine = builds.finished("anna")
@@ -279,16 +341,17 @@ def test_filters_and_show_more(site, builds, signed_in):
         ("Project", "other", [other]),
         ("Result", "failed", [failed]),
         ("User", "anna", [mine]),
+        ("User", "all", []),
     ):
         box = page.get_by_label(label, exact=True)
         box.select_option(choice)
         expect(part(page, "Recent").get_by_role("link")).to_have_count(len(left))
         assert order(page, "Recent") == left
-        box.select_option("all")
+        box.select_option("")
         expect(part(page, "Recent").get_by_role("link")).to_have_count(3)
     page.get_by_label("Project", exact=True).select_option("local")
     expect(part(page, "Recent")).to_contain_text("No build fits this choice.")
-    page.get_by_label("Project", exact=True).select_option("all")
+    page.get_by_label("Project", exact=True).select_option("")
 
     db = site.store.db
     names = [r["name"] for r in db.rows("SELECT name FROM pragma_table_info('builds')")]
@@ -402,6 +465,10 @@ def test_output_is_only_text(site, builds, signed_in):
     expect(fact(page, "Command")).to_contain_text(nasty)
     assert page.evaluate("window.hacked") is None
     assert fits(page)
+    # What a build says of its progress is not only in the log.
+    for text in ("##progress 40 \x1b[31mred\x1b[0m \x07 \u202eabc\u2066 end\n",):
+        write(site, build_id, text)
+    expect(fact(page, "State")).to_have_text("running 40% red abc end")
     # A code that is cut by the end of a part.
     write(site, build_id, "blue \x1b[3")
     expect(log(page)).to_contain_text("blue")
@@ -410,6 +477,8 @@ def test_output_is_only_text(site, builds, signed_in):
 
     page.goto(f"{site.url}/#/")
     expect(row(page, "Running", build_id)).to_contain_text(nasty)
+    expect(row(page, "Running", build_id)).to_contain_text("40% red abc end")
+    assert "\x1b" not in page.content()
     assert page.evaluate("window.hacked") is None
     assert fits(page)
 
@@ -459,6 +528,39 @@ def test_only_so_much_of_a_log_is_kept(site, builds, signed_in):
     look(page)
     expect(log(page)).to_contain_text("!")
     assert len(log(page).text_content()) <= 3_000_000
+
+
+def test_a_reason_is_one_clean_line(site, builds, signed_in):
+    build_id = builds.finished(exit_code=1)
+    builds.set(build_id, state="error", reason="it \x1b[31mbroke\x1b[0m\n\u202ehere")
+    page = signed_in("anna", f"#/builds/{build_id}")
+    expect(fact(page, "State")).to_have_text("error no result of the command: it broke here")
+    page.goto(f"{site.url}/#/")
+    expect(row(page, "Recent", build_id)).to_contain_text("it broke here")
+
+
+def test_a_log_that_begins_anew(site, builds, signed_in):
+    """As when the server was restarted while it fetched the source."""
+    build_id = builds.start(output=[b"the old output\n" * 20])
+    page = signed_in("anna", f"#/builds/{build_id}")
+    expect(log(page)).to_contain_text("the old output")
+    site.engine._runs[build_id].log.rewind(0)
+    write(site, build_id, "the new one\n")
+    expect(log(page)).to_have_text("the new one\n")
+
+
+def test_a_long_line_is_not_cut_inside_a_character(site, builds, signed_in):
+    build_id = builds.start(output=[b"a"])
+    page = signed_in("anna", f"#/builds/{build_id}")
+    expect(log(page)).to_contain_text("a")
+    write(site, build_id, "b" + "\U0001f600" * 150_000 + "end")
+    expect(log(page)).to_contain_text("end")
+    texts = (
+        log(page)
+        .locator("div")
+        .evaluate_all("blocks => blocks.map(block => block.textContent.isWellFormed())")
+    )
+    assert all(texts)
 
 
 def test_an_unknown_build(signed_in, watch):
