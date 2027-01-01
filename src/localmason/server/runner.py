@@ -32,6 +32,7 @@ CLIENT_TIMEOUT = 5 * 60  # seconds: this Docker can be slow
 HEALTH_TIMEOUT = 2  # seconds, for each of the two calls of a health check
 STOP_GRACE = 10  # seconds between asking a container to stop and killing it
 FOLLOW_PAUSE = 0.2  # seconds before following again a log that may have ended too early
+OOM_WAIT = 2  # seconds for Docker to tell that memory ran out: up to 0.15 were seen
 NAME_WAIT = 30  # seconds for an old container of the same step to go: Docker's disk can be slow
 MIN_CPUS = 0.01
 
@@ -366,9 +367,28 @@ class DockerRunner(Runner):
             if message := (result.get("Error") or {}).get("Message"):
                 raise RunnerError(f"Docker could not wait for build {build_id}: {message}")
             state = self._state(container_id)
+            if result["StatusCode"] == 137 and not state["OOMKilled"]:
+                state = self._with_late_oom(container_id, state)
             return StepResult(
                 result["StatusCode"], state["OOMKilled"], _finish_time(state["FinishedAt"])
             )
+
+    def _with_late_oom(self, container_id: str, state: dict) -> dict:
+        """Docker learns that memory ran out apart from the exit, and sometimes after it.
+
+        Asked over a connection of its own, which waits no longer than is left. If Docker fails,
+        or the container is removed, the result itself is known all the same.
+        """
+        deadline = time.monotonic() + OOM_WAIT
+        with (
+            suppress(*DOCKER_ERRORS),
+            closing(docker.from_env(timeout=OOM_WAIT)) as connection,
+        ):
+            while not state["OOMKilled"] and (left := deadline - time.monotonic()) > 0:
+                connection.api.timeout = left
+                state = connection.api.inspect_container(container_id)["State"]
+                time.sleep(FOLLOW_PAUSE / 4)
+        return state
 
     def _each(self, build_id: int, action: Callable[[str], None]) -> None:
         """Do it to every container of the build, and only then raise the first error."""
