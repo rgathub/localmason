@@ -3,7 +3,7 @@
 import re
 
 import pytest
-from conftest import PASSWORDS, SESSION, TOKEN
+from conftest import PASSWORDS, SESSION, TOKEN, account_is_shown
 from playwright.sync_api import expect
 from test_engine import until
 from test_page_signin import NEW, SIGNED_OUT, WRONG, ask, heading, sign_in, stored
@@ -28,7 +28,7 @@ def test_change_the_password(site, signed_in, new_page, watch):
     expect(page.get_by_role("status")).to_contain_text(CHANGED)
     expect(page.get_by_label("Old password")).to_have_value("")
     page.reload()
-    expect(heading(page, "Account")).to_be_visible()
+    account_is_shown(page)
 
     watch.expect(401, SESSION)
     ask(other)
@@ -81,7 +81,7 @@ def test_a_change_whose_answer_is_lost(signed_in, watch, hold):
     sign_in(page, "anna")
     expect(page.get_by_role("alert")).to_have_text([maybe, WRONG])
     sign_in(page, "anna", NEW)
-    expect(heading(page, "Account")).to_be_visible()
+    account_is_shown(page)
 
 
 def test_a_lost_answer_is_forgotten_once_the_sign_in_still_works(site, signed_in, watch):
@@ -102,11 +102,11 @@ def test_a_lost_answer_is_forgotten_once_the_sign_in_still_works(site, signed_in
 def test_a_change_does_not_undo_the_sign_out_of_another_tab(site, page, watch, hold):
     page.goto(f"{site.url}/#/account")
     sign_in(page, "anna", remember=True)
-    expect(heading(page, "Account")).to_be_visible()
+    account_is_shown(page)
     other = page.context.new_page()
     watch.follow(other)
     other.goto(f"{site.url}/#/account")
-    expect(heading(other, "Account")).to_be_visible()
+    account_is_shown(other)
     held = hold(page, CHANGE)
     change(page, PASSWORDS["anna"], NEW)
     held.wait()
@@ -123,22 +123,22 @@ def test_a_change_does_not_undo_the_sign_out_of_another_tab(site, page, watch, h
 def test_signing_out_ends_the_other_tabs_as_well(site, page, signed_in, watch):
     page.goto(f"{site.url}/#/account")
     sign_in(page, "anna", remember=True)
-    expect(heading(page, "Account")).to_be_visible()
+    account_is_shown(page)
     other = page.context.new_page()
     watch.follow(other)
     other.goto(f"{site.url}/#/account")
-    expect(heading(other, "Account")).to_be_visible()
+    account_is_shown(other)
     alone = page.context.new_page()  # with a sign-in of its own, which is not remembered
     watch.follow(alone)
     token, _ = site.store.accounts.sign_in("admin", PASSWORDS["admin"], False)
     alone.add_init_script(f"sessionStorage.setItem('{TOKEN}', '{token}')")
     alone.goto(f"{site.url}/#/account")
-    expect(heading(alone, "Account")).to_be_visible()
+    account_is_shown(alone)
     page.get_by_role("button", name="Sign out").click()
     expect(heading(page, "Sign in")).to_be_visible()
     expect(heading(other, "Sign in")).to_be_visible()
     expect(other.get_by_role("alert")).to_have_text(SIGNED_OUT)
-    expect(heading(alone, "Account")).to_be_visible()
+    account_is_shown(alone)
 
 
 @pytest.mark.parametrize("encrypted", [False, True])
@@ -186,7 +186,6 @@ def test_the_keys_cannot_be_loaded(signed_in):
 def test_a_request_during_the_change_does_not_sign_out(signed_in, watch):
     """It is sent with the old sign-in, and answered after that has ended."""
     page = signed_in("anna", "#/account")
-    expect(heading(page, "Account")).to_be_visible()
     watch.expect(401, "/api/v1/queue")
     held = []
     page.route("**/api/v1/queue", lambda route: route.continue_() if held else held.append(route))
@@ -199,7 +198,7 @@ def test_a_request_during_the_change_does_not_sign_out(signed_in, watch):
     expect(page.get_by_role("status")).to_contain_text(CHANGED)
     held[0].continue_()
     expect(page).to_have_title(re.compile("running"))
-    expect(heading(page, "Account")).to_be_visible()
+    account_is_shown(page)
 
 
 def test_a_new_password_that_does_not_fit(site, signed_in, watch):
@@ -224,12 +223,11 @@ def test_a_new_password_that_does_not_fit(site, signed_in, watch):
     expect(page.get_by_role("alert").filter(has_text=WRONG)).to_be_visible()
     expect(page.get_by_label("Old password")).to_be_focused()
     page.reload()
-    expect(heading(page, "Account")).to_be_visible()
+    account_is_shown(page)
 
 
 def test_the_sign_in_ends_while_the_form_is_open(site, signed_in, watch):
     page = signed_in("anna", "#/account")
-    expect(heading(page, "Account")).to_be_visible()
     site.store.accounts.reset_password("anna")
     watch.expect(401, CHANGE)
     change(page, PASSWORDS["anna"], NEW)
@@ -245,7 +243,6 @@ def test_make_and_revoke_a_key(site, signed_in):
     dialog = page.get_by_role("dialog")
     expect(dialog).to_be_visible()
     key = dialog.get_by_label("Key", exact=True).input_value()
-    assert site.store.accounts.identify(key).user == "anna"
     lines = dialog.get_by_label("PowerShell lines").input_value()
     assert lines.splitlines() == [
         f'[Environment]::SetEnvironmentVariable("LOCALMASON_URL", "{site.url}", "User")',
@@ -269,6 +266,7 @@ def test_make_and_revoke_a_key(site, signed_in):
 
     row = page.get_by_role("row").filter(has_text="main-pc")
     expect(row.get_by_role("cell").nth(2)).to_have_text("never")
+    assert site.store.accounts.identify(key).user == "anna"  # which is a use of it
     revoke = row.get_by_role("button", name="Revoke main-pc")
     revoke.click()
     expect(page.get_by_role("dialog")).to_contain_text("main-pc")

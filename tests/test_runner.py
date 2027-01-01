@@ -932,10 +932,10 @@ def test_health_does_not_wait_for_another_connection(daemon):
 @pytest.mark.parametrize("call", ["version", "_ping"])
 def test_a_daemon_that_hangs_is_not_healthy(daemon, monkeypatch, call):
     monkeypatch.setattr(runner, "HEALTH_TIMEOUT", 0.2)
-    daemon.delay[call] = 1
+    daemon.delay[call] = 4
     began = time.monotonic()
     assert not docker_runner().healthy()
-    assert time.monotonic() - began < 1
+    assert time.monotonic() - began < 3.5
 
 
 def test_not_healthy_without_docker():

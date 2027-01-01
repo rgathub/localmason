@@ -3,7 +3,7 @@
 import re
 
 import pytest
-from conftest import PASSWORDS, SESSION, TOKEN
+from conftest import PASSWORDS, SESSION, TOKEN, account_is_shown
 from playwright.sync_api import expect
 from test_engine import until
 
@@ -183,7 +183,7 @@ def test_remember(site, new_page):
 def test_sign_out(site, page):
     page.goto(f"{site.url}/#/account")
     sign_in(page, "anna", remember=True)
-    expect(heading(page, "Account")).to_be_visible()
+    account_is_shown(page)
     token = stored(page)[1]
     assert site.store.accounts.identify(token).user == "anna"
     page.get_by_role("button", name="Sign out").click()
@@ -227,7 +227,6 @@ def test_sign_out_is_shown_at_once(signed_in, watch, hold, next_one):
 
 def test_a_refresh_that_is_answered_after_signing_out(signed_in, hold):
     page = signed_in("admin", "#/account")
-    expect(heading(page, "Account")).to_be_visible()
     held = hold(page, SESSION, "GET")
     page.evaluate("() => { import('/page/app.js').then(app => app.refresh()).catch(() => 0) }")
     held.wait()
@@ -268,12 +267,11 @@ def test_the_server_is_away_at_the_start(site, signed_in):
     page.reload()
     expect(page.get_by_text("The server does not answer. Trying again…")).to_be_visible()
     page.unroute(f"**{SESSION}")
-    expect(heading(page, "Account")).to_be_visible()
+    account_is_shown(page)
 
 
 def test_the_start_waits_as_long_as_the_server_wants(signed_in, watch):
     page = signed_in("anna", "#/account")
-    expect(heading(page, "Account")).to_be_visible()
     watch.expect(503, SESSION)
     asked = []
 
@@ -290,7 +288,7 @@ def test_the_start_waits_as_long_as_the_server_wants(signed_in, watch):
     assert len(asked) == 1
     page.unroute(f"**{SESSION}")
     page.clock.run_for(2000)
-    expect(heading(page, "Account")).to_be_visible()
+    account_is_shown(page)
 
 
 def test_addresses_and_menu(signed_in):

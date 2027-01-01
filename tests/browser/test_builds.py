@@ -4,6 +4,7 @@ import re
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from conftest import account_is_shown
 from playwright.sync_api import expect
 from test_engine import until
 from test_page_signin import heading
@@ -210,7 +211,6 @@ def test_an_admin_who_became_a_user(site, builds, signed_in, watch, seen):
 
 def test_nothing_is_said_before_it_is_known(signed_in, hold):
     page = signed_in("anna", "#/account")
-    expect(heading(page, "Account")).to_be_visible()
     held = hold(page, QUEUE, "GET")
     page.get_by_role("link", name="Builds").click()
     held.wait()
@@ -256,7 +256,7 @@ def test_a_late_answer_shows_nothing(site, builds, signed_in, hold):
     page.get_by_role("link", name="Account").click()
     held.release()
     expect(page.get_by_role("status")).to_have_text("")
-    expect(heading(page, "Account")).to_be_visible()
+    account_is_shown(page)
 
 
 def test_an_older_answer_does_not_win(site, builds, signed_in):
@@ -360,7 +360,7 @@ def test_the_list_asks_nothing_more_once_it_is_left(builds, signed_in, hold):
     look(page)
     held.wait()
     page.get_by_role("link", name="Account").click()
-    expect(heading(page, "Account")).to_be_visible()
+    account_is_shown(page)
     asked = sent(page, "GET")
     held.release()
     assert [path for path in asked if path.startswith(BUILDS)] == []

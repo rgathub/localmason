@@ -286,6 +286,15 @@ def page(new_page):
     return new_page()
 
 
+def account_is_shown(page):
+    """Wait for the Account page with its keys. While they load, a sign-in that ends would have
+    them refused, which no test expects."""
+    from playwright.sync_api import expect
+
+    expect(page.get_by_role("heading", name="Account", exact=True)).to_be_visible()
+    expect(page.get_by_text("Loading…")).to_have_count(0)
+
+
 @pytest.fixture
 def signed_in(site, new_page):
     """Opens the page as somebody, without the form."""
@@ -300,6 +309,8 @@ def signed_in(site, new_page):
             "}"
         )
         page.goto(f"{site.url}/{at}")
+        if at == "#/account":
+            account_is_shown(page)
         return page
 
     return signed_in

@@ -3,7 +3,7 @@
 import re
 
 import pytest
-from conftest import SESSION, TOKEN
+from conftest import SESSION, TOKEN, account_is_shown
 from playwright.sync_api import expect
 from test_builds import QUEUE, look
 from test_engine import until
@@ -428,7 +428,7 @@ def test_a_late_secret_does_not_show(site, signed_in, hold, at, path, start, oth
     start(page)
     held.wait()
     page.get_by_role("link", name="Account").click()
-    expect(heading(page, "Account")).to_be_visible()
+    account_is_shown(page)
     title = "Account"
     if other:
         site.store.accounts.create_user("carl", Role.ADMIN, password=NEW)
@@ -452,7 +452,7 @@ def test_a_change_is_not_sent_in_the_name_of_another(site, signed_in, hold):
     press(page, "Save")
     held.wait()
     page.get_by_role("link", name="Account").click()
-    expect(heading(page, "Account")).to_be_visible()
+    account_is_shown(page)
     held.release()
     assert "PATCH" not in sent
     assert account(site, "anna").projects == ("example", "local")
@@ -824,7 +824,6 @@ def test_a_late_answer_changes_nothing_in_another_view(site, signed_in, hold, me
 
 def test_an_account_that_loads_after_its_view_has_gone(signed_in, hold):
     page = signed_in("admin", "#/account")
-    expect(heading(page, "Account")).to_be_visible()
     held = hold(page, API + "/users", "GET")
     page.evaluate("location.hash = '#/users/anna'")
     held.wait()
