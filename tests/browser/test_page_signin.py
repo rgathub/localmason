@@ -189,7 +189,7 @@ def test_sign_out(site, page):
     page.get_by_role("button", name="Sign out").click()
     expect(heading(page, "Sign in")).to_be_visible()
     assert stored(page) == [None, None]
-    assert site.store.accounts.identify(token) is None
+    until(lambda: site.store.accounts.identify(token) is None)  # the form does not wait for it
     expect(page.get_by_text("You were signed out.")).to_be_hidden()
     sign_in(page, "admin")  # who may be somebody else, so not where the other one was
     expect(heading(page, "Builds")).to_be_visible()

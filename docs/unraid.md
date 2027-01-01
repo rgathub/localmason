@@ -269,15 +269,18 @@ proxy or tunnel. To use another port, change the first number: `-p 8095:8090`, a
 Open the server's address in a browser, such as `http://server:8090`. It also works on a phone. What is where:
 
 - **Builds** shows what runs, what waits and the recent builds. Open a build for its command, its result and its
-  log, which follows the output. You can cancel a build, and save its whole log as a file.
+  log, which follows the output. "Cancel" stops a build, after a question, and "Download whole log" saves its log as a
+  file. "Start again", for a finished build from GitHub, fills in the form for a new one.
 - **New build**, among the builds, starts a command on a branch, tag or commit of the project's GitHub repository.
-  "Has it passed?" asks the same as `localmason check`. Files from your PC can only be sent with `localmason run`.
+  "Has it passed?" asks the same as `localmason check`. Files from your PC can only be sent with `localmason run`: for a
+  project without a GitHub repository, the form shows the command to copy.
 - **Account** has your keys and your password.
 - **Users**, only for admins, has the accounts with their roles, projects and keys.
 
 Admins also see how much of the server is in use, and can do two things with the queue. "Move to front" lets a
 waiting build start before all others. "Pause queue" lets running builds finish and starts no others until an admin
-resumes it, also after a restart of the server. New builds can still be sent, and say that `the queue is paused`.
+presses "Resume queue", also after a restart of the server. New builds can still be sent, and say
+that `the queue is paused`.
 
 A sign-in lasts until you close the tab, and 12 hours at most. With "Remember on this device" it lasts 30 days. Use
 that only on a device of your own, and sign out when you no longer need it.
@@ -326,7 +329,8 @@ scp root@server:/mnt/cache/appdata/localmason/caddy/data/caddy/pki/authorities/l
 certutil -user -addstore Root root.crt
 ```
 
-- On a phone, install the same file `root.crt` as a CA certificate in the settings, or the warning stays.
+- On a phone, install the same file `root.crt` as a CA certificate in the settings, or the warning stays. An
+  iPhone also needs full trust switched on for it, under Settings, General, About, Certificate Trust Settings.
 - From then on, the device trusts whatever is signed with the key in `caddy/data`, for any website. So let nobody read
   that folder.
 - Run `docker network connect localmason-web localmason` again each time that you make the server's container anew,
@@ -490,9 +494,9 @@ Do these once the new version runs:
 
 - Your keys go on working, and nothing has to change on your PCs. At its first start, the new version makes the
   account `admin`, which gets all keys and builds. From then on, a key sees only its owner's builds.
-- Replace the default password of that account at once, with only items 1 to 3 of
-  [step 8](#8-secure-the-admin-and-create-a-key), or with `user reset` if the server refuses the sign-in from there.
-  **Do not empty the folder `data`,** which has your builds and keys. Then look at the accounts and at the keys of
+- Replace the default password of that account at once. **Do not empty the folder `data`, whatever item 2 says:** it
+  has your builds and keys. Follow only items 1 to 3 of [step 8](#8-secure-the-admin-and-create-a-key), or use
+  `user reset` if the server refuses the sign-in from there. Then look at the accounts and at the keys of
   `admin`. If the default password is wrong, or there is another account or a key that you do not know, somebody was
   there before you. [Go back](#go-back) then, and upgrade again.
 - If some keys are used by other people, make an account for each person and give it their keys, under **Users** or
@@ -606,7 +610,8 @@ memory = "4g"
 In the run command, change the name to `--name localmason-dev`, the port to `-p 8091:8090`, and the folders to
 those in `/mnt/cache/appdata/localmason-dev`. It has its own accounts and keys, and starts with the default password
 too: do step 8 for it as well, at `http://SERVER:8091`, or with `docker exec localmason-dev` in place of
-`docker exec localmason`.
+`docker exec localmason`. Where step 8 says to remove the container and empty the folder `data`, that means
+`localmason-dev` and `/mnt/cache/appdata/localmason-dev/data`, and never those of the real server.
 
 The instance name is part of the name and labels of its build containers, such as
 `localmason-build-7-1-dev`, so neither server touches the builds of the other. Never run two servers with the
