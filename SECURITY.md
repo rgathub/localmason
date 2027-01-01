@@ -30,6 +30,9 @@ are in scope:
   or a limit that the configuration does not give it;
 - a build that reads the keys, the GitHub token, or the files and logs of other
   builds from the server's data folder;
+- a command, log, name or other text that runs as a script in the web page, or makes
+  it load something from elsewhere;
+- another website that uses somebody's sign-in on the web page;
 - uploaded files that are written outside the build's workspace;
 - a server that touches containers other than its own;
 - a password, key, sign-in or the GitHub token in a log, an error message or a build;
@@ -58,6 +61,24 @@ not trust:
 - Passwords and keys travel unencrypted, so whoever can read the network traffic
   can use them.
 - Whoever can use Docker on the server can see and change everything.
+
+## The web page
+
+- It comes over plain HTTP, like all else. Whoever can read the network traffic can
+  read names, passwords, keys and sign-ins, and whoever can change it can change the
+  page itself. Use a password that you use nowhere else. The guide shows how to put
+  [HTTPS in front](docs/unraid.md#https-with-a-proxy), and what that changes.
+- After signing in, the browser keeps a token, and no cookie. It is gone when the tab
+  is closed, or with "Remember on this device" stays until you sign out. It is valid
+  for 12 hours, or for 30 days if remembered. Whoever can use that browser meanwhile,
+  or read its storage, has the rights of the account. Signing out ends the token on
+  the server too, and a new password ends all others of the account.
+- The files of the page can be read without a key and hold no data. Their
+  Content-Security-Policy allows only scripts, styles and connections of the server
+  itself, nothing inline, and no other site that frames the page. What comes from
+  builds is shown as text only.
+- Nobody can sign in from the network of builds. Behind a proxy the server cannot
+  tell who is a build, so builds can try passwords there.
 
 Known limits, which the README lists under *Risks that you accept*, and the ones
 above are not vulnerabilities.
