@@ -367,7 +367,7 @@ class DockerRunner(Runner):
             if message := (result.get("Error") or {}).get("Message"):
                 raise RunnerError(f"Docker could not wait for build {build_id}: {message}")
             state = self._state(container_id)
-            if result["StatusCode"] == 137:
+            if result["StatusCode"] == 137 and not state["OOMKilled"]:
                 state = self._with_late_oom(container_id, state)
             return StepResult(
                 result["StatusCode"], state["OOMKilled"], _finish_time(state["FinishedAt"])

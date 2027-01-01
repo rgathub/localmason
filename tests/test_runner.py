@@ -627,6 +627,14 @@ def test_an_error_while_docker_is_asked_again_keeps_the_result(daemon):
     assert result.finished_at == datetime(2026, 12, 31, 10, 20, 30, 0, UTC)
 
 
+def test_a_reason_that_is_known_at_once_needs_no_other_connection(daemon, monkeypatch):
+    daemon.ours("", 7, 1, status="running", exit_code=137, oom=True)
+    asked = docker_runner()
+    asked._client()
+    monkeypatch.setattr(runner.docker, "from_env", lambda **_: pytest.fail("connected again"))
+    assert asked.wait(7, 1) == StepResult(137, True)
+
+
 def test_a_slow_docker_is_asked_again_only_within_the_limit(daemon, monkeypatch):
     monkeypatch.setattr(runner, "OOM_WAIT", 0.5)
     daemon.ours("", 7, 1, status="running", exit_code=137)
