@@ -40,7 +40,7 @@ from localmason.protocol import (
     State,
 )
 from localmason.server.account_api import account_routes
-from localmason.server.accounts import AccountError, Caller, NoSuchUser
+from localmason.server.accounts import DEFAULT_ADMIN, AccountError, Caller, NoSuchUser
 from localmason.server.admin import DEFAULT_CONFIG
 from localmason.server.config import Config, ConfigError, check_own_limits, load_config
 from localmason.server.database import DATABASE_NAME
@@ -597,6 +597,14 @@ def _run() -> None:
         closing(Store(config.data_dir / DATABASE_NAME)) as store,
         listen(host, port) as sock,
     ):
+        store.accounts.create_default_admin()
+        if store.accounts.has_default_password():
+            logger.warning(
+                "the account %s still has the default password, so anybody on the network can take "
+                "it over: sign in and choose another, or run: localmason-admin user reset %s",
+                DEFAULT_ADMIN,
+                DEFAULT_ADMIN,
+            )
         engine = Engine(
             config,
             store,

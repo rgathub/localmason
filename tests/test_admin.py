@@ -207,6 +207,16 @@ def test_disable_and_enable(people, accounts, capsys):
     assert not accounts.user("bob").disabled and accounts.identify(key)
 
 
+def test_enable_warns_of_the_default_password(accounts, capsys):
+    accounts.create_default_admin()
+    accounts.create_user("anna", Role.ADMIN)
+    done(capsys, "user", "disable", "admin")
+    _, _, err = run(capsys, "user", "enable", "admin")
+    assert "default password" in err and "localmason-admin user reset admin" in err
+    run(capsys, "user", "reset", "admin")
+    assert run(capsys, "user", "enable", "admin")[2] == ""
+
+
 @pytest.mark.parametrize("args", [["disable", "ANNA"], ["role", "anna", "user"]])
 def test_the_last_admin_stays(people, accounts, capsys, args):
     assert "anna is the last enabled admin" in refused(capsys, "user", *args)

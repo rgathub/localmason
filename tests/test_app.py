@@ -1714,7 +1714,31 @@ def program(tmp_path):
 
 def new_key(data):
     with closing(Store(data / "localmason.db")) as store:
-        return store.accounts.create_key("laptop")
+        return store.accounts.create_key("laptop", "admin")
+
+
+def test_the_program_makes_a_default_admin_who_has_to_choose_a_password(program):
+    warning = "the account admin still has the default password"
+    started = program()
+    url = f"http://127.0.0.1:{started.port()}/api/v1"
+    with httpx.Client(base_url=url, trust_env=False, timeout=PATIENCE) as client:
+        default, chosen = "localmason", "a password of the owner"
+        answer = client.post("/session", json={"name": "admin", "password": default}).json()
+        assert answer["session"]["must_change_password"]
+        signed_in = bearer(answer["token"])
+        assert client.get("/users", headers=signed_in).status_code == 403
+        change = {"old": default, "new": chosen}
+        answer = client.post("/session/password", json=change, headers=signed_in).json()
+        users = client.get("/users", headers=bearer(answer["token"])).json()
+        assert [user["name"] for user in users] == ["admin"]
+    started.stop()
+    code, output = started.ended()
+    assert code == 0 and warning in output
+    again = program()
+    again.port()
+    again.stop()
+    code, output = again.ended()
+    assert code == 0 and warning not in output
 
 
 @pytest.mark.parametrize("hang", [False, True])

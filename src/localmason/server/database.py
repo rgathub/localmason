@@ -53,8 +53,8 @@ CREATE TABLE IF NOT EXISTS builds (
     stopping INTEGER NOT NULL DEFAULT 0
 )
 """
-# Each entry leads to the next version, the first one from version 0. That is a database of 0.1.0,
-# or a new one, which gets the tables of 0.1.0 first so that both take the same way.
+# Each entry leads to the next version, the first one from version 0. That is a database from before
+# accounts, or a new one, which gets the same tables first so that both take the same way.
 # An entry never changes once it is released.
 _UPGRADES = (
     (

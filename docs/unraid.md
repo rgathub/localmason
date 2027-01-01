@@ -51,7 +51,7 @@ tar -xf localmason.tar -C source
 
 ```text
 cd /mnt/cache/appdata/localmason/source
-docker build -t localmason:0.2.0 .
+docker build -t localmason:0.1.0 .
 ```
 
 Your projects need images too. This repository has one for Java and one for PanelGlide, and official images
@@ -96,7 +96,7 @@ found. It never falls back to another network. Create the network again, restart
 
 ### Change a network that you already have
 
-This is for a network that was made without the option above, such as one made for version 0.1.0. To see how
+This is for a network that was made without the option above, such as one made for a server without accounts. To see how
 yours is set:
 
 ```text
@@ -136,7 +136,7 @@ nano config/localmason.toml
   mounts as `/data`.
 - `network` is the network of builds. Set it to `"localmason"` if you made one in step 4.
 - `sign_in_from_host` stays `false` on Unraid and on other Linux machines. Docker Desktop and the like need
-  `true`: see [who can sign in](#who-can-sign-in).
+  `true`, but only after step 8: see [who can sign in](#who-can-sign-in).
 - `[limits]` says how much LocalMason may use in all. The example has 14 CPUs and 32 GB: change that to what
   your machine can spare.
 - `[projects.…]` are your projects. Delete the examples that you do not need. See [projects.md](projects.md).
@@ -175,15 +175,15 @@ docker run -d --init --name localmason --restart unless-stopped \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v /mnt/cache/appdata/localmason/data:/data \
   -v /mnt/cache/appdata/localmason/config:/config:ro \
-  localmason:0.2.0
+  localmason:0.1.0
 ```
 
 Leave out the `--env-file` line if you have no token.
 
 If you use Docker Compose, [docker-compose.yml](../docker-compose.yml) does the same: run
-`docker compose up -d --build` in the folder `source`, after steps 1 to 6 and after each upgrade of the source. It
-builds the image under the version that the file names, and older images stay. It reads the token from `server.env`
-if that file is there.
+`docker compose up -d --build` in the folder `source`, after steps 1 to 6. It builds the image under the name in the
+line `image:`. For an [upgrade](#upgrade), that name has to be a new one, or the old image loses it. It reads the
+token from `server.env` if that file is there.
 
 - `--cpus` and `--memory` must not be more than `server_cpus` and `server_memory` in the configuration. The
   server refuses to start without these limits, because the limit for LocalMason as a whole counts on them.
@@ -202,19 +202,33 @@ curl http://localhost:8090/api/v1/health
 The second command should print `{"status":"ok"}`. `docker ps` shows `healthy` after a minute or so. It shows
 `unhealthy` also if the server runs and Docker does not answer it.
 
-## 8. Create the first admin and a key
+## 8. Secure the admin and create a key
 
-Each person has an account, and each PC or session has a key of its owner's account. Make an admin account
-for yourself, with a name of your choice in place of `your-name`, and then a key for your PC:
+Each person has an account, and each PC or session has a key of its owner's account. A new server starts with
+one account, the admin `admin` with the password `localmason`. Everybody knows that password, so it is good only
+for choosing another one at the first sign-in. **Until that is done, anybody on your network can do it before you
+and take the server over.** The web page for signing in does not exist yet, so replace the password now with the
+first command. The second makes a key for your PC:
 
 ```text
-docker exec localmason localmason-admin user create your-name --admin
-docker exec localmason localmason-admin key create my-pc --user your-name
+docker exec localmason localmason-admin user reset admin
+docker exec localmason localmason-admin key create my-pc --user admin
 ```
 
-The first command prints a password and the second a key. Each is shown only this once. The server keeps no
-more than a hash of them. Keep the key for step 9. You do not need the password yet: it is for signing in, and
-the web page for that does not exist yet. `user reset` gives you a new one at any time.
+The first command prints a new password, which you also have to change when you first sign in, and the second a
+key. Each is shown only this once. The server keeps no more than a hash of them. Keep the key for step 9. If you
+lose the password, run `user reset` again. As long as the default password works, the server writes a warning to
+its log at each start.
+
+Then make sure that nobody was there before you. A new password does not remove what somebody else has made:
+
+```text
+docker exec localmason localmason-admin user list
+docker exec localmason localmason-admin key list
+```
+
+A new server shows only the account `admin` and your own key. If there is anything else, somebody took the server
+over: stop and remove the container, empty the folder `data`, and go on from step 7.
 
 - A **user** may send builds to the projects that you allow, and sees, follows and cancels only their own
   builds.
@@ -299,7 +313,8 @@ refused too. This also refuses a sign-in from the Docker host itself: use anothe
 With Docker Desktop and the like, every PC looks like that gateway. A sign-in is then refused with a message
 that names `sign_in_from_host`. To allow it, set `sign_in_from_host = true` in the configuration. If the line
 is not there yet, add it above `[limits]`. Then restart the server. The price is that builds can then try
-passwords, and that all PCs that look like the gateway share the waits after wrong passwords.
+passwords, and that all PCs that look like the gateway share the waits after wrong passwords. So replace the
+default password of `admin` first.
 
 After 5 wrong passwords for one name from one address, the next tries from there have to wait, up to 1 minute
 each. Behind a proxy for HTTPS the server sees only the proxy's address, so it cannot tell builds from PCs.
@@ -323,10 +338,13 @@ builds would end in error, and their containers would stay and go on outside the
 
 ## Upgrade
 
-If you come from version 0.1.0, also read [what is new for you](#from-version-010) before you begin.
+If your server has no accounts yet, also read [what is new for you](#from-a-server-without-accounts) before you
+begin. `docker exec localmason localmason-admin user list` then ends with an error, or prints nothing.
 
 On your PC, make and copy the new `localmason.tar` as in step 2. Then, on the server, unpack it into an empty
-`source` folder and build the image under its new version, here 0.2.0:
+`source` folder and build the image under a name that the old one does not have. Here 0.2.0 stands for the new
+version. If its number has not changed, which `pyproject.toml` tells, add the date to it, such as
+`0.1.0-2030-01-31`, and use that wherever 0.2.0 stands below:
 
 ```text
 rm -rf /mnt/cache/appdata/localmason/source &&
@@ -355,8 +373,9 @@ can go on: `docker start localmason`. If the new version runs already, the upgra
 try again, delete the folder `copying` if it is there. If you upgrade again after going back, first rename
 `before-0.2.0` and `after-0.2.0`.
 
-After `DONE`, run the command of step 7 with the new version. Keys, builds and logs are in `data` and stay. Builds
-that run go on meanwhile.
+After `DONE`, run the command of step 7 with the new version. With Docker Compose, first put the new name into the
+line `image:` of `docker-compose.yml` in the new `source` folder, each time that you upgrade. Keys, builds and logs
+are in `data` and stay. Builds that run go on meanwhile.
 
 Update the client on each PC as well, in the same copy of the repository:
 
@@ -368,7 +387,7 @@ uv tool install --reinstall .
 server's. If a newer client asks for something that the server does not know yet, the server refuses the build and
 names it.
 
-### From version 0.1.0
+### From a server without accounts
 
 The new version has accounts, and changes the database when it first starts. **An older server must not open
 the changed database.** To return to the old version, follow [Go back](#go-back), which puts your copy from
@@ -376,11 +395,12 @@ before the upgrade in place.
 
 Do these once the new version runs:
 
-- Your keys go on working, and nothing has to change on your PCs. Until there is an admin, they see all builds
-  as before.
-- Make the first admin with the first command of [step 8](#8-create-the-first-admin-and-a-key), `user create`.
-  Skip the second, as you have keys. That account gets all keys and builds. From then on, a key sees only its
-  owner's builds.
+- Your keys go on working, and nothing has to change on your PCs. At its first start, the new version makes the
+  account `admin`, which gets all keys and builds. From then on, a key sees only its owner's builds.
+- Replace the default password of that account at once, with the first command of
+  [step 8](#8-secure-the-admin-and-create-a-key), `user reset`. Skip the second, as you have keys. Then look at
+  `user list` and `key list`, as it says there. If there is an account other than `admin`, or a key that you do not
+  know, somebody was there before you: [go back](#go-back), and upgrade again.
 - If some keys are used by other people, make an account for each person and give it their keys. Name after
   `--project` every project that they send builds to. Until you have done this, their key counts as yours.
 
@@ -403,7 +423,7 @@ runs, as the workspaces are moved away too.
 - Accounts and keys that were made since then are gone.
 - Keys that were revoked since then work again, and so do accounts that were disabled.
 - Passwords, roles and allowed projects are as they were then.
-- Version 0.1.0 has no accounts. If you go back to it, every key sees and can do everything again.
+- If you go back to a version without accounts, every key sees and can do everything again.
 
 ```text
 cd /mnt/cache/appdata/localmason &&
@@ -431,8 +451,8 @@ is no container `localmason`, leave out the line that stops it. After `STOPPED`,
 
 After `DONE`, run the command of step 7, but name the old version in its last line, such as `localmason:0.1.0`. The
 new version would upgrade the restored database again. With Docker Compose, put the old image into the line `image:`
-of `docker-compose.yml`, and run `docker compose up -d --no-build`. For version 0.1.0 that image is `localmason`, if
-Compose built it. Then:
+of `docker-compose.yml`, and run `docker compose up -d --no-build`. For a version without accounts that image is
+`localmason`, if Compose built it. Then:
 
 - Revoke again the keys that must not work. If the old version has accounts, also disable again those that must not
   work. Do this before you tell anybody that the server is back. `docker exec localmason localmason-admin key list`
@@ -487,7 +507,8 @@ memory = "4g"
 ```
 
 In the run command, change the name to `--name localmason-dev`, the port to `-p 8091:8090`, and the folders to
-those in `/mnt/cache/appdata/localmason-dev`. It has its own accounts and keys.
+those in `/mnt/cache/appdata/localmason-dev`. It has its own accounts and keys, and starts with the default password
+too: do step 8 for it as well, with `docker exec localmason-dev` in place of `docker exec localmason`.
 
 The instance name is part of the name and labels of its build containers, such as
 `localmason-build-7-1-dev`, so neither server touches the builds of the other. Never run two servers with the
@@ -503,7 +524,7 @@ docker ps -a --filter label=localmason.build
 
 The second command lists containers of builds that are still there. Names that end in an instance name belong
 to another server. Remove yours with `docker rm -f NAME`. Then remove the images with
-`docker image rm localmason:0.2.0`, and the same for older versions and for those of your projects.
+`docker image rm localmason:0.1.0`, and the same for other versions and for those of your projects.
 
 If you made a network for builds, remove it with `docker network rm localmason`.
 

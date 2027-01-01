@@ -1,6 +1,6 @@
 # Users, files from builds, and a web page: design
 
-Three additions to LocalMason, designed and delivered together as version 0.2.0. Decisions marked **(my call)** were
+Three additions to LocalMason, designed together. Decisions marked **(my call)** were
 made by the designer and not by the owner.
 
 ## Why
@@ -94,9 +94,12 @@ used, to the day.
 
 ## The first admin, and the upgrade
 
-`localmason-admin user create NAME --admin`, run in the server container, makes the first admin and prints the one-time
-password. The same command is the way back in whatever happened on the page: `user reset`, `user enable`, `user
-disable`, `user role`, `user projects` and `user list`. It can also make more admins. `key create`, `key list` and `key
+A server without any account makes one when it starts: the admin `admin` with the password `localmason`. As everybody
+knows that password, a sign-in with it can do nothing but choose another one, and the log warns at each start until that
+is done. (Decided by the owner on 2027-01-01. Until the password is changed, anybody on the network can take the account
+over.) `localmason-admin user create NAME --admin`, run in the server container, makes further admins and prints a
+one-time password. The same command is the way back in whatever happened on the page: `user reset`, `user enable`, `user
+disable`, `user role`, `user projects` and `user list`. `key create`, `key list` and `key
 revoke` get `--user NAME`. Once there is an admin, `key create` needs it, so that no key is without an owner.
 
 Keys and builds from before the upgrade have no owner. Until there is an admin, those keys work with builds as they do
@@ -322,7 +325,7 @@ read it afterwards, so the upgrade guide's copy of the data folder is the way ba
 ## Setting it up
 
 `docs/unraid.md` gets steps for the first admin and for the artifacts folder and its mount, and a part about the page.
-`docker-compose.yml` gets the mount. An upgrade to 0.2.0 recreates the server container, which the guide already
+`docker-compose.yml` gets the mount. The upgrade recreates the server container, which the guide already
 describes. Queued builds stay, and running ones go on.
 
 The three parts are built and merged in order: users, files, page. Each works without the next.
@@ -332,7 +335,7 @@ The three parts are built and merged in order: users, files, page. Each works wi
 - **Users:** every address with no key, a wrong one, a key, a user, another user and an admin, from the same table as
   the rules. Disabled accounts with open connections, the last admin, one-time passwords, many wrong passwords, and two
   admins changing the same account. Disabling an account or taking away a project while an upload is under way. Two
-  builds that try to reach each other. A database of version 0.1.0 with keys, queued and running builds.
+  builds that try to reach each other. A database from before accounts with keys, queued and running builds.
 - **Files:** missing path, limits, links out of the workspace, a folder that is swapped for a link while it is read, a
   full disk, a lost mount, a share that hangs, a restart or reboot while collecting, and cancelling meanwhile. In each,
   the build's result is right.

@@ -33,7 +33,7 @@ def contents(path):
 
 
 def old_builds(path):
-    """The builds in all columns of 0.1.0."""
+    """The builds in all columns from before accounts."""
     with closing(sqlite3.connect(path)) as db:
         db.row_factory = sqlite3.Row
         rows = [dict(row) for row in db.execute("SELECT * FROM builds ORDER BY id")]

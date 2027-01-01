@@ -73,8 +73,7 @@ localmason check HEAD --project example -- python -m pytest
 | `check` | Asks whether a command has passed on exactly the files of a commit, with the project's present settings |
 
 A key belongs to an account, and these commands know only the builds of that account, also `check`. The build
-of another user is like one that does not exist. Until the first admin is made, keys have
-no account and see all builds.
+of another user is like one that does not exist.
 
 Everything after the first `--` is the command, and it is passed on unchanged. No shell reads it on the
 server. For shell features, run a shell: `-- sh -c "make && make test"`.

@@ -12,7 +12,7 @@ from contextlib import closing
 from importlib.metadata import version
 from pathlib import Path
 
-from localmason.server.accounts import AccountError, Accounts, Key, Role, User
+from localmason.server.accounts import DEFAULT_ADMIN, AccountError, Accounts, Key, Role, User
 from localmason.server.config import Config, ConfigError, load_config
 from localmason.server.database import DATABASE_NAME
 from localmason.server.store import Store
@@ -106,6 +106,12 @@ def _user_reset(args: argparse.Namespace, store: Store, config: Config) -> None:
 def _user_enable(args: argparse.Namespace, store: Store, config: Config) -> None:
     user = store.accounts.change_user(args.name, disabled=False)
     print(f"Enabled {user.name}.")
+    if user.name == DEFAULT_ADMIN and store.accounts.has_default_password():
+        print(
+            f"{user.name} still has the default password, which everybody knows. "
+            f"Replace it now: localmason-admin user reset {user.name}",
+            file=sys.stderr,
+        )
 
 
 def _user_disable(args: argparse.Namespace, store: Store, config: Config) -> None:

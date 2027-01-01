@@ -52,6 +52,9 @@ not trust:
   unless their network is made as [the guide](docs/unraid.md#4-make-a-network-for-builds) says.
 - All users share one queue and the machine's limits, so one can make the others
   wait.
+- A new server has the admin `admin` with the password `localmason`. Until that is
+  changed, whoever can reach the server can take the account over. A new password
+  does not remove the accounts and keys that they made, so look at both lists.
 - Passwords and keys travel unencrypted, so whoever can read the network traffic
   can use them.
 - Whoever can use Docker on the server can see and change everything.

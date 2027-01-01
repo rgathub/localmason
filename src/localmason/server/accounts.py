@@ -25,6 +25,7 @@ from localmason.server.passwords import (
     one_time_password,
 )
 
+DEFAULT_ADMIN, DEFAULT_PASSWORD = "admin", "localmason"  # which a new server starts with
 KEYS_PER_USER = 50
 SIGN_IN = timedelta(hours=12)
 REMEMBERED = timedelta(days=30)
@@ -218,14 +219,16 @@ class Accounts:
         role: Role,
         projects: Iterable[str] = (),
         *,
+        password: str | None = None,
         check: Callable[[], None] = lambda: None,
     ) -> str:
-        """Return a one-time password. The first admin gets all keys and builds without an owner.
+        """Return a one-time password, which is random unless one is given. The first admin gets
+        all keys and builds without an owner.
 
         check is called once the password is hashed, and may raise to refuse the change.
         """
         _check_name("user", name)
-        password = one_time_password()
+        password = password or one_time_password()
         stored = hash_password(password)
         with self._db.transaction():
             check()
@@ -247,6 +250,28 @@ class Accounts:
                         f"UPDATE {table} SET user_id = ? WHERE user_id IS NULL", (user_id,)
                     )
         return password
+
+    def create_default_admin(self) -> bool:
+        """Give a server without accounts an admin with a password that everybody knows. It is
+        good only for choosing another. Returns whether it did."""
+
+        def still_none() -> None:
+            if self.users():  # localmason-admin has made one meanwhile
+                raise AccountError("there are accounts already")
+
+        try:
+            still_none()
+            self.create_user(DEFAULT_ADMIN, Role.ADMIN, password=DEFAULT_PASSWORD, check=still_none)
+        except AccountError:
+            return False
+        return True
+
+    def has_default_password(self) -> bool:
+        """Whether anybody could still take over the default admin. Takes as long as a sign-in."""
+        row = self._find(DEFAULT_ADMIN)
+        if row is None or row["disabled"] or not row["must_change"]:
+            return False
+        return check_password(DEFAULT_PASSWORD, row["password"])
 
     def change_user(
         self,
