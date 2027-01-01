@@ -5,6 +5,7 @@ import socket
 import subprocess
 import tarfile
 import tomllib
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,7 @@ ROOT = Path(__file__).parent.parent
 SETTINGS = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))
 SENT = (
     *("src", "tests", "docs", "examples", "images"),
-    *("README.md", "uv.lock", "Dockerfile", ".dockerignore"),
+    *("README.md", "LICENSE", "uv.lock", "Dockerfile", ".dockerignore"),
 )
 ADDED = ("PKG-INFO", "pyproject.toml", ".gitignore")  # by hatchling itself
 PRIVATE = (
@@ -81,5 +82,9 @@ def test_the_image_gets_all_that_the_package_is_made_from(tmp_path):
     }
     assert copied == allowed
     copy(copied, tmp_path / "context")
-    build(tmp_path / "context", "wheel")
+    with zipfile.ZipFile(build(tmp_path / "context", "wheel")) as package:
+        [licence] = [name for name in package.namelist() if name.endswith("/licenses/LICENSE")]
+        assert package.read(licence) == (ROOT / "LICENSE").read_bytes()
+        [about] = [name for name in package.namelist() if name.endswith("/METADATA")]
+        assert "License-Expression: MIT" in package.read(about).decode().splitlines()
     assert SETTINGS["project"]["readme"] in copied

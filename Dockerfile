@@ -20,7 +20,7 @@ WORKDIR /src
 # --locked: the versions of uv.lock, which are the tested ones, or none.
 COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-dev --extra server --no-install-project
-COPY README.md ./
+COPY README.md LICENSE ./
 COPY src ./src
 RUN uv sync --locked --no-dev --extra server --no-editable
 

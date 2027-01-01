@@ -133,4 +133,6 @@ Read this before you install it.
 
 To work on LocalMason itself: `uv sync`, then `uv run pytest`.
 
-No licence has been chosen yet.
+## Licence
+
+[MIT](LICENSE)

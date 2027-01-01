@@ -3,6 +3,8 @@ name = "localmason"
 version = "0.1.0"
 description = "A self-hosted build server and its command-line client"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.13"
 dependencies = [
     "httpx",
@@ -43,6 +45,7 @@ only-include = [
     "examples",
     "images",
     "README.md",
+    "LICENSE",
     "uv.lock",
     "Dockerfile",
     ".dockerignore",

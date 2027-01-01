@@ -51,7 +51,7 @@ localmason client --HTTP/WebSocket--> localmason server container --Docker socke
 
 Technology **(my call)**: Python 3.13, FastAPI, SQLite. The client is a Python command-line tool installed with `uv tool install`. Both live in one repository, `localmason`, which is planned to be open source.
 
-Because the repository will be public, it holds only generic code, documentation and example configuration. The real configuration, project list, server address, keys and tokens stay outside it, on the server or in environment variables. Commits use the author's GitHub no-reply address. The owner picks a licence before it is published.
+Because the repository will be public, it holds only generic code, documentation and example configuration. The real configuration, project list, server address, keys and tokens stay outside it, on the server or in environment variables. Commits use the author's GitHub no-reply address. It has the MIT licence, which the owner chose.
 
 ## Source
 
