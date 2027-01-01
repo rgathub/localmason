@@ -1274,6 +1274,44 @@ def test_an_account_that_changes_and_still_sees_the_build(server, people, web):
         assert messages(events)[-1]["build"]["state"] == "passed"
 
 
+@pytest.mark.parametrize("when", ["between two checks", "within a check"])
+@pytest.mark.parametrize("change", ["key given", "promoted"])
+def test_a_build_that_stays_visible_is_followed_on(server, people, monkeypatch, change, when):
+    """Although the caller, as it was at the last check, would no longer see it."""
+    server.runner.script(1, 1, block=True)
+    accounts = server.store.accounts
+    bob = accounts.identify(people["bob"])
+    server.engine.submit(files_request(), bob, server.zip())
+    accounts.create_user("dora", Role.USER, ["example"])
+
+    def make_change():
+        if change == "key given":
+            accounts.give_key(bob.credential[1], "dora")
+        else:
+            accounts.change_user("bob", role=Role.ADMIN, projects=[])
+
+    again, changes = accounts.again, [make_change]
+
+    def again_then_change(caller):
+        found = again(caller)
+        if changes:
+            changes.pop()()
+        return found
+
+    with serve(server, key_check=60) as web:
+        if when == "within a check":
+            monkeypatch.setattr(accounts, "again", again_then_change)
+        with web.follow(1, key=people["bob"]) as events:
+            events.recv(PATIENCE)
+            if when == "between two checks":
+                make_change()
+            else:
+                until(lambda: not changes)
+            time.sleep(10 * LIMITS.poll)
+            server.runner.release(1, 1)
+            assert messages(events)[-1]["build"]["state"] == "passed"
+
+
 @pytest.mark.parametrize("first", ["the look", "the check"])
 def test_nothing_is_sent_once_a_check_has_found_the_build_hidden(server, people, first):
     """Also if the answer to a look, which was asked before, comes at the same moment."""

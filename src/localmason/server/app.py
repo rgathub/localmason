@@ -234,8 +234,10 @@ class Follower:
             )
             if self._refusal is not None:
                 return self._refusal
-            if found is None:
-                return await self._close(CLOSE_NO_BUILD, FINISH_CLOSE_PATIENCE)
+            if found is None:  # which may be only because the caller has changed since the check
+                if code := await self._threads.run(self._check):
+                    return await self._close(code, FINISH_CLOSE_PATIENCE)
+                continue
             view, chunk = found
             if view != sent:
                 await self._send({"type": "state", "build": view.model_dump(mode="json")})
@@ -271,12 +273,17 @@ class Follower:
         Leaves it in a field as well, so that nothing more is sent before the loop gets to it.
         """
         caller = self._store.accounts.again(self._caller)
-        if caller is None:
-            self._refusal = CLOSE_BAD_KEY
-        else:
+        while caller is not None:
             self._caller = caller
-            if self._store.visible(self._build_id, caller) is None:
+            if self._store.visible(self._build_id, caller) is not None:
+                return None
+            # The caller and the build may have changed between the two looks, as when a key is
+            # given away. So the build is hidden only from a caller that is still the same.
+            caller = self._store.accounts.again(caller)
+            if caller == self._caller:
                 self._refusal = CLOSE_NO_BUILD
+                return self._refusal
+        self._refusal = CLOSE_BAD_KEY
         return self._refusal
 
     async def _until_gone(self) -> None:
