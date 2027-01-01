@@ -92,8 +92,10 @@ user, also if it belongs to an admin. A **sign-in** with name and password has t
   After wrong passwords the next tries wait, and only two passwords are hashed at once, as each takes 32 MB.
 - Of passwords only a salted scrypt hash is stored, and of keys and sign-ins only a hash. Changes of accounts and
   keys over the API are logged with who made them, and never with a secret. Changes by `localmason-admin` are not.
-- The database is upgraded when it is opened, in one transaction. Keys and builds from before have no owner, and
-  those keys work as before until the first admin is made, who gets them all.
+- The database is upgraded when it is opened, in one transaction. Keys and builds from before have no owner until
+  the first admin is made, who gets them all.
+- A server that starts without any account makes the admin `admin` with a password that everybody knows. A sign-in
+  with it can only choose another password, and the log warns at each start until that is done.
 
 The full design, with the reasons for each limit, is in
 [docs/superpowers/specs](docs/superpowers/specs/2026-12-31-localmason-design.md).

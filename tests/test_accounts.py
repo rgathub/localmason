@@ -624,3 +624,55 @@ def test_hashes_are_computed_outside_of_transactions(accounts, people, monkeypat
     _, caller = sign_in(accounts, "bob", password)
     accounts.change_password(caller, password, PASSWORD)
     assert len(inside) >= 5 and not any(inside)
+
+
+# The default admin
+
+
+def test_the_default_admin_has_to_choose_a_password(accounts):
+    assert accounts.create_default_admin()
+    [admin] = accounts.users()
+    assert (admin.name, admin.role, admin.disabled) == ("admin", Role.ADMIN, False)
+    assert accounts.has_default_password()
+    _, caller = accounts.sign_in("admin", "localmason", False)
+    assert caller.is_admin and caller.must_change_password
+    with pytest.raises(AccountError, match="at least 12 characters"):
+        accounts.change_password(caller, "localmason", "localmason")
+    token = accounts.change_password(caller, "localmason", "a password of the owner")
+    assert not accounts.identify(token).must_change_password
+    assert not accounts.has_default_password()
+    assert accounts.sign_in("admin", "localmason", False) is None
+
+
+def test_the_default_admin_gets_the_keys_from_before(accounts):
+    key = accounts.create_key("laptop")
+    assert accounts.create_default_admin()
+    assert accounts.identify(key).user == "admin"
+    assert accounts.ownerless() == (0, 0)
+
+
+def test_a_server_with_accounts_gets_no_default_admin(accounts, people):
+    before = accounts.users()
+    assert not accounts.create_default_admin()
+    assert accounts.users() == before
+    assert not accounts.has_default_password()
+
+
+def test_the_default_admin_is_made_once(accounts):
+    accounts.create_default_admin()
+    accounts.reset_password("admin")
+    assert not accounts.create_default_admin()
+    assert not accounts.has_default_password()
+    assert accounts.sign_in("admin", "localmason", False) is None
+
+
+def test_an_admin_made_meanwhile_stays_the_only_one(path, accounts, monkeypatch):
+    def hash_slowly(password, hash_password=passwords.hash_password):
+        monkeypatch.setattr(accounts_module, "hash_password", hash_password)
+        with closing(Store(path)) as elsewhere:
+            elsewhere.accounts.create_user("anna", Role.ADMIN)
+        return hash_password(password)
+
+    monkeypatch.setattr(accounts_module, "hash_password", hash_slowly)
+    assert not accounts.create_default_admin()
+    assert [user.name for user in accounts.users()] == ["anna"]

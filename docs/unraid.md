@@ -202,19 +202,23 @@ curl http://localhost:8090/api/v1/health
 The second command should print `{"status":"ok"}`. `docker ps` shows `healthy` after a minute or so. It shows
 `unhealthy` also if the server runs and Docker does not answer it.
 
-## 8. Create the first admin and a key
+## 8. Secure the admin and create a key
 
-Each person has an account, and each PC or session has a key of its owner's account. Make an admin account
-for yourself, with a name of your choice in place of `your-name`, and then a key for your PC:
+Each person has an account, and each PC or session has a key of its owner's account. A new server starts with
+one account, the admin `admin` with the password `localmason`. Everybody knows that password, so it is good only
+for choosing another one at the first sign-in. **Until that is done, anybody on your network can do it before you
+and take the server over.** The web page for signing in does not exist yet, so replace the password now with the
+first command. The second makes a key for your PC:
 
 ```text
-docker exec localmason localmason-admin user create your-name --admin
-docker exec localmason localmason-admin key create my-pc --user your-name
+docker exec localmason localmason-admin user reset admin
+docker exec localmason localmason-admin key create my-pc --user admin
 ```
 
-The first command prints a password and the second a key. Each is shown only this once. The server keeps no
-more than a hash of them. Keep the key for step 9. You do not need the password yet: it is for signing in, and
-the web page for that does not exist yet. `user reset` gives you a new one at any time.
+The first command prints a new password, which you also have to change when you first sign in, and the second a
+key. Each is shown only this once. The server keeps no more than a hash of them. Keep the key for step 9. If you
+lose the password, run `user reset` again. As long as the default password works, the server writes a warning to
+its log at each start.
 
 - A **user** may send builds to the projects that you allow, and sees, follows and cancels only their own
   builds.
@@ -299,7 +303,8 @@ refused too. This also refuses a sign-in from the Docker host itself: use anothe
 With Docker Desktop and the like, every PC looks like that gateway. A sign-in is then refused with a message
 that names `sign_in_from_host`. To allow it, set `sign_in_from_host = true` in the configuration. If the line
 is not there yet, add it above `[limits]`. Then restart the server. The price is that builds can then try
-passwords, and that all PCs that look like the gateway share the waits after wrong passwords.
+passwords, and that all PCs that look like the gateway share the waits after wrong passwords. So replace the
+default password of `admin` first.
 
 After 5 wrong passwords for one name from one address, the next tries from there have to wait, up to 1 minute
 each. Behind a proxy for HTTPS the server sees only the proxy's address, so it cannot tell builds from PCs.
@@ -376,11 +381,10 @@ before the upgrade in place.
 
 Do these once the new version runs:
 
-- Your keys go on working, and nothing has to change on your PCs. Until there is an admin, they see all builds
-  as before.
-- Make the first admin with the first command of [step 8](#8-create-the-first-admin-and-a-key), `user create`.
-  Skip the second, as you have keys. That account gets all keys and builds. From then on, a key sees only its
-  owner's builds.
+- Your keys go on working, and nothing has to change on your PCs. At its first start, the new version makes the
+  account `admin`, which gets all keys and builds. From then on, a key sees only its owner's builds.
+- Replace the default password of that account at once, with the first command of
+  [step 8](#8-secure-the-admin-and-create-a-key), `user reset`. Skip the second, as you have keys.
 - If some keys are used by other people, make an account for each person and give it their keys. Name after
   `--project` every project that they send builds to. Until you have done this, their key counts as yours.
 

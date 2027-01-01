@@ -94,9 +94,12 @@ used, to the day.
 
 ## The first admin, and the upgrade
 
-`localmason-admin user create NAME --admin`, run in the server container, makes the first admin and prints the one-time
-password. The same command is the way back in whatever happened on the page: `user reset`, `user enable`, `user
-disable`, `user role`, `user projects` and `user list`. It can also make more admins. `key create`, `key list` and `key
+A server without any account makes one when it starts: the admin `admin` with the password `localmason`. As everybody
+knows that password, a sign-in with it can do nothing but choose another one, and the log warns at each start until that
+is done. (Decided by the owner on 2027-01-01. Until the password is changed, anybody on the network can take the account
+over.) `localmason-admin user create NAME --admin`, run in the server container, makes further admins and prints a
+one-time password. The same command is the way back in whatever happened on the page: `user reset`, `user enable`, `user
+disable`, `user role`, `user projects` and `user list`. `key create`, `key list` and `key
 revoke` get `--user NAME`. Once there is an admin, `key create` needs it, so that no key is without an owner.
 
 Keys and builds from before the upgrade have no owner. Until there is an admin, those keys work with builds as they do
