@@ -586,6 +586,24 @@ def test_a_refused_change_of_the_queue_changes_nothing(server):
     assert server.store.paused() is None
 
 
+def test_closing_waits_for_what_begins_meanwhile(server):
+    """As when a worker that is about to end still has the containers of old steps removed."""
+    engine, ended = server.engine, threading.Event()
+
+    def late():
+        time.sleep(0.1)
+        ended.set()
+
+    def worker():
+        assert engine._closed.wait(PATIENCE)
+        time.sleep(0.1)
+        engine._spawn("late", late)
+
+    engine._spawn("worker", worker)
+    server.close()
+    assert ended.is_set()
+
+
 def test_what_the_running_builds_use(server):
     config, project = server.config, server.config.projects["example"]
     server.runner.script(1, 1, block=True)

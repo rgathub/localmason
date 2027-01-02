@@ -675,13 +675,19 @@ class Engine:
                     run.log.close()
                 except Exception as error:  # as on a full disk
                     logger.warning("build %s: could not close its log: %s", run.id, error)
-            threads = list(self._threads)
         self._wake.set()
         self._cache_wake.set()
         self._packages_wake.set()
         deadline = time.monotonic() + self._timing.close
-        for thread in threads:
-            thread.join(max(0, deadline - time.monotonic()))
+        waited_for = set()
+        while True:
+            with self._lock:  # again each time, as one of them may just have begun another
+                threads = [thread for thread in self._threads if thread not in waited_for]
+            if not threads:
+                break
+            for thread in threads:
+                thread.join(max(0, deadline - time.monotonic()))
+            waited_for.update(threads)
 
     def _check_open(self) -> None:
         if self._closed.is_set():
