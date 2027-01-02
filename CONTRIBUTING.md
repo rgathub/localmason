@@ -50,7 +50,7 @@ uv run pytest
    sudo env LOCALMASON_TEST_IMAGE="$(docker image inspect -f '{{.Id}}' python:3.13-slim-trixie)" \
      LOCALMASON_TEST_SERVER_IMAGE="$(docker image inspect -f '{{.Id}}' localmason:test)" \
      LOCALMASON_TEST_DATA="$data" LOCALMASON_TEST_HOST_DATA="$data" \
-     .venv/bin/pytest -m docker tests/docker
+     .venv/bin/pytest -m docker tests/docker    # -n 3 --dist loadgroup runs three at a time
    ```
 
 5. If it affects the web page, run its tests in a browser too. They use Playwright's Chromium, or an installed

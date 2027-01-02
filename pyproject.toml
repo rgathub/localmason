@@ -67,6 +67,7 @@ addopts = "-m 'not docker and not browser' --strict-markers"
 markers = [
     "docker: needs a Docker daemon (run on the build server)",
     "browser: needs a browser",
+    "xdist_group: tests that one worker has to take, with --dist loadgroup",
 ]
 
 [tool.ruff]

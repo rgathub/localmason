@@ -627,11 +627,14 @@ WITH_OLD_NAME = pytest.param(
 
 @pytest.mark.parametrize("old_name", [pytest.param(False, id="alone"), WITH_OLD_NAME])
 @pytest.mark.parametrize("block", [True, False])
-def test_builds_find_the_cache_on_a_network_with_names(block, old_name):
+def test_builds_find_the_cache_on_a_network_with_names(block, old_name, request):
     """On a network that somebody made, Docker knows each container by its name. There the cache
     must not be found, as builds can reach it only on its own network."""
     taken = "localmason-packages"
     if old_name:
+        # Otherwise the other test that makes it could be running, and this one would be skipped.
+        alone = "PYTEST_XDIST_WORKER" not in os.environ
+        assert alone or request.config.option.loadgroup, "run pytest -n with --dist loadgroup"
         nobody_has(taken)
     closed = {"com.docker.network.bridge.enable_icc": "false"}
     with (
