@@ -68,7 +68,7 @@ SIGN_IN = "lms_" + "x" * 43
 def server(tmp_path, monkeypatch):
     """A running engine."""
     if os.name != "nt" and os.geteuid() != 0:  # only root may give files away
-        monkeypatch.setattr(workspace, "_give", lambda path: None)
+        monkeypatch.setattr(workspace, "_give", lambda path, owner=None: None)
     data = tmp_path / "data"
     data.mkdir()
     server = Server(data)

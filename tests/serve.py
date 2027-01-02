@@ -39,7 +39,7 @@ def stop_when_told():
 
 if __name__ == "__main__":
     app.DockerRunner = Runner
-    workspace._give = lambda path: None  # which only root may do
+    workspace._give = lambda path, owner=None: None  # which only root may do
     if cgroup := os.environ.get("TEST_CGROUP"):
         app.check_own_limits = partial(app.check_own_limits, cgroup=Path(cgroup))
     else:

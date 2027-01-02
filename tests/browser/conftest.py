@@ -57,7 +57,7 @@ def start_site(tmp_path, monkeypatch):
     change the Server of test_engine.py before its start."""
     monkeypatch.setattr(passwords, "_N", 2)  # for quick hashes
     if os.name != "nt" and os.geteuid() != 0:  # only root may give files away
-        monkeypatch.setattr(workspace, "_give", lambda path: None)
+        monkeypatch.setattr(workspace, "_give", lambda path, owner=None: None)
     data = tmp_path / "data"
     data.mkdir()
     server = Server(data)
