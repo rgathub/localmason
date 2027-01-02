@@ -45,7 +45,8 @@ localmason check HEAD --project example -- python -m pytest
 
 - `Build N failed: exit code ...` and nothing after the number, with `Step: the command` above it: the
   command itself failed. Only this can be a result of the code, and not if the log shows that it failed for a
-  reason outside the code, such as the network. `localmason logs N` prints the whole log.
+  reason outside the code, such as the network. `localmason logs N` prints the whole log. Exit code 137 means
+  that the command was killed, and can also be memory that ran out, which Docker rarely fails to tell.
 - Any other failure may have nothing to do with the code: "disk limit", which another build of the project can
   cause too, "out of memory", or `Step: setup command ...`, such as a download that failed. Read the reason and
   the log first. Change no code for a network or limit problem. If it happens again, tell the user.

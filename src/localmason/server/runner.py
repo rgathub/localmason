@@ -856,7 +856,8 @@ class DockerRunner(Runner):
             )
 
     def _with_late_oom(self, container_id: str, state: dict) -> dict:
-        """Docker learns that memory ran out apart from the exit, and sometimes after it.
+        """Docker learns that memory ran out apart from the exit, and sometimes after it. Rarely it
+        never does, as what it asks, the container's cgroup, is gone by then.
 
         Asked over a connection of its own, which waits no longer than is left. If Docker fails,
         or the container is removed, the result itself is known all the same.
