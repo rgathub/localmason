@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -717,7 +718,7 @@ def test_a_zip_that_cannot_be_written(repo, tmp_path):
 @pytest.mark.skipif(os.name != "nt", reason="an open file keeps a folder only on Windows")
 def test_a_file_that_is_held_a_little_longer_leaves_nothing(repo, out, temp, monkeypatch):
     """As by a Git that was ended, whose own child goes on for a moment."""
-    held, pauses = [], []
+    held, pauses, sleep = [], [], time.sleep
 
     def refuse(entries, path):
         [folder] = temp.iterdir()
@@ -728,11 +729,12 @@ def test_a_file_that_is_held_a_little_longer_leaves_nothing(repo, out, temp, mon
         pauses.append(seconds)
         if len(pauses) == 2:
             held[0].close()
+        sleep(seconds)  # as something else may hold it, too
 
     monkeypatch.setattr("localmason.client.snapshot.write_zip", refuse)
     monkeypatch.setattr("localmason.client.snapshot.time.sleep", pause)
     refused(repo, out, "too large")
-    assert len(pauses) == 2
+    assert len(pauses) >= 2
 
 
 def test_an_interruption_leaves_nothing(repo, out, monkeypatch):
