@@ -8,7 +8,8 @@ LOCALMASON_TEST_HOST_DATA     the same folder, as Docker sees it
 LOCALMASON_TEST_SERVER_IMAGE  the ID of LocalMason's own image, as built from this repository
 
 To run several of these at once, give each its own LOCALMASON_TEST_FIRST_ID, the ID of its first
-build (900001 if not set), far enough apart that no two use the same one.
+build (900001 if not set), far enough apart that no two use the same one. With pytest -n, each
+worker has IDs of its own.
 
 It is instance "dev", so every container it makes has a name ending in "-dev". An instance has only
 one package cache, so for that each run has an instance of its own, whose name ends the same way.
@@ -48,7 +49,8 @@ pytestmark = [
     pytest.mark.skipif(bool(MISSING), reason=f"not set: {', '.join(MISSING)}"),
 ]
 
-FIRST_ID = int(os.environ.get("LOCALMASON_TEST_FIRST_ID") or 900001)
+WORKER = int(os.environ.get("PYTEST_XDIST_WORKER", "gw0").removeprefix("gw"))
+FIRST_ID = int(os.environ.get("LOCALMASON_TEST_FIRST_ID") or 900001) + 1000 * WORKER
 BUILD_IDS = itertools.count(FIRST_ID)
 USER_ID = 64000
 MEMORY = 512 * MIB

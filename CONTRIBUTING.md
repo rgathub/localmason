@@ -37,7 +37,7 @@ uv run pytest
    ```sh
    uv run ruff check .
    uv run ruff format --check .
-   uv run pytest
+   uv run pytest -n auto    # with as many processes as there are cores
    ```
 
 4. If your change affects how containers run, run the Docker tests too. They need Linux, root and Docker,
@@ -58,7 +58,7 @@ uv run pytest
 
    ```sh
    uv run playwright install chromium    # not needed with LOCALMASON_TEST_BROWSER=msedge
-   uv run pytest -m browser tests/browser
+   uv run pytest -n auto -m browser tests/browser
    ```
 
 6. If it affects the server image, build it and check that it runs a build:
