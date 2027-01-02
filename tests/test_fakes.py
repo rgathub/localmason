@@ -1,9 +1,11 @@
 """FakeRunner must behave like DockerRunner in what the engine relies on."""
 
 import threading
+import time
 from dataclasses import replace
 from datetime import UTC, datetime
 
+import fakes
 import pytest
 from fakes import FakeRunner
 from test_runner import PROJECT
@@ -75,8 +77,10 @@ def test_a_release_waits_until_the_step_has_started():
     finished(*releasing)
     assert fake.find(7, 1) == "exited"
     fake.remove(7)
-    with pytest.raises(KeyError):  # at once
+    began = time.monotonic()
+    with pytest.raises(KeyError):
         fake.release(7, 1)
+    assert time.monotonic() - began < fakes.PATIENCE / 2
 
 
 def test_removing_ends_the_output_of_a_running_step():
