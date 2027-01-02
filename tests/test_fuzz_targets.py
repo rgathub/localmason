@@ -66,6 +66,17 @@ def test_the_files_target_notices_a_name_that_is_not_checked(name, monkeypatch):
         target.one_input(target._zip((name, b"x")))
 
 
+@pytest.mark.parametrize("first, second", [('"demo"', "[]"), ("[]", '"demo"'), ("[]", "[]")])
+def test_the_packages_target_takes_a_list_that_is_there_twice(first, second, monkeypatch):
+    """Python reads the last one, and the proxy the first, which it may refuse."""
+    monkeypatch.syspath_prepend(str(FOLDER))
+    target = importlib.import_module("fuzz_packages")
+    for name in ("files", "versions"):
+        target.one_input(f'{{"{name}": {first}, "{name}": {second}}}'.encode())
+    for page in (b"[]", b"1", b"null", b'"files"'):
+        target.one_input(page)
+
+
 @pytest.mark.parametrize("name", TARGETS)
 def test_a_target_takes_its_inputs(name, monkeypatch):
     monkeypatch.syspath_prepend(str(FOLDER))  # for the targets and what they share

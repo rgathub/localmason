@@ -117,7 +117,7 @@ def _entries(page: object, member: str) -> list | None:
 
 
 def _repeats(page: object, member: str) -> bool:
-    return any(getattr(value, "repeated", False) for value in (page, dict(page).get(member)))
+    return any(getattr(value, "repeated", False) for value in (page, _member(page, member)))
 
 
 def _member(value: object, name: str) -> object:
@@ -203,15 +203,13 @@ def _outcome(read: Callable[[], object]) -> tuple[object, Exception | None]:
 def _pypi(data: bytes, page: object) -> None:
     converted, error = _outcome(lambda: b"".join(packages.pypi_json(BytesIO(data))))
     html, html_error = _outcome(lambda: b"".join(packages.pypi_html(BytesIO(data))))
-    if page is _NOT_JSON:
+    if page is _NOT_JSON or _repeats(page, "files"):
         return
     entries = _entries(page, "files")
     if entries is None:
         assert error and html_error, "a list without files was taken"
         return
     assert not error and not html_error, error or html_error
-    if _repeats(page, "files"):
-        return
     files = [file for entry in entries if (file := _checked(entry))]
     assert json.loads(converted) == page | {"files": files}
     links = _Links()
@@ -243,14 +241,12 @@ def _npm(data: bytes, page: object) -> None:
         matching.append((url, digest))
 
     result, error = _outcome(lambda: packages.npm_digest(BytesIO(data), path))
-    if page is _NOT_JSON:
+    if page is _NOT_JSON or _repeats(page, "versions"):
         return
     if entries is None:
         assert error, "a list without versions was taken"
         return
     assert not error, error
-    if _repeats(page, "versions"):
-        return
     # It looks for the file's name in the text of a version first. A URL may spell it another
     # way, and then the name may or may not be elsewhere in that version.
     name = path.rpartition("/")[2]
