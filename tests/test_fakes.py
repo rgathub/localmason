@@ -64,6 +64,21 @@ def test_a_step_blocks_until_released_or_stopped(end, code):
     assert fake.find(7, 1) == "exited"
 
 
+def test_a_release_waits_until_the_step_has_started():
+    """Else a test fails whenever the engine is not that quick."""
+    fake = FakeRunner()
+    fake.script(7, 1, block=True)
+    releasing = in_background(lambda: fake.release(7, 1))
+    releasing[0].join(0.1)
+    assert releasing[0].is_alive()
+    fake.start(7, 1, PROJECT, ["sleep"])
+    finished(*releasing)
+    assert fake.find(7, 1) == "exited"
+    fake.remove(7)
+    with pytest.raises(KeyError):  # at once
+        fake.release(7, 1)
+
+
 def test_removing_ends_the_output_of_a_running_step():
     fake = FakeRunner()
     fake.script(7, 1, block=True)
