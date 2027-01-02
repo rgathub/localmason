@@ -2556,6 +2556,11 @@ def write_large(server, project="example"):
     return large
 
 
+def until_measured(server, project="example"):
+    """Else a cache that is made too large after this could still end the build that runs."""
+    until(lambda: engine_module.cache_target(project) in server.engine._sizes)
+
+
 def test_a_cache_over_its_limit_ends_the_build(idle):
     idle.limits(cache_limit=MIB)
     idle.runner.script(1, 1, block=True)
@@ -2718,6 +2723,7 @@ def test_the_next_build_does_not_inherit_a_large_cache(idle):
     idle.submit()
     idle.submit()
     idle.until_started(1)
+    until_measured(idle)
     large, found = write_large(idle), []
     start = idle.runner.start
     idle.runner.start = lambda *args, **options: (
@@ -2735,6 +2741,7 @@ def test_clearing_a_cache_is_tried_again(idle, monkeypatch):
     idle.start()
     idle.submit()
     idle.until_started(1)
+    until_measured(idle)
     large, path = write_large(idle), type(idle.data)
     rename, failures = path.rename, [1, 1]
 
@@ -3771,6 +3778,7 @@ def test_nothing_is_deleted_or_forgotten_without_the_mount(keeping, monkeypatch,
     old = keep(server, 100)
     looked = []
     monkeypatch.setattr(artifacts, "is_mounted", looked.append)
+    until(lambda: looked)  # so that none goes on that still found it mounted
     server.now += timedelta(days=60)
     until(lambda: len(looked) > 3)
     assert server.view(old).artifacts and len(server.store.zips()) == 1
