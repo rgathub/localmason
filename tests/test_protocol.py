@@ -16,6 +16,7 @@ from localmason.protocol import (
     GitHubSource,
     LogChunk,
     State,
+    check_artifact_path,
 )
 
 
@@ -88,15 +89,73 @@ def test_what_is_not_known_in_an_answer_is_ignored():
     assert LogChunk.model_validate(chunk | {"new": 1}).model_dump() == chunk
 
 
-def test_an_older_server_does_not_say_whose_a_build_is():
-    fields = dict.fromkeys(BuildView.model_fields) | {
+def answer():
+    """What a server of this version says of a build, as far as it has to be there."""
+    return dict.fromkeys(BuildView.model_fields) | {
         "id": 1, "project": "example", "command": ["true"], "state": "queued",
         "source_kind": "files", "dirty": False, "config_version": "v", "client": "laptop",
         "created_at": "2027-01-01T00:00:00Z", "log_size": 0, "log_cut": False,
+        "artifacts_requested": [], "from_page": False,
     }  # fmt: skip
+
+
+def test_an_older_server_does_not_say_whose_a_build_is():
+    fields = answer()
     del fields["user"]
     assert BuildView.model_validate(fields).user is None
     assert BuildView.model_validate(fields | {"user": "anna"}).user == "anna"
+
+
+def test_an_older_server_says_nothing_of_files():
+    fields = answer()
+    for name in ("artifacts", "artifacts_reason", "artifacts_requested"):
+        del fields[name]
+    view = BuildView.model_validate(fields)
+    assert (view.artifacts, view.artifacts_reason, view.artifacts_requested) == (None, None, [])
+
+
+def test_a_request_without_files_is_as_before():
+    """So an older server takes it, and one that is repeated is still recognized."""
+    for plain in (GITHUB, GITHUB | {"artifacts": None}):
+        sent = BuildRequest.model_validate(plain)
+        assert sent.artifacts is None
+        assert sent.model_dump(mode="json") == json.loads(sent.model_dump_json()) == GITHUB
+    wanted = GITHUB | {"artifacts": ["dist"]}
+    assert BuildRequest.model_validate(wanted).model_dump(mode="json") == wanted
+
+
+@pytest.mark.parametrize(
+    "path", ["dist", "src/app/static", "a b/é", ".github", "a/.git", "..a/b..", "x" * 1024]
+)
+def test_a_path_of_files(path):
+    assert check_artifact_path(path) == path
+    assert BuildRequest.model_validate(GITHUB | {"artifacts": [path]}).artifacts == [path]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        *("", ".", "..", "/", "/dist", "dist/", "a//b", "a/./b", "a/../b", "../a", "./a"),
+        *("a\\b", "C:/a", "C:a", "a:b", "a\0b", ".git", ".GIT/config", ".git/hooks"),
+        *("x" * 1025, "é" * 513, "\ud800"),
+    ],
+)
+def test_a_bad_path_of_files(path):
+    with pytest.raises(ValueError, match="path"):
+        check_artifact_path(path)
+    with pytest.raises(ValidationError, match="artifacts"):
+        BuildRequest.model_validate(GITHUB | {"artifacts": [path]})
+
+
+def test_paths_of_files_together():
+    def check(paths):
+        return BuildRequest.model_validate(GITHUB | {"artifacts": paths})
+
+    check([f"p{n}" for n in range(20)])
+    check(["a", "ab", "a-b/c"])
+    for bad in ([], [f"p{n}" for n in range(21)], ["a", "a"], ["a", "b", "a/c"], ["a/b/c", "a/b"]):
+        with pytest.raises(ValidationError, match="artifacts"):
+            check(bad)
 
 
 def test_the_size_of_a_command():

@@ -199,6 +199,7 @@ def test_regular_requests_of_the_page_are_not_logged(api, caplog):
         assert level(path, "anna") == logging.DEBUG
         assert level(path, "bob") == logging.INFO  # a key
         assert level(path, WRONG) == logging.INFO
+    assert level("/storage", "anna") == logging.DEBUG
     for path in ("/builds/99", "/builds/99/logs", "/builds?limit=0", "/projects", "/users"):
         assert level(path, "anna") == logging.INFO
     assert level("/queue/pause", "anna", "POST") == logging.INFO

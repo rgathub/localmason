@@ -1,16 +1,21 @@
 import json
 import sqlite3
 from contextlib import closing
+from datetime import UTC, datetime
 from importlib.metadata import version
 
 import httpx
 import old_database
 import pytest
+from fakes import FakeRunner
 from test_app import BUILDS, PATIENCE, Program, bearer
+from test_storage import image
 
+from localmason.protocol import State
 from localmason.server import accounts as accounts_module
 from localmason.server import admin, passwords
 from localmason.server.accounts import Role
+from localmason.server.storage import NEVER_STARTED, PACKAGES, ImageList, cache_target
 from localmason.server.store import Store
 
 
@@ -525,3 +530,111 @@ def test_the_running_server_follows(data_dir, tmp_path, capsys):
             assert client.get(BUILDS, headers=headers).status_code == 401
     finally:
         server.kill()
+
+
+# What is on the disk
+
+
+@pytest.fixture
+def docker(monkeypatch):
+    """Two images: one that the server runs, and one that can go."""
+    runner = FakeRunner()
+    own = image(0xABC1, "server", names=("localmason:2",), created=5)
+    old = image(0xABC2, names=("localmason-java:1", "localmason-java:2"))
+    runner.image_list = ImageList((old, own), other_server=False, own=own.id)
+    runner.own, runner.old = own.id, old.id
+    monkeypatch.setattr(admin, "DockerRunner", lambda config: runner)
+    return runner
+
+
+@pytest.fixture
+def caches(data_dir):
+    for name in ("example", "gone"):
+        (data_dir / "cache" / name).mkdir(parents=True)
+    (data_dir / "cache" / "example" / "file").write_bytes(b"x" * 3 * 1024**2)
+
+
+def test_storage_shows_what_there_is(data_dir, docker, caches, store, capsys):
+    store.note_cache_use("example", datetime(2027, 1, 1, 12, tzinfo=UTC))
+    store.ask_cleanup(cache_target("gone"))
+    store.note_loaded_images([])
+    lines = done(capsys, "storage").splitlines()
+    assert lines == [
+        "Package caches:",
+        "  example  3.0 MB  last used 2027-01-01 12:00 UTC",
+        "  gone  0.0 MB  no use is known  no longer configured  is being cleared",
+        "Images:",
+        f"  {docker.own}  localmason:2  0.0 MB  2027-01-06  kept: the server runs it",
+        f"  {docker.old}  localmason-java:1, localmason-java:2  0.0 MB  2027-01-01  can be deleted",
+    ]
+
+
+def test_storage_shows_the_package_cache_of_all_projects(data_dir, docker, store, capsys):
+    config = data_dir.parent / "localmason.toml"
+    config.write_text(config.read_text("utf-8") + '[packages]\nenabled = true\nlimit = "2g"\n')
+    (data_dir / "packages").mkdir()
+    shown = "  of all projects  0.0 MB of at most 2.0 GB"
+    assert shown in done(capsys, "storage").splitlines()
+    assert "no build uses it" in done(capsys, "storage", "clear-packages")
+    assert store.cleanups() == {PACKAGES}
+    assert f"{shown}  is being cleared" in done(capsys, "storage").splitlines()
+
+
+def test_storage_without_docker(data_dir, docker, caches, capsys):
+    docker.failing.add("images")
+    code, out, err = run(capsys, "storage")
+    assert code == 1 and "example" in out and "told to fail: images" in err
+
+
+def test_storage_asks_the_server_to_clear_a_cache(data_dir, docker, caches, store, capsys):
+    assert "no build uses it" in done(capsys, "storage", "clear-cache", "example")
+    assert store.cleanups() == {cache_target("example")}
+    assert (data_dir / "cache" / "example" / "file").exists()  # which the server does
+    for name in ("nobody", "..", "."):
+        assert "there is no package cache" in refused(capsys, "storage", "clear-cache", name)
+    assert "switched off" in refused(capsys, "storage", "clear-packages")
+    assert store.cleanups() == {cache_target("example")}
+
+
+def test_storage_deletes_an_image(data_dir, docker, store, capsys):
+    store.note_loaded_images(["sha256:" + "a" * 64])
+    docker.kept[docker.own] = "the server runs it"
+    kept = refused(capsys, "storage", "delete-image", docker.own)
+    assert kept == "localmason-admin: the server runs it\n"
+    for wrong in ("sha256:" + "e" * 64, "localmason:2", docker.old[:19]):
+        assert "no image with the ID" in refused(capsys, "storage", "delete-image", wrong)
+    docker.failing.add("delete_image")
+    assert "told to fail" in refused(capsys, "storage", "delete-image", docker.old)
+    docker.failing.clear()
+    assert done(capsys, "storage", "delete-image", docker.old) == f"Deleted {docker.old}.\n"
+    assert [each.id for each in docker.image_list.images] == [docker.own]
+
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_no_image_goes_while_the_server_has_another_configuration(
+    data_dir, docker, store, capsys, ended
+):
+    """One that was changed and not yet read. Each later build of the project needs the image, so
+    it does not matter whether there is a build now."""
+    store.close()
+    (data_dir / "localmason.db").unlink()
+    old_database.make(data_dir / "localmason.db")  # one runs and one waits, of other settings
+    with closing(Store(data_dir / "localmason.db")) as other:
+        other.note_loaded_images([docker.old])
+        if ended:
+            for build_id in (2, 3):
+                other.finish(build_id, State.ERROR)
+    said = refused(capsys, "storage", "delete-image", docker.old)
+    assert said == "localmason-admin: the running server uses it until it is restarted\n"
+    assert f"kept: {said.partition(': ')[2]}" in done(capsys, "storage")
+    with closing(Store(data_dir / "localmason.db")) as other:
+        other.note_loaded_images([])  # it was restarted
+    done(capsys, "storage", "delete-image", docker.old)
+
+
+def test_no_image_goes_before_the_server_has_told_what_it_loaded(docker, store, capsys):
+    """As after an upgrade from a version that did not."""
+    assert "start the server" in refused(capsys, "storage", "delete-image", docker.old)
+    shown = done(capsys, "storage")
+    assert "kept: the server runs it" in shown and f"kept: {NEVER_STARTED}" in shown
+    assert docker.old in [each.id for each in docker.image_list.images]

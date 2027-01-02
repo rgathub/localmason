@@ -1,6 +1,6 @@
 #!/bin/sh
 # check_image.sh IMAGE: does a built server image start, refuse strangers, serve its page,
-# let an admin sign in, and run a real build?
+# let an admin sign in, and run a real build that cannot reach this machine?
 # It needs Docker, and a folder that Docker sees at the same path (CHECK_DATA, or a new temporary one).
 set -eu
 image=$1
@@ -36,7 +36,10 @@ cpus = 1
 memory = "512m"
 TOML
 
-docker run -d --init --name "$name" --cpus 0.5 --memory 512m -v /var/run/docker.sock:/var/run/docker.sock \
+# Also published at Docker's own address of this machine, which only containers and this machine reach.
+gateway=$(docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' bridge)
+[ "$gateway" ] || { echo "Docker does not tell the gateway of its network"; exit 1; }
+docker run -d --init --name "$name" -p "$gateway::8090" --cpus 0.5 --memory 512m -v /var/run/docker.sock:/var/run/docker.sock \
   -v "$data/data:/data" -v "$data/config:/config:ro" "$image" >/dev/null
 for _ in $(seq 60); do
   if docker exec "$name" python -c "import urllib.request as u; u.urlopen('http://127.0.0.1:8090/api/v1/health', timeout=5)" 2>/dev/null; then ready=1; break; fi
@@ -78,4 +81,21 @@ cat "$data/out.txt"
 grep -qx hello "$data/out.txt"
 code=0; client run --project check --files . -- python -c "raise SystemExit(7)" >/dev/null 2>&1 || code=$?
 [ "$code" = 7 ] || { echo "a failed build gave code $code"; exit 1; }
+# From an ordinary container the server answers at both of its addresses, and from a build at neither.
+knock='
+import socket, sys
+for place in sys.argv[1:]:
+    address, port = place.split(":")
+    try:
+        socket.create_connection((address, int(port)), 5).close()
+        print("connected to", place)
+    except OSError as error:
+        print("refused by", place, error)
+'
+host=$gateway:$(docker port "$name" 8090 | head -n 1 | sed 's/.*://')
+server=$(docker inspect -f '{{.NetworkSettings.Networks.bridge.IPAddress}}' "$name"):8090
+docker run --rm --name "$name-knock" python:3.13-alpine python -c "$knock" "$host" "$server" > "$data/out.txt"
+[ "$(grep -c '^connected to' "$data/out.txt")" = 2 ] || { cat "$data/out.txt"; echo "the home network cannot be tried out here"; exit 1; }
+client run --project check --files . -- python -c "$knock" "$host" "$server" > "$data/out.txt" || { cat "$data/out.txt"; echo "the build did not pass"; exit 1; }
+[ "$(grep -c '^refused by' "$data/out.txt")" = 2 ] || { cat "$data/out.txt"; echo "a build reached this machine"; exit 1; }
 echo "the image works"

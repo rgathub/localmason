@@ -50,6 +50,14 @@ RULES: dict[tuple[str, str], Who] = {
     ("POST", "/api/v1/queue/resume"): Who.ADMIN,
     ("POST", "/api/v1/builds/{build_id}/first"): Who.ADMIN,
     ("GET", "/api/v1/projects"): Who.KNOWN,
+    ("GET", "/api/v1/builds/{build_id}/artifacts"): Who.KNOWN,
+    ("POST", "/api/v1/builds/{build_id}/artifacts/link"): Who.KNOWN,
+    # Whoever has the address, which holds a secret and works once.
+    ("GET", "/api/v1/downloads/{secret}"): Who.ANYONE,
+    ("GET", "/api/v1/storage"): Who.ADMIN,
+    ("DELETE", "/api/v1/storage/caches/{project}"): Who.ADMIN,
+    ("DELETE", "/api/v1/storage/packages"): Who.ADMIN,
+    ("DELETE", "/api/v1/storage/images/{image_id}"): Who.ADMIN,
     # The files of the web page, which hold nothing secret.
     ("GET", "/"): Who.ANYONE,
     ("GET", "/page/app.js"): Who.ANYONE,
@@ -62,6 +70,7 @@ RULES: dict[tuple[str, str], Who] = {
     ("GET", "/page/newbuild.js"): Who.ANYONE,
     ("GET", "/page/keys.js"): Who.ANYONE,
     ("GET", "/page/users.js"): Who.ANYONE,
+    ("GET", "/page/storage.js"): Who.ANYONE,
     ("GET", "/page/style.css"): Who.ANYONE,
     ("GET", "/page/icon.svg"): Who.ANYONE,
 }

@@ -13,6 +13,8 @@ development, so that they do not slow this PC down. Run short checks here. It ne
 
 ```text
 localmason run --project example --files . -- python -m pytest
+localmason run --project example --files . --get dist/app -- python tools/build.py
+localmason get 42
 localmason status 42
 localmason watch 42
 localmason logs 42
@@ -21,14 +23,19 @@ localmason list --project example
 localmason check HEAD --project example -- python -m pytest
 ```
 
-- The key belongs to an account on the server. `list`, `check`, `status`, `watch`, `logs` and `cancel` know only
-  the builds of that account: the build of another user is like one that does not exist.
+- The key belongs to an account on the server. `list`, `check`, `status`, `get`, `watch`, `logs` and `cancel` know
+  only the builds of that account: the build of another user is like one that does not exist.
 - `run --files .` sends the whole Git repository with its uncommitted changes, and waits for the result.
 - A build can wait in a queue and then take longer than your own time limit for a command, so start `run`
   in the background. If the client is stopped, the build goes on: follow it with `watch`, and do not send
   it again.
 - If it waits because `the queue is paused`, a person has paused the queue on purpose. Keep waiting, or ask the user.
   Do not send the build again: it keeps its place and starts once the queue goes on.
+- `--get PATH`, from the root of the repository, brings back a file or folder that the build made, if it passes. Use
+  it instead of making the same thing here once more. `localmason get 42` fetches the files later, for a build that
+  was sent from this working folder with `--get`. With `--detach` they are not fetched, so use `get`.
+- If the client refuses to replace a path, it names a file there that is not from an earlier build. Use
+  `--to some/new/folder` instead. Do not use `--replace`, which deletes what is there, unless the user says so.
 - The command after `--` runs without a shell. For shell features use `-- sh -c "..."`.
 - Git Bash on Windows rewrites arguments that begin with `/`, such as `/work/venv/bin/python`. Put
   `MSYS_NO_PATHCONV=1` before the command to prevent that.
@@ -48,7 +55,11 @@ localmason check HEAD --project example -- python -m pytest
   see `localmason list` before you send it again. If it happens again, tell the user.
 - 121: timed out. 122: cancelled. 123: wrong usage, settings or key: read the message. If it says that there is no
   such project or that you may not use it, check the name, then tell the user: an admin has to add or allow it.
-- 124, only from `status`: not finished yet, which is neither a pass nor a failure. Use `watch`.
+- 124, only from `status` and `get`: not finished yet, which is neither a pass nor a failure. Use `watch`.
+- 125, with the last line `Build N passed, but its files were not fetched: ...`: the command passed, and only its files
+  are missing. Do not send the build again for a problem with this folder or the network: read the reason, and use
+  `localmason get N`, with `--to` if need be. If the server has no files of the build, read why before you send it
+  again.
 - 130 or 143: the client was stopped, and a build that was sent goes on. Use `localmason watch N`. If no build
   number was printed, see `localmason list` first.
 - If the machine or Docker restarted during a build, neither a pass nor a failure counts: run it again.

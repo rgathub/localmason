@@ -1,6 +1,7 @@
 """Load and validate the server's TOML configuration."""
 
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -27,6 +28,20 @@ MAX_SIZE = 2**63 - 1  # Docker takes sizes as signed 64-bit integers
 # Used in folder and container names, so no separators or leading dots. Keys are named the same way.
 NAME_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
 REPO_PATTERN = r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+"  # owner/name on GitHub
+
+# What one build may keep, whatever is configured, as the server has to hold the names in memory.
+MAX_FILES = 50_000  # and as many folders
+MAX_NAMES = 16 * MIB  # of memory for the paths of all of them
+
+# The package cache, which is a container of its own. They are here as it, what starts it and what
+# tells builds of it have to agree.
+# As builds know it. No container may ever have this name: Docker would give its address for it on
+# any network that builds are on, and not only on that of the cache.
+PACKAGES_HOST = "localmason-package-cache"
+PACKAGES_PORTS = {"pypi": 8101, "npm": 8102, "crates": 8103}
+PACKAGES_LIMIT_NAME = "LOCALMASON_PACKAGES_LIMIT"  # the variable with its limit in bytes
+PACKAGES_CPUS = 0.5  # its share of the totals
+PACKAGES_MEMORY = 512 * MIB
 
 
 class ConfigError(Exception):
@@ -68,6 +83,26 @@ class Config:
     keep_days: int
     projects: dict[str, Project]
     sign_in_from_host: bool = False  # also from the gateway, as which builds may be seen
+    block_home_network: bool = True  # whether builds are kept from private addresses
+    allow: tuple[tuple[str, int], ...] = ()  # IPv4 addresses and ports that they may still reach
+    server_image: str | None = None  # the image that the server runs, if it cannot find it itself
+    artifacts_dir: Path | None = None  # a mount for files of builds, or none are kept
+    artifact_limit: int = GIB  # the files of one build, before they are packed
+    artifacts_total: int = 20 * GIB  # all zips together
+    artifacts_keep_days: int = 7
+    max_queued: int = 200  # builds that wait, beyond which none are taken
+    max_queued_each: int = 50  # of one user
+    packages_limit: int | None = None  # of the package cache, or there is none
+    cache_keep_days: int = 60  # for a project's package cache that no build uses
+
+
+def zip_size_at_most(size: int, files: int, names: int) -> int:
+    """What a zip can take of files with this many bytes together, and as many in their paths.
+
+    zlib adds less than this to what it cannot pack. Each path is in a zip twice, with less than
+    200 bytes more.
+    """
+    return size + size // 1000 + 2 * names + 200 * (files + 1)
 
 
 def _matching(pattern: str, message: str) -> AfterValidator:
@@ -109,6 +144,13 @@ def _check_data_dir(value: str) -> str:
     return value
 
 
+def _is_inside(folder: str, other: str) -> bool:
+    """Whether a folder is another one or in it, going by their names."""
+    kind = PureWindowsPath if os.name == "nt" else PurePosixPath
+    inner, outer = (kind(os.path.normpath(path)) for path in (folder, other))
+    return inner.is_relative_to(outer)
+
+
 def _check_host_data_dir(value: str) -> str:
     """The Docker host may be Linux or Windows, whatever this runs on."""
     if re.match(r"[A-Za-z]:[\\/]", value):
@@ -129,6 +171,19 @@ def _check_network(value: str) -> str:
     return value
 
 
+def _parse_allowed(value: str) -> tuple[str, int]:
+    """An address and no name, which could come to mean another device."""
+    address, colon, port = value.rpartition(":")
+    try:
+        ipaddress.IPv4Address(address)
+        if not (colon and re.fullmatch(r"[0-9]{1,5}", port) and 0 < int(port) < 65536):
+            raise ValueError
+    except ValueError:
+        message = 'must be an IPv4 address and a port, such as "192.0.2.5:5432"'
+        raise ValueError(message) from None
+    return address, int(port)
+
+
 Size = Annotated[int, BeforeValidator(_parse_size), Field(gt=0, le=MAX_SIZE)]
 # Docker reads a CPU share that rounds to 0 as no limit.
 Cpus = Annotated[float, Field(ge=0.01, allow_inf_nan=False)]
@@ -141,6 +196,10 @@ ProjectName = Annotated[
         "starting with a letter or digit",
     ),
 ]
+ImageID = Annotated[
+    str, _matching(r"sha256:[0-9a-f]{64}", "must be an image ID: sha256: and 64 hex digits")
+]
+Allowed = Annotated[str, AfterValidator(_parse_allowed)]
 EnvName = Annotated[
     str,
     _matching(
@@ -160,6 +219,8 @@ class _Limits(_Table):
     server_cpus: Cpus = 1
     server_memory: Size = 2 * GIB
     max_running: Count = 2
+    max_queued: Count = 200
+    max_queued_each: Count = 50
     min_free_disk: Size = 50 * GIB
     workspace_limit: Size = 20 * GIB
     cache_limit: Size = 20 * GIB
@@ -167,6 +228,20 @@ class _Limits(_Table):
     upload_limit: Size = 500 * MIB
     unpacked_limit: Size = 2 * GIB
     keep_days: Count = 30
+    artifact_limit: Size = GIB
+    artifacts_total: Size = 20 * GIB
+    artifacts_keep_days: Count = 7
+    cache_keep_days: Count = 60
+
+    @model_validator(mode="after")
+    def files_of_one_build_fit(self):
+        least = zip_size_at_most(self.artifact_limit, MAX_FILES, MAX_NAMES)
+        if self.artifacts_total < least:
+            raise ValueError(
+                f"artifacts_total must be at least {least} bytes for this artifact_limit, as a "
+                "zip can be larger than the files in it"
+            )
+        return self
 
     @model_validator(mode="after")
     def leaves_room_for_builds(self):
@@ -175,10 +250,13 @@ class _Limits(_Table):
         return self
 
 
+class _Packages(_Table):
+    enabled: bool = False
+    limit: Size = 50 * GIB
+
+
 class _Project(_Table):
-    image: Annotated[
-        str, _matching(r"sha256:[0-9a-f]{64}", "must be an image ID: sha256: and 64 hex digits")
-    ]
+    image: ImageID
     github: Annotated[str, _matching(REPO_PATTERN, "must be a repository as owner/name")] | None = (
         None
     )
@@ -198,7 +276,12 @@ class _File(_Table):
     host_data_dir: Annotated[str, AfterValidator(_check_host_data_dir)]
     network: Annotated[str, AfterValidator(_check_network)] = "bridge"
     sign_in_from_host: bool = False
+    block_home_network: bool = True
+    allow: list[Allowed] = []
+    server_image: ImageID | None = None
+    artifacts_dir: Annotated[str, AfterValidator(_check_data_dir)] | None = None
     limits: _Limits = Field(default_factory=_Limits)
+    packages: _Packages = Field(default_factory=_Packages)
     projects: dict[ProjectName, _Project] = {}
 
 
@@ -222,9 +305,18 @@ def load_config(path: Path) -> Config:
     except (OSError, ValueError) as error:
         raise ConfigError(f"{path}: {error}") from error
 
+    folders = (file.artifacts_dir, file.data_dir)
+    if file.artifacts_dir and (_is_inside(*folders) or _is_inside(*reversed(folders))):
+        raise ConfigError(f"{path}: artifacts_dir and data_dir must be apart from each other")
+
     limits = file.limits
     build_cpus = limits.total_cpus - limits.server_cpus
     build_memory = limits.total_memory - limits.server_memory
+    if file.packages.enabled:
+        build_cpus -= PACKAGES_CPUS
+        build_memory -= PACKAGES_MEMORY
+        if build_cpus <= 0 or build_memory <= 0:
+            raise ConfigError(f"{path}: the package cache's share leaves nothing for builds")
     for name, project in file.projects.items():
         if project.cpus > build_cpus:
             raise ConfigError(f"{path}: project {name} asks for more CPU than builds may use")
@@ -240,6 +332,11 @@ def load_config(path: Path) -> Config:
         build_memory=build_memory,
         projects={name: _project(name, p) for name, p in file.projects.items()},
         sign_in_from_host=file.sign_in_from_host,
+        block_home_network=file.block_home_network,
+        allow=tuple(file.allow),
+        server_image=file.server_image,
+        artifacts_dir=Path(file.artifacts_dir) if file.artifacts_dir else None,
+        packages_limit=file.packages.limit if file.packages.enabled else None,
         **limits.model_dump(exclude={"total_cpus", "total_memory"}),
     )
 

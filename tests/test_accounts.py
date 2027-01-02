@@ -234,6 +234,24 @@ def test_duplicate_key_name_refused(accounts):
     assert len(accounts.keys()) == 1
 
 
+def test_a_key_cannot_be_named_page(accounts, people):
+    for name in ("page", "Page", "PAGE"):
+        with pytest.raises(AccountError) as refused:
+            accounts.create_key(name, "bob")
+        assert str(refused.value) == 'a key cannot be named "page", as builds from the page are'
+    assert accounts.keys() == []
+    assert accounts.create_key("pages", "bob")
+
+
+def test_an_old_key_named_page_works_and_cannot_be_given(store, accounts, people):
+    key = accounts.create_key("old", "bob")
+    store.db.execute("UPDATE keys SET name = 'page'")
+    assert accounts.identify(key).client == "page"
+    with pytest.raises(AccountError, match='cannot be named "page"'):
+        accounts.give_key(key_id(accounts, "page", "bob"), "anna")
+    assert accounts.identify(key).user == "bob"
+
+
 @pytest.mark.parametrize("name", ["", "-x", "a b", "a/b", "a\n", "a" * 65])
 def test_bad_key_name_refused(accounts, name):
     with pytest.raises(AccountError, match="key name"):
@@ -421,12 +439,12 @@ def test_giving_a_key_away_and_back_moves_no_build_of_another_key(store, account
 
 
 def test_a_build_sent_with_a_sign_in_stays_when_a_key_is_given_away(store, accounts, people):
-    accounts.create_key("page", "anna")  # the name that such a build has as well
+    accounts.create_key("laptop", "anna")
     _, page = sign_in(accounts, "anna", people["anna"])
-    given = key_id(accounts, "page")
+    given = key_id(accounts, "laptop")
     assert page.credential == ("session", given)  # the ID of another kind
     submit(store, page, request())
-    add(store, client="page", user="anna")
+    add(store, client="laptop", user="anna")
     accounts.give_key(given, "bob")
     assert owners(store) == [user_id(store, "anna"), user_id(store, "bob")]
 

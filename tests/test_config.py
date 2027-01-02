@@ -6,7 +6,14 @@ from pathlib import Path
 
 import pytest
 
-from localmason.server.config import ConfigError, check_own_limits, load_config
+from localmason.server.config import (
+    MAX_FILES,
+    MAX_NAMES,
+    ConfigError,
+    check_own_limits,
+    load_config,
+    zip_size_at_most,
+)
 
 EXAMPLE = Path(__file__).parent.parent / "examples" / "localmason.toml"
 GIB = 1024**3
@@ -54,14 +61,61 @@ def test_example_states_the_default_limits(tmp_path):
     minimal, example = load_config(path), load_config(EXAMPLE)
     names = (
         "build_cpus build_memory server_cpus server_memory max_running min_free_disk "
-        "workspace_limit cache_limit log_cap upload_limit unpacked_limit keep_days"
+        "workspace_limit cache_limit log_cap upload_limit unpacked_limit keep_days "
+        "max_queued max_queued_each "
+        "artifacts_dir artifact_limit artifacts_total artifacts_keep_days cache_keep_days"
     ).split()
     assert {n: getattr(minimal, n) for n in names} == {n: getattr(example, n) for n in names}
     assert (minimal.instance, minimal.data_dir, minimal.network) == ("", Path("/data"), "bridge")
     assert minimal.projects == {}
+    assert (minimal.max_queued, minimal.max_queued_each) == (200, 50)
+    assert (minimal.block_home_network, minimal.allow, minimal.server_image) == (True, (), None)
+    assert (example.block_home_network, example.allow, example.server_image) == (True, (), None)
     assert (minimal.workspace_limit, minimal.cache_limit) == (20 * GIB, 20 * GIB)
     assert (minimal.log_cap, minimal.upload_limit) == (200 * MIB, 500 * MIB)
     assert (minimal.unpacked_limit, minimal.keep_days) == (2 * GIB, 30)
+    assert (minimal.artifacts_dir, minimal.artifacts_keep_days) == (None, 7)
+    assert minimal.cache_keep_days == 60
+    assert (minimal.artifact_limit, minimal.artifacts_total) == (GIB, 20 * GIB)
+    assert minimal.packages_limit is None and example.packages_limit is None
+
+
+def test_the_cache_takes_its_share(tmp_path):
+    c = load_config(write(tmp_path, top={"packages": {"enabled": True}}))
+    assert c.packages_limit == 50 * GIB
+    assert (c.build_cpus, c.build_memory) == (12.5, 29.5 * GIB)
+    assert (c.server_cpus, c.server_memory) == (1, 2 * GIB)
+    off = load_config(write(tmp_path, top={"packages": {"limit": "10g"}}))
+    assert off.packages_limit is None
+    assert (off.build_cpus, off.build_memory) == (13, 30 * GIB)
+    smaller = load_config(write(tmp_path, top={"packages": {"enabled": True, "limit": "10g"}}))
+    assert smaller.packages_limit == 10 * GIB
+
+
+def test_a_project_has_to_fit_beside_the_cache(tmp_path):
+    top, project = {"packages": {"enabled": True}}, {"cpus": 13}
+    assert load_config(write(tmp_path, project=project)).projects["example"].cpus == 13
+    with pytest.raises(ConfigError, match="project example asks for more CPU than builds may use"):
+        load_config(write(tmp_path, top=top, project=project))
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        {"total_cpus": 1.5, "server_cpus": 1},
+        {"total_memory": "2560m", "server_memory": "2g"},
+    ],
+)
+def test_the_cache_has_to_leave_something_for_builds(tmp_path, limits):
+    path = write(tmp_path, top={"packages": {"enabled": True}}, limits=limits)
+    with pytest.raises(ConfigError, match="the package cache's share leaves nothing for builds"):
+        load_config(path)
+
+
+@pytest.mark.parametrize("setting", [{"limit": 0}, {"limit": "much"}, {"enabled": 1}, {"on": True}])
+def test_a_bad_setting_of_the_cache_is_refused(tmp_path, setting):
+    with pytest.raises(ConfigError, match=f"packages.{next(iter(setting))}: "):
+        load_config(write(tmp_path, top={"packages": setting}))
 
 
 def test_signing_in_from_the_docker_host_has_to_be_allowed(tmp_path):
@@ -71,9 +125,73 @@ def test_signing_in_from_the_docker_host_has_to_be_allowed(tmp_path):
         load_config(write(tmp_path, top={"sign_in_from_host": "yes"}))
 
 
+def test_the_home_network_can_be_opened(tmp_path):
+    image = "sha256:" + "a" * 64
+    top = {"block_home_network": False, "allow": ["192.0.2.5:5432", "198.51.100.1:65535"]}
+    c = load_config(write(tmp_path, top=top | {"server_image": image}))
+    assert (c.block_home_network, c.server_image) == (False, image)
+    assert c.allow == (("192.0.2.5", 5432), ("198.51.100.1", 65535))
+
+
+@pytest.mark.parametrize(
+    "setting, value",
+    [
+        ("allow", [entry])
+        for entry in (
+            "example.com:1",
+            "192.0.2.5",
+            "192.0.2.5:0",
+            "192.0.2.5:65536",
+            "192.0.2.5:+1",
+            "192.0.2.5:1\n",
+            "192.0.2.0/24:1",
+            "[2001:db8::1]:1",
+            ":1",
+        )
+    ]
+    + [
+        ("allow", "192.0.2.5:5432"),
+        ("block_home_network", "yes"),
+        ("server_image", "localmason:latest"),
+    ],
+)
+def test_bad_network_setting_rejected(tmp_path, setting, value):
+    with pytest.raises(ConfigError, match=setting):
+        load_config(write(tmp_path, top={setting: value}))
+
+
+def test_a_folder_for_files(tmp_path):
+    limits = {"artifact_limit": "1m", "artifacts_total": "50m", "artifacts_keep_days": 2}
+    c = load_config(write(tmp_path, top={"artifacts_dir": "/artifacts"}, limits=limits))
+    assert c.artifacts_dir == Path("/artifacts")
+    assert (c.artifact_limit, c.artifacts_total, c.artifacts_keep_days) == (MIB, 50 * MIB, 2)
+
+
+@pytest.mark.parametrize("folder", ["artifacts", "", "/data", "/data/artifacts", "/", "/data/"])
+def test_a_bad_folder_for_files(tmp_path, folder):
+    """The data folder is for builds, which get parts of it, and it is a mount as well."""
+    with pytest.raises(ConfigError, match="artifacts_dir"):
+        load_config(write(tmp_path, top={"artifacts_dir": folder}))
+
+
+def test_the_files_of_one_build_have_to_fit(tmp_path):
+    """As they can take more in a zip than before, if they cannot be packed."""
+    for limit, total in (("2m", "1m"), ("1g", "1g"), ("1m", "40m")):
+        limits = {"artifact_limit": limit, "artifacts_total": total}
+        with pytest.raises(ConfigError, match="artifacts_total must be at least [0-9]+ bytes"):
+            load_config(write(tmp_path, limits=limits))
+    least = zip_size_at_most(GIB, MAX_FILES, MAX_NAMES)
+    limits = {"artifact_limit": GIB, "artifacts_total": least}
+    assert load_config(write(tmp_path, limits=limits)).artifacts_total == least
+    with pytest.raises(ConfigError):
+        load_config(write(tmp_path, limits=limits | {"artifacts_total": least - 1}))
+
+
 def test_limits_can_be_changed(tmp_path):
     limits = {
         "max_running": 3,
+        "max_queued": 9,
+        "max_queued_each": 4,
         "min_free_disk": "1g",
         "workspace_limit": "2g",
         "cache_limit": "3g",
@@ -81,11 +199,13 @@ def test_limits_can_be_changed(tmp_path):
         "upload_limit": "5m",
         "unpacked_limit": 6000,
         "keep_days": 7,
+        "cache_keep_days": 8,
     }
     c = load_config(write(tmp_path, limits=limits))
     assert (c.max_running, c.min_free_disk, c.workspace_limit) == (3, GIB, 2 * GIB)
     assert (c.cache_limit, c.log_cap, c.upload_limit) == (3 * GIB, 4 * MIB, 5 * MIB)
-    assert (c.unpacked_limit, c.keep_days) == (6000, 7)
+    assert (c.unpacked_limit, c.keep_days, c.cache_keep_days) == (6000, 7, 8)
+    assert (c.max_queued, c.max_queued_each) == (9, 4)
 
 
 @pytest.mark.parametrize(
@@ -165,7 +285,9 @@ def test_unusable_file_rejected(tmp_path, text):
         ("limits", name)
         for name in (
             "total_cpus total_memory server_cpus server_memory max_running min_free_disk "
-            "workspace_limit cache_limit log_cap upload_limit unpacked_limit keep_days"
+            "workspace_limit cache_limit log_cap upload_limit unpacked_limit keep_days "
+            "artifact_limit artifacts_total artifacts_keep_days cache_keep_days "
+            "max_queued max_queued_each"
         ).split()
     ]
     + [("project", name) for name in ("cpus", "memory", "timeout")],

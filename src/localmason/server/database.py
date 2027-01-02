@@ -119,6 +119,36 @@ _UPGRADES = (
         "CREATE TABLE pause "
         "(id INTEGER PRIMARY KEY CHECK (id = 1), user TEXT NOT NULL, since TEXT NOT NULL)",
     ),
+    (
+        # That the command of a build passed, stored before its files are collected.
+        "ALTER TABLE builds ADD COLUMN passed INTEGER NOT NULL DEFAULT 0",
+        # There may be a zip of this name, whole or not, until this is NULL again. The others are
+        # set once the zip is whole, and stay when it is deleted.
+        "ALTER TABLE builds ADD COLUMN artifact_name TEXT",
+        "ALTER TABLE builds ADD COLUMN artifact_size INTEGER",
+        "ALTER TABLE builds ADD COLUMN artifact_files INTEGER",
+        "ALTER TABLE builds ADD COLUMN artifact_skipped INTEGER",
+        "ALTER TABLE builds ADD COLUMN artifact_sha256 TEXT",
+        "ALTER TABLE builds ADD COLUMN artifact_expires_at TEXT",
+        # Why there are no files, or not any more.
+        "ALTER TABLE builds ADD COLUMN artifacts_reason TEXT",
+    ),
+    # How often a server has begun to collect the files of a build.
+    ("ALTER TABLE builds ADD COLUMN artifact_attempts INTEGER NOT NULL DEFAULT 0",),
+    # Whether a build uses the package cache. NULL until that is decided, before its first step.
+    ("ALTER TABLE builds ADD COLUMN packages INTEGER",),
+    (
+        # What an admin asked to clear, until that is done: see storage.py for the targets.
+        "CREATE TABLE cleanups (target TEXT PRIMARY KEY, asked_at TEXT NOT NULL)",
+        # When a build that used a project's package cache last ended.
+        "CREATE TABLE cache_uses (project TEXT PRIMARY KEY, last_used TEXT NOT NULL)",
+        # The images that the configuration named when the server last started, as JSON. No row if
+        # it has not started since there is this table.
+        "CREATE TABLE loaded (id INTEGER PRIMARY KEY CHECK (id = 1), images TEXT NOT NULL)",
+        # Which run of the machine the last step of a build started in, as Linux names it. NULL if
+        # that is not known, as for builds from before there was this column.
+        "ALTER TABLE builds ADD COLUMN boot_id TEXT",
+    ),
 )
 
 

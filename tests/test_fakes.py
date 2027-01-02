@@ -149,8 +149,11 @@ def test_containers_left_from_before_a_restart():
         lambda f: f.stop(7),
         lambda f: f.remove(7),
         lambda f: f.labelled(),
+        lambda f: f.ensure_packages(),
+        lambda f: f.stop_packages(),
     ],
-    ids=["start", "find", "output", "wait", "stop", "remove", "labelled"],
+    ids=["start", "find", "output", "wait", "stop", "remove", "labelled"]
+    + ["ensure_packages", "stop_packages"],
 )
 def test_it_can_be_told_to_fail(call, request):
     fake = FakeRunner()

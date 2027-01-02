@@ -7,6 +7,7 @@ import { builds } from "./builds.js";
 import { closeDialogs, el } from "./dom.js";
 import { newBuild } from "./newbuild.js";
 import { showFirstPassword, showSignIn } from "./signin.js";
+import { storagePage } from "./storage.js";
 import { userPage, usersPage } from "./users.js";
 
 const RETRY = 2000; // milliseconds between tries to reach the server at the start
@@ -17,6 +18,7 @@ const admins = (who) => who.role === "admin";
 const MENU = [
   ["Builds", HOME, /^#\/((builds|new)(\/.*)?)?$/, anybody],
   ["Users", "#/users", /^#\/users/, admins],
+  ["Storage", "#/storage", /^#\/storage$/, admins],
   ["Account", "#/account", /^#\/account$/, anybody],
 ];
 
@@ -149,6 +151,7 @@ view(
   (place, who, name) => userPage(place, who, name, { refresh }),
   admins,
 );
+view(/^#\/storage$/, (place) => storagePage(place, { refresh }), admins);
 view(/^#\/account$/, (place, who) =>
   account(place, who, {
     signOut: goOut,

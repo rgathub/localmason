@@ -3,12 +3,13 @@ import logging
 import os
 import subprocess
 import time
+import tomllib
 import tracemalloc
 
 import pytest
 
 from localmason.server import workspace
-from localmason.server.workspace import Folders, delete, over_limit
+from localmason.server.workspace import Folders, delete, disk_use, over_limit
 
 
 def never():
@@ -124,6 +125,38 @@ def test_delete_of_a_link_itself(tmp_path, outside):
     assert not os.path.lexists(path) and (outside / "keep").exists()
 
 
+def test_a_workspace_is_moved_away_whole_before_it_is_deleted(tmp_path, monkeypatch):
+    folders = Folders(tmp_path / "data")
+    (folders.workspace(7) / "src").mkdir(parents=True)
+    (folders.workspace(7) / "src" / "file").touch()
+    seen = []
+
+    def look(path):
+        if path.parent != folders.trash:
+            return True
+        assert not folders.workspace(7).exists() and (path / "src" / "file").exists()
+        seen.append(path)
+        return False
+
+    monkeypatch.setattr(workspace, "delete", look)
+    assert folders.clear(7)  # as nothing is in the way, and the rest is tried again
+    assert len(seen) == 1
+
+
+def test_a_workspace_that_cannot_be_moved_stays_whole(tmp_path, monkeypatch, caplog):
+    folders = Folders(tmp_path / "data")
+    (folders.workspace(7) / "src").mkdir(parents=True)
+
+    assert folders.clear(8)  # which was never there
+
+    def refuse(*args):
+        raise PermissionError("held by something")
+
+    monkeypatch.setattr(os, "rename", refuse)
+    assert not folders.clear(7)
+    assert (folders.workspace(7) / "src").exists() and "held by something" in caplog.text
+
+
 def test_delete_of_a_file_a_read_only_file_and_nothing(tmp_path):
     file = tmp_path / "folder" / "file"
     file.parent.mkdir()
@@ -158,6 +191,17 @@ def test_over_limit(tmp_path, outside):
     assert not over_limit(folders, 700_000, never)
     assert not over_limit([first], 400_000, never)
     assert not over_limit(folders, 1, lambda: True)
+
+
+def test_what_a_folder_takes(tmp_path):
+    for name in ("a", "b"):
+        (tmp_path / name).write_bytes(os.urandom(300_000))
+    assert 600_000 <= disk_use(tmp_path) < 700_000
+    assert disk_use(tmp_path, lambda: True) is None
+    assert disk_use(tmp_path / "missing") == 0
+    counted = []
+    assert over_limit([tmp_path], 200_000, never, counted.append)
+    assert 200_000 < counted[0] < 400_000  # no further than it had to
 
 
 def test_links_do_not_count_as_what_they_lead_to(tmp_path, outside):
@@ -258,3 +302,32 @@ def test_everything_in_a_workspace_is_given_to_the_build_user(tmp_path, outside,
     top = folders.workspace(7)
     expected = [top, src, top / "home", top / "venv", src / "file", src / "link"]
     assert given == {str(p): (64000, 64000) for p in (*expected, folders.cache("example"))}
+
+
+def test_a_build_is_told_of_the_package_cache(tmp_path, monkeypatch):
+    given = []
+    monkeypatch.setattr(workspace, "_give", lambda path, owner=workspace.USER: given.append(path))
+    folders = Folders(tmp_path / "data")
+    folders.create(7, "example")
+    given.clear()
+    folders.use_packages(7)
+    top = folders.workspace(7)
+    npm, cargo = top / "home" / ".npmrc", top / ".cargo" / "config.toml"
+    assert npm.read_bytes() == b"registry=http://localmason-package-cache:8102/\n"
+    assert tomllib.loads(cargo.read_text("utf-8")) == {
+        "source": {
+            "crates-io": {"replace-with": "localmason"},
+            "localmason": {"registry": "sparse+http://localmason-package-cache:8103/index/"},
+        }
+    }
+    assert sorted(given) == sorted([npm, cargo.parent, cargo])
+
+
+def test_the_folder_of_the_package_cache_is_given_to_its_user(tmp_path, monkeypatch):
+    given = []
+    monkeypatch.setattr(workspace, "_give", lambda path, owner: given.append((path, owner)))
+    folders = Folders(tmp_path / "data")
+    assert folders.packages == tmp_path / "data" / "packages"
+    folders.packages.rmdir()  # as if somebody cleared it
+    folders.prepare_packages()
+    assert folders.packages.is_dir() and given == [(folders.packages, "64001:64001")]

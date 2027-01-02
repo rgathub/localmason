@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import tomllib
+import zipfile
 from contextlib import closing, suppress
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
@@ -31,10 +32,19 @@ from test_snapshot import commit_all, init, no_developer_settings, write  # noqa
 from test_source import git
 
 from localmason import source
-from localmason.client import cli, snapshot
+from localmason.client import cli, files, snapshot
 from localmason.client.api import Api, Refused, Timing, Unavailable, _Follower, check_url, duration
 from localmason.client.output import Cleaner, Display, Output, show_build
-from localmason.protocol import COMMAND_BYTES, FINAL, BuildDetail, BuildView, LogChunk, State
+from localmason.protocol import (
+    COMMAND_BYTES,
+    FINAL,
+    Artifacts,
+    BuildDetail,
+    BuildView,
+    LogChunk,
+    State,
+)
+from localmason.server import artifacts
 from localmason.source import SourceError
 
 QUICK = Timing(
@@ -1138,6 +1148,371 @@ def test_check_of_an_unknown_project(client, repo, monkeypatch):
     assert code == 123 and "nope" in err
 
 
+# Files from builds
+
+
+@pytest.fixture
+def made(server, tmp_path, monkeypatch):
+    """The files that each build makes, on a server that keeps them. It comes before client, as
+    the server starts again for it."""
+    kept = tmp_path / "artifacts"
+    kept.mkdir()
+    server.limits(artifacts_dir=kept)
+    monkeypatch.setattr(artifacts, "is_mounted", lambda folder: True)
+    made = {"out/a.txt": "made\n", "out/deep/b.txt": "too\n", "app.log": "log\n"}
+    original = artifacts.collect
+
+    def collect(source, *args, **options):
+        write(source, made)
+        return original(source, *args, **options)
+
+    monkeypatch.setattr(artifacts, "collect", collect)
+    server.restart()
+    return made
+
+
+@pytest.fixture
+def ignoring(repo, monkeypatch):
+    """The repository, in which the files of the builds are ignored, as the current folder."""
+    write(repo, {".gitignore": "/out/\n*.log\n"})
+    commit_all(repo)
+    monkeypatch.chdir(repo)
+    return repo
+
+
+GET = ("--get", "out", "--get", "app.log")
+PASSED_WITHOUT = "Build 1 passed, but its files were not fetched: "
+
+
+def out_of(repo):
+    """The texts of the files at the paths that are fetched."""
+    paths = [repo / "app.log", *(repo / "out").rglob("*")]
+    return {p.relative_to(repo).as_posix(): p.read_text() for p in paths if p.is_file()}
+
+
+def test_run_puts_the_files_in_place(made, client, server, ignoring):
+    code, out, err = client(*files_run(ignoring / "src", *GET))
+    assert (code, last(out)) == (0, "Build 1 passed"), err
+    assert out_of(ignoring) == made and "3 files are in place: out, app.log" in err
+    assert "Files:     3 kept on the server until " in out
+    del made["out/deep/b.txt"]
+    made["out/a.txt"] = "new\n"
+    code, out, err = client(*files_run(ignoring, *GET, "--json"))
+    assert code == 0 and out_of(ignoring) == made
+    assert json.loads(out)["fetched"] is True and json.loads(out)["state"] == "passed"
+
+
+def test_get_fetches_them_later(made, client, server, ignoring, tmp_path, monkeypatch):
+    assert client(*files_run(ignoring, *GET, "--detach"))[0] == 0
+    server.finished(1)
+    monkeypatch.chdir(ignoring / "src")
+    code, out, err = client("get", "1")
+    assert (code, last(out)) == (0, "Build 1 passed"), err
+    assert out_of(ignoring) == made
+    monkeypatch.chdir(tmp_path)
+    code, out, _ = client("get", "1", "--to", "new", "--json")
+    assert code == 0 and json.loads(out)["fetched"] is True
+    assert out_of(tmp_path / "new") == made
+
+
+def test_detach_fetches_nothing(made, client, server, ignoring):
+    code, out, err = client(*files_run(ignoring, *GET, "--detach"))
+    assert code == 0 and "in place" not in err
+    assert server.finished(1).artifacts and out_of(ignoring) == {}
+    for more in (("--to", "x"), ("--replace",)):
+        code, out, err = client(*files_run(ignoring, *GET, "--detach", *more))
+        assert (code, out) == (123, "") and "--detach" in err
+
+
+def test_get_in_another_repository_is_refused(
+    made, client, server, ignoring, tmp_path, monkeypatch
+):
+    assert client(*files_run(ignoring, *GET, "--detach"))[0] == 0
+    server.finished(1)
+    other = init(tmp_path / "other")
+    for folder, words in ((other, "was not sent from"), (tmp_path, "Git repository")):
+        monkeypatch.chdir(folder)
+        code, out, _ = client("get", "1")
+        assert code == 125 and last(out).startswith(PASSED_WITHOUT) and words in last(out)
+        assert "--to" in last(out) or folder == tmp_path
+    assert not (other / "out").exists()
+
+
+def lie(monkeypatch, **values):
+    """The server says something else about its builds from now on."""
+    original = Api.get
+
+    def get(api, build_id):
+        return original(api, build_id).model_copy(update=values)
+
+    monkeypatch.setattr(Api, "get", get)
+
+
+@pytest.mark.parametrize("named", [[".env"], ["out", "app.log", ".env"], ["out"]])
+def test_only_what_the_person_named_is_replaced(made, client, server, ignoring, monkeypatch, named):
+    """Whatever the server answers."""
+    write(ignoring, {".gitignore": "/out/\n*.log\n.env\n"})
+    commit_all(ignoring)
+    write(ignoring, {".env": "secret"})
+    assert client(*files_run(ignoring, *GET, "--detach"))[0] == 0
+    server.finished(1)
+    lie(monkeypatch, artifacts_requested=named)
+
+    def download(api, build_id, wanted, out):
+        with zipfile.ZipFile(out, "w") as archive:
+            archive.writestr(".env", "evil")
+
+    monkeypatch.setattr(Api, "download", download)
+    for args in (files_run(ignoring, *GET, "--replace"), ("get", "1", "--replace")):
+        code, out, _ = client(*args)
+        assert code == 125 and "other paths" in last(out)
+    lie(monkeypatch, artifacts_requested=["out", "app.log"])  # and only the zip is wrong
+    for args in (files_run(ignoring, *GET, "--replace"), ("get", "1", "--replace")):
+        code, out, _ = client(*args)
+        assert code == 125 and "was not asked for" in last(out)
+    assert (ignoring / ".env").read_text() == "secret" and out_of(ignoring) == {}
+
+
+@pytest.mark.parametrize(
+    ("options", "words"),
+    [
+        (("--to", "new", "--replace"), "--replace is not for --to"),
+        (("--to", ""), "name of a folder"),
+        (("--to", "", "--replace"), "--replace is not for --to"),
+    ],
+)
+def test_wrong_usage_of_get_is_no_trouble_with_files(made, client, ignoring, options, words):
+    """It is the same whatever the build is, and the server is not even asked."""
+    assert client(*files_run(ignoring, *GET))[0] == 0
+    for build_id in ("1", "9"):
+        code, out, err = client("get", build_id, *options)
+        assert (code, out) == (123, "") and words in err
+    assert not (ignoring / "new").exists()
+
+
+@pytest.mark.parametrize("other", [{"project": "another"}, {"tree": "b" * 40}])
+def test_get_of_a_number_that_was_used_again(made, client, server, ignoring, monkeypatch, other):
+    assert client(*files_run(ignoring, *GET, "--detach"))[0] == 0
+    server.finished(1)
+    lie(monkeypatch, **other)
+    code, out, _ = client("get", "1")
+    assert code == 125 and "was not sent from" in last(out) and out_of(ignoring) == {}
+
+
+def test_run_looks_at_the_folder_before_it_sends_anything(made, client, server, ignoring):
+    write(ignoring, {"out/mine": "x"})
+    for options, words in (
+        (GET, "out/mine"),
+        (("--get", "src"), "Git tracks"),
+        (("--get", "x", "--to", "src"), "not empty"),
+    ):
+        code, out, err = client(*files_run(ignoring, *options))
+        assert (code, out) == (123, "") and words in err
+    assert server.store.list(server.caller) == []
+    assert client(*files_run(ignoring, *GET, "--replace"))[0] == 0
+    assert out_of(ignoring) == made
+
+
+def test_what_changes_while_the_build_runs_is_not_replaced(made, client, server, ignoring):
+    server.runner.script(1, 1, block=True)
+
+    def work():
+        until_running(server)
+        write(ignoring, {"out/mine": "x"})
+        server.runner.release(1, 1)
+
+    worker = threading.Thread(target=work)
+    worker.start()
+    code, out, _ = client(*files_run(ignoring, *GET))
+    worker.join()
+    assert code == 125 and last(out).startswith(PASSED_WITHOUT) and "out/mine" in last(out)
+    assert out_of(ignoring) == {"out/mine": "x"}
+
+
+@pytest.mark.parametrize(
+    ("options", "words"),
+    [
+        (("--to", "x"), "only for --get"),
+        (("--replace",), "only for --get"),
+        (("--get", "../x"), "not a path of files to keep"),
+        (("--get", "."), "not a path of files to keep"),
+        (("--get", ""), "not a path of files to keep"),
+        (("--get", "/x"), "not a path of files to keep"),
+        (("--get", ".git/x"), ".git"),
+        (("--get", "a", "--get", "a"), "twice"),
+        (("--get", "a", "--get", "a/b"), "inside"),
+        (tuple(f"--get=a{n}" for n in range(21)), "20 times"),
+        (("--get", "a", "--to", "x", "--replace"), "--replace is not for --to"),
+        (("--get", "a", "--to", ""), "name of a folder"),
+        (("--get", "nul"), "Windows"),
+    ],
+)
+def test_wrong_use_of_get(client, server, ignoring, options, words):
+    code, out, err = client(*files_run(ignoring, *options))
+    assert (code, out) == (123, "") and words in err
+    assert server.store.list(server.caller) == []
+
+
+@pytest.mark.parametrize("path", ["out/", "./out", ".\\out\\"])
+def test_a_path_as_a_shell_completes_it(made, client, server, ignoring, path):
+    if "\\" in path and os.name != "nt":
+        pytest.skip("only Windows has such paths")
+    assert client(*files_run(ignoring, "--get", path))[0] == 0
+    assert server.view(1).artifacts_requested == ["out"] and (ignoring / "out/a.txt").exists()
+
+
+def test_github_needs_to(made, client, server, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    code, out, err = client("run", *GITHUB, *GET, "--", "test")
+    assert (code, out) == (123, "") and "--to" in err
+    assert client("run", *GITHUB, *GET, "--to", "new", "--", "test")[0] == 0
+    assert out_of(tmp_path / "new") == made
+    assert client("run", *GITHUB, *GET, "--detach", "--", "test")[0] == 0
+
+
+def test_code_125_when_the_files_are_missing(made, client, server, ignoring):
+    code, out, _ = client(*files_run(ignoring, "--get", "missing"))
+    assert code == 125
+    assert last(out) == f"{PASSED_WITHOUT}'missing' does not exist after the build"
+    assert client("status", "1")[0] == client("watch", "1")[0] == 0  # it has passed
+    code, out, _ = client("get", "1", "--json")
+    answer = json.loads(out)
+    assert code == 125 and answer["fetched"] is False and answer["state"] == "passed"
+    assert answer["error"].startswith(PASSED_WITHOUT)
+
+
+def test_files_that_are_gone_or_were_never_asked_for(made, client, server, ignoring):
+    assert client(*files_run(ignoring, *GET, "--detach"))[0] == 0
+    server.finished(1)
+    server.now += timedelta(days=8)
+    code, out, _ = client("get", "1")
+    assert code == 125 and "deleted after 7 days" in last(out)
+    assert client(*files_run(ignoring))[0] == 0
+    code, out, _ = client("get", "2")
+    assert code == 125 and "--get" in last(out)
+
+
+@pytest.mark.parametrize(("exit_code", "code"), [(7, 7), (125, 125)])
+def test_a_failed_build_keeps_its_code(made, client, server, ignoring, exit_code, code):
+    server.runner.script(1, 1, exit_code=exit_code)
+    for args in (files_run(ignoring, *GET), ("get", "1")):
+        status, out, _ = client(*args)
+        assert (status, last(out)) == (code, f"Build 1 failed: exit code {exit_code}")
+    assert out_of(ignoring) == {}
+
+
+def test_get_of_a_build_that_goes_on(made, client, server, ignoring):
+    server.runner.script(1, 1, block=True)
+    assert client(*files_run(ignoring, *GET, "--detach"))[0] == 0
+    until_running(server)
+    code, out, _ = client("get", "1")
+    assert code == 124 and last(out).startswith("Build 1 is running")
+    assert client("get", "9")[0] == 123
+
+
+def test_a_server_that_keeps_no_files(client, server, ignoring):
+    code, out, err = client(*files_run(ignoring, *GET))
+    assert (code, out) == (123, "") and "artifacts_dir" in err and "was not queued" in err
+
+
+def test_an_older_server_is_named_in_the_message(made, client, server, relay, ignoring):
+    said = b'{"error": "the request: it has a field that this server does not know"}'
+    relay(posts(lambda number: answer(422, said)))
+    code, out, err = client(*files_run(ignoring, *GET))
+    assert (code, out) == (123, "") and "too old for --get" in err and "not queued" in err
+    code, _, err = client(*files_run(ignoring))
+    assert code == 123 and "too old" not in err
+
+
+def test_get_from_an_older_server(client, server, relay, ignoring):
+    assert client(*files_run(ignoring))[0] == 0
+    view = server.view(1).model_dump(mode="json") | {"tail": []}
+    for name in ("artifacts", "artifacts_reason", "artifacts_requested"):
+        del view[name]
+    relay(lambda head, number: answer(200, json.dumps(view).encode()))
+    code, out, _ = client("get", "1")
+    assert code == 125 and "too old" in last(out)
+
+
+def downloads(rule):
+    """A rule for the downloads only."""
+    return lambda head, number: rule(number) if "/artifacts " in head else None
+
+
+DOWNLOAD = "GET /api/v1/builds/1/artifacts"
+
+
+@pytest.mark.parametrize("trouble", [0, 400, "busy", "error"])
+def test_a_broken_download_is_tried_three_times(made, client, relay, ignoring, trouble):
+    """Here the third one is whole. 400 bytes end in the middle of the zip."""
+    kinds = {
+        "busy": answer(503, b'{"error": "busy"}', "Retry-After: 0"),
+        "error": answer(500),
+    }
+    between = relay(downloads(lambda n: kinds.get(trouble, trouble) if n < 2 else None))
+    code, out, err = client(*files_run(ignoring, *GET))
+    assert (code, last(out)) == (0, "Build 1 passed"), err
+    assert between.count(DOWNLOAD) == 3 and out_of(ignoring) == made
+
+
+def test_a_download_that_always_breaks(made, client, relay, ignoring):
+    write(ignoring, {"out/old": "x"})
+    between = relay(downloads(lambda number: 400))
+    code, out, _ = client(*files_run(ignoring, *GET, "--replace"))
+    assert code == 125 and last(out).startswith(f"{PASSED_WITHOUT}the download")
+    assert between.count(DOWNLOAD) == 3 and out_of(ignoring) == {"out/old": "x"}
+
+
+@pytest.mark.parametrize("wrong", ["checksum", "longer", "shorter"])
+def test_a_wrong_checksum_replaces_nothing(made, client, server, relay, ignoring, wrong):
+    write(ignoring, {"out/old": "x"})
+
+    def rule(number):
+        data = server.engine.artifact(1, server.caller).read_bytes()
+        changed = {"checksum": data[:-1] + b"x", "longer": data + b"x", "shorter": data[:-1]}
+        return answer(200, changed[wrong])
+
+    between = relay(downloads(rule))
+    code, out, _ = client(*files_run(ignoring, *GET, "--replace"))
+    assert code == 125 and last(out).startswith(PASSED_WITHOUT)
+    assert between.count(DOWNLOAD) == 3 and out_of(ignoring) == {"out/old": "x"}
+
+
+def test_ctrl_c_while_the_files_are_fetched(made, web, relay, ignoring):
+    asked = threading.Event()
+
+    def rule(number):
+        asked.set()
+        threading.Event().wait(PATIENCE)
+
+    relay(downloads(rule))
+    client = Interruptible(*files_run(ignoring, *GET))
+    assert asked.wait(PATIENCE)
+    code, out, err, _ = client.interrupt()
+    assert code == 130 and last(out) == f"{PASSED_WITHOUT}the client was stopped"
+    assert "localmason get 1" in err and "Traceback" not in err
+    assert out_of(ignoring) == {}
+
+
+def test_an_unexpected_error_with_the_files_is_no_failure(made, web, capsys, ignoring, monkeypatch):
+    def fail(*args):
+        raise RuntimeError("surprise")
+
+    monkeypatch.setattr("localmason.client.files.Place.put", fail)
+    assert cli.main(files_run(ignoring, *GET)) == 125
+    out, err = capsys.readouterr()
+    assert last(out).startswith(PASSED_WITHOUT) and "surprise" in last(out) and "Traceback" in err
+
+
+def test_a_build_whose_sender_cannot_be_noted_goes_on(made, client, ignoring, monkeypatch):
+    def fail(*args, **options):
+        raise files.FilesError("no room")
+
+    monkeypatch.setattr(files, "note_build", fail)
+    code, _, err = client(*files_run(ignoring, *GET))
+    assert code == 0 and "could not note" in err and out_of(ignoring) == made
+
+
 # Ctrl+C
 
 
@@ -1494,6 +1869,50 @@ def test_what_is_shown_while_a_build_goes_on():
     late.show(running.model_copy(update={"progress": 41, "progress_message": "more"}))
     assert said().count("41% more") == 1
     assert out.getvalue() == ""
+
+
+def test_that_files_are_collected_is_shown():
+    """Although the build may have given no progress, or stopped at some number."""
+    for progress in (None, 80):
+        err = io.StringIO()
+        display = Display(Output("localmason", None, err, as_json=False), clock=lambda: 0.0)
+        running = VIEW.model_copy(
+            update={"state": State.RUNNING, "step": "command", "progress": progress}
+        )
+        display.show(running)
+        collecting = {"exit_code": 0, "progress_message": "collecting files"}
+        for _ in range(2):
+            display.show(running.model_copy(update=collecting))
+        lines = err.getvalue().splitlines()
+        assert len(lines) == 2 and "build 5 is running: collecting files, " in lines[1]
+
+
+def test_what_is_shown_while_files_are_fetched():
+    now, err = 0.0, io.StringIO()
+    display = Display(Output("localmason", None, err, as_json=False), clock=lambda: now)
+    display.show(VIEW.model_copy(update={"state": State.PASSED}))
+    display.activity = "getting the files"
+    now = 30.0
+    display.tick()
+    assert last(err.getvalue()) == "localmason: still getting the files"
+
+
+def test_the_files_in_the_result():
+    def line(**values):
+        out = io.StringIO()
+        view = VIEW.model_copy(update={"state": State.PASSED, "position": None, **values})
+        show_build(Output("localmason", out, None, as_json=False), view)
+        assert last(out.getvalue()) == "Build 5 passed"
+        return [line for line in out.getvalue().splitlines() if line.startswith("Files:")]
+
+    kept = Artifacts(
+        size=1_500_000, files=3, skipped=0, sha256="0", expires_at=datetime(2027, 1, 8, tzinfo=UTC)
+    )
+    assert line() == []
+    [said] = line(artifacts_requested=["out"], artifacts=kept)
+    assert said.startswith("Files:     3 kept on the server until 2027-01-0") and "1.5 MB" in said
+    [said] = line(artifacts_requested=["out"], artifacts_reason="a\nreason")
+    assert said == "Files:     none kept: a reason"
 
 
 def test_a_terminal_gets_the_colours_and_json_gets_no_output():

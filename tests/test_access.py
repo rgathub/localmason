@@ -136,7 +136,8 @@ def callers(server, people):
 @pytest.mark.parametrize(("address", "who"), RULES.items())
 def test_who_may_do_what(server, callers, web, address, who):
     method, path = address
-    path = path.format(build_id=9, key_id=9, name="nobody")
+    names = dict.fromkeys(("name", "project", "secret"), "nobody")
+    path = path.format(build_id=9, key_id=9, image_id="none", **names)
     for key in (None, WRONG):
         assert (answer(web, method, path, key)[0] == 401) == (who is not Who.ANYONE)
     for caller, key in callers.items():

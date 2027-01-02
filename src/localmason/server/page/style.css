@@ -743,3 +743,38 @@ fieldset input {
 td > button + button {
   margin-left: 0.5rem;
 }
+
+/* Storage */
+
+.message > :last-child {
+  margin-bottom: 0;
+}
+
+.message > p {
+  margin-bottom: 0.25rem;
+}
+
+div.message {
+  margin-bottom: 1rem;
+}
+
+.message ul {
+  margin-top: 0;
+  padding-left: 1.25rem;
+}
+
+/* All names of an image, one below the other. */
+.names > span {
+  display: block;
+}
+
+.size {
+  white-space: nowrap;
+}
+
+/* Why an image stays needs more room than it would get beside a long name. */
+@media (min-width: 600px) {
+  .images th:nth-child(4) {
+    width: 30%;
+  }
+}

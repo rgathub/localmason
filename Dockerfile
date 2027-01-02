@@ -2,7 +2,7 @@
 #
 # For Debian instead of Alpine, change the base below to python:3.13-slim-trixie, and the line with
 # apk to:
-#   RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
+#   RUN apt-get update && apt-get install -y --no-install-recommends git iptables && rm -rf /var/lib/apt/lists/*
 # Base images are named by tag, so that a rebuild gets their updates: it can differ from the last one.
 ARG BASE=python:3.13-alpine
 
@@ -25,8 +25,11 @@ COPY src ./src
 RUN uv sync --locked --no-dev --extra server --no-editable
 
 FROM $BASE
-# Git fetches the commits that are built from GitHub.
-RUN apk add --no-cache git ca-certificates
+# Which of LocalMason's images this is.
+LABEL localmason.image=server
+# Git fetches the commits that are built from GitHub. iptables sets the rules of a build's network, in
+# a container of this image.
+RUN apk add --no-cache git ca-certificates iptables
 COPY --from=build /opt/localmason /opt/localmason
 ENV PATH=/opt/localmason/bin:$PATH
 # It stays root, which it needs for the Docker socket and to give each workspace to the user that

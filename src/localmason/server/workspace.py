@@ -3,23 +3,37 @@
 Builds write here as they like, so nothing in this file follows a link.
 """
 
+import io
 import logging
 import os
 import re
 import shutil
 import stat
-from collections.abc import Callable, Iterable
-from contextlib import suppress
+import time
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager, suppress
 from pathlib import Path
+from typing import Literal
 from uuid import UUID
 
-from localmason.server.runner import USER
+from localmason.server.config import MAX_SIZE, PACKAGES_HOST, PACKAGES_PORTS
+from localmason.server.runner import PACKAGES_USER, USER
 
 # Bytes of a path below a measured folder. No tree may keep the thread that measures all caches.
 PATH_MEASURED = 32 * 1024
 # Bytes of a path, after which folders are opened from there and not from the top. With one more
 # name, of 255 at most, it stays below the 4,095 that Linux takes.
 PATH_OPENED = 3800
+# What tells npm and Cargo of the package cache. A project's own settings are in /work/src, which
+# both of them prefer.
+NPM_SETTINGS = f"registry=http://{PACKAGES_HOST}:{PACKAGES_PORTS['npm']}/\n"
+CARGO_SETTINGS = f"""\
+[source.crates-io]
+replace-with = "localmason"
+
+[source.localmason]
+registry = "sparse+http://{PACKAGES_HOST}:{PACKAGES_PORTS["crates"]}/index/"
+"""
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +50,8 @@ class Folders:
         self.uploads = data / "uploads"
         self.logs = data / "logs"
         self.caches = data / "cache"
-        self.trash = data / "trash"  # caches on their way out
+        self.trash = data / "trash"  # caches and workspaces on their way out
+        self.packages = data / "packages"  # the package cache of all projects, which fills it
         for folder in vars(self).values():
             folder.mkdir(parents=True, exist_ok=True)
 
@@ -56,8 +71,26 @@ class Folders:
         return self.caches / project
 
     def clear(self, build_id: int) -> bool:
-        """Delete what a build had besides its upload and log. False if some of it is left."""
-        return all([delete(self.workspace(build_id)), delete(self.fetch(build_id))])
+        """Delete what a build had besides its upload and log. False if some of it is in the way.
+
+        The workspace is moved away first. So it is whole or gone for a server that starts after
+        this one ended in the middle, and that server may still want to keep files from it.
+        """
+        workspace = self.workspace(build_id)
+        doomed = self.trash / f"workspace-{build_id}-{time.time_ns()}"
+        moved = True
+        try:
+            os.rename(workspace, doomed)
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            logger.warning(
+                "could not move %s away, which is tried again later: %s", workspace, error
+            )
+            moved = False
+        else:
+            delete(doomed)  # what is left goes with the next sweep
+        return delete(self.fetch(build_id)) and moved
 
     def create(self, build_id: int, project: str) -> Path:
         """Make a build's empty workspace and its project's cache, and return its src folder."""
@@ -70,10 +103,28 @@ class Folders:
         _give(cache)
         return workspace / "src"
 
+    def use_packages(self, build_id: int) -> None:
+        """Tell npm and Cargo of the package cache, in a workspace that no step has used yet."""
+        workspace = self.workspace(build_id)
+        cargo = workspace / ".cargo"
+        cargo.mkdir()
+        _give(cargo)
+        for path, text in (
+            (workspace / "home" / ".npmrc", NPM_SETTINGS),
+            (cargo / "config.toml", CARGO_SETTINGS),
+        ):
+            path.write_text(text, encoding="utf-8", newline="\n")
+            _give(path)
 
-def _give(path: str | Path) -> None:
+    def prepare_packages(self) -> None:
+        """Let the package cache write into its folder. What is in there is its own already."""
+        self.packages.mkdir(exist_ok=True)
+        _give(self.packages, PACKAGES_USER)
+
+
+def _give(path: str | Path, owner: str = USER) -> None:
     if os.name != "nt":
-        user, group = map(int, USER.split(":"))
+        user, group = map(int, owner.split(":"))
         os.chown(path, user, group, follow_symlinks=False)
 
 
@@ -160,24 +211,92 @@ def _writable_first(function, name, error) -> None:
     function(name)
 
 
-class _OpenFolder:
-    """It closes itself once nothing uses it any more."""
+class OpenFolder:
+    """A folder that was opened without following a link. It closes itself once nothing uses it.
+
+    What is in it is reached from here by one name at a time, so that no link in the path of a
+    parent counts either. Windows has no descriptors of folders: there, where only the tests run,
+    each call looks at the path once more.
+    """
 
     descriptor = None
 
-    def __init__(self, path: str, base: "_OpenFolder | None"):
-        self.descriptor = os.open(path, FOLDER, dir_fd=base.descriptor if base else None)
+    def __init__(self, path: str, base: "OpenFolder | None" = None):
+        if os.name == "nt":
+            self._path = os.path.join(base._path, path) if base else path
+            if _is_link(self._path) or not os.path.isdir(self._path):
+                raise NotADirectoryError(f"not a folder: {path}")
+        else:
+            self.descriptor = os.open(path, FOLDER, dir_fd=base.descriptor if base else None)
 
     def __del__(self) -> None:
         if self.descriptor is not None:
             os.close(self.descriptor)
 
+    def entries(self) -> AbstractContextManager[Iterator[os.DirEntry[str]]]:
+        """As of os.scandir. What an entry says about itself may be out of date."""
+        return os.scandir(self._path if self.descriptor is None else self.descriptor)
 
-def over_limit(folders: Iterable[Path], limit: int, interrupted: Callable[[], bool]) -> bool:
+    def kind(self, name: str) -> Literal["file", "folder", "link", "other"] | None:
+        """What there is of this name. None if there is nothing."""
+        try:
+            if self.descriptor is None:
+                mode = os.lstat(path := os.path.join(self._path, name)).st_mode
+                if _is_link(path):
+                    return "link"
+            else:
+                mode = os.stat(name, dir_fd=self.descriptor, follow_symlinks=False).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        if stat.S_ISLNK(mode):
+            return "link"
+        return "folder" if stat.S_ISDIR(mode) else "file" if stat.S_ISREG(mode) else "other"
+
+    def open_file(self, name: str) -> io.FileIO:
+        """Open a file to read it. Raises OSError for anything else, a link included."""
+
+        def opener(name: str, flags: int) -> int:
+            if self.descriptor is None:
+                path = os.path.join(self._path, name)
+                if _is_link(path):
+                    raise OSError("it is a link")
+                return os.open(path, flags)
+            # Not to wait for somebody at the other end of a pipe.
+            flags |= os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+            return os.open(name, flags, dir_fd=self.descriptor)
+
+        file = open(name, "rb", buffering=0, opener=opener)  # noqa: SIM115 - the caller closes it
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            file.close()
+            raise OSError("it is not a file")
+        return file
+
+
+def _is_link(path: str) -> bool:
+    return os.path.islink(path) or os.path.isjunction(path)
+
+
+def disk_use(folder: Path, interrupted: Callable[[], bool] = lambda: False) -> int | None:
+    """How many bytes of disk a folder takes. None if interrupted, or if a path in it is longer
+    than PATH_MEASURED."""
+    found = []
+    over_limit([folder], MAX_SIZE, interrupted, found.append)
+    return found[0] if found else None
+
+
+def over_limit(
+    folders: Iterable[Path],
+    limit: int,
+    interrupted: Callable[[], bool],
+    tell: Callable[[int], object] = lambda size: None,
+) -> bool:
     """Whether the folders take more than this many bytes of disk together.
 
     The answer is also yes if a path in them is longer than PATH_MEASURED. What disappears or
     cannot be read meanwhile is not counted. Interrupted, the answer is no.
+
+    tell is called with the bytes that were counted: all of them, or as many as went over the
+    limit. It is not called after an interruption or for such a long path.
     """
     total = 0
     linked = set()  # files with several names, which take space only once
@@ -188,7 +307,7 @@ def over_limit(folders: Iterable[Path], limit: int, interrupted: Callable[[], bo
         try:
             base, above, name, length = waiting.pop()
             path = os.path.join(above, name)
-            here = None if os.name == "nt" else _OpenFolder(path, base)
+            here = None if os.name == "nt" else OpenFolder(path, base)
             with os.scandir(here.descriptor if here else path) as entries:
                 if here and len(os.fsencode(path)) > PATH_OPENED:
                     base, path = here, ""
@@ -210,9 +329,12 @@ def over_limit(folders: Iterable[Path], limit: int, interrupted: Callable[[], bo
                     blocks = getattr(info, "st_blocks", None)
                     total += info.st_size if blocks is None else blocks * 512
                     if total > limit:
+                        tell(total)
                         return True
         except OSError:
             continue
+    if not waiting:
+        tell(total)
     return False
 
 

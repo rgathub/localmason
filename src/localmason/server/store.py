@@ -6,12 +6,14 @@ methods, which see all, are for the engine.
 
 import builtins
 import json
+import sqlite3
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from localmason.protocol import FINAL, BuildRequest, BuildView, State
-from localmason.server.accounts import Accounts, Caller, Role
+from localmason.protocol import FINAL, Artifacts, BuildRequest, BuildView, State
+from localmason.server.accounts import PAGE, Accounts, Caller, Role
 from localmason.server.database import Database, utc
 
 # What may change while a build goes on. Its request is fixed, and only finish() records the end.
@@ -19,14 +21,18 @@ _UPDATABLE = frozenset(
     (
         "state tree started_at step step_index step_log_offset cancel_requested "
         "waiting_reason progress progress_message log_size log_cut cpus memory timeout stop_cause "
-        "stopping"
+        "stopping artifact_name artifact_attempts packages boot_id"
     ).split()
 )
+COLLECTING = "collecting files"
+NOT_KEPT = "the server had trouble with the files, which is described in its own log"
+DID_NOT_PASS = "the build did not pass, and only files of a build that passed are kept"
 _FINAL_SQL = ", ".join(f"'{state}'" for state in sorted(FINAL))
 # position counts the queue from 1, the next build to run. It takes two counts, as SQLite would use
 # only the rank of the index for (rank, id) <= (...).
 _SELECT = """
-SELECT *, (SELECT name FROM users WHERE users.id = builds.user_id) AS user,
+SELECT *, json_extract(request, '$.artifacts') AS artifacts_requested,
+(SELECT name FROM users WHERE users.id = builds.user_id) AS user,
 CASE WHEN state = 'queued' THEN
     (SELECT COUNT(*) FROM builds AS other WHERE other.state = 'queued'
         AND other.rank < builds.rank)
@@ -42,6 +48,10 @@ class NotAllowed(Exception):
 
 class RequestTaken(Exception):
     """The request ID belongs to a build of another user."""
+
+
+class QueueFull(Exception):
+    """Too many builds wait already. The message is for the client, which is to try again."""
 
 
 def unknown_project(project: str) -> str:
@@ -79,12 +89,53 @@ class InternalRow:
     stop_cause: str | None = None
     # Whether a step was about to be stopped for it, so that how it exited says nothing.
     stopping: bool = False
+    # Whether its command passed, which nothing changes any more.
+    passed: bool = False
+    artifact_name: str | None = None  # of its zip, which may not be whole or not be there
+    artifact_attempts: int = 0  # to make it, each counted before it began
+    packages: bool | None = None  # whether it uses the package cache, once that is decided
+    # Of the run of the machine in which its last step started. None for a build from before this
+    # was stored, and where the machine has no such ID.
+    boot_id: str | None = None
+
+
+@dataclass(frozen=True)
+class Zip:
+    """The files of a build in the artifacts folder."""
+
+    build_id: int
+    user_id: int | None
+    name: str | None  # None once it is deleted
+    size: int | None  # None if it is not whole
+    expires_at: datetime | None
+    reason: str | None  # why it is deleted, or is about to be
 
 
 @dataclass(frozen=True)
 class Pause:
     user: str  # the name of who paused the queue
     since: datetime
+
+
+def _view(row: sqlite3.Row) -> BuildView:
+    fields = dict(row)
+    # Not by the name alone, as an older server let a key have that one. A build of such a key that
+    # was revoked before there were accounts has no key_id and shows as from the page: accepted.
+    fields["from_page"] = row["client"] == PAGE and row["key_id"] is None
+    state, reason = row["state"], row["artifacts_reason"]
+    fields["command"] = json.loads(row["command"])
+    fields["artifacts_requested"] = json.loads(row["artifacts_requested"] or "[]")
+    fields["artifacts"] = fields["artifacts_reason"] = None
+    if fields["artifacts_requested"]:
+        if row["artifact_size"] is not None and row["artifact_name"] and not reason:
+            names = Artifacts.model_fields
+            fields["artifacts"] = {name: row[f"artifact_{name}"] for name in names}
+        elif state in FINAL:
+            passed = state == State.PASSED
+            fields["artifacts_reason"] = (reason or NOT_KEPT) if passed else DID_NOT_PASS
+        elif row["passed"]:
+            fields["progress_message"] = COLLECTING
+    return BuildView.model_validate(fields)
 
 
 class Store:
@@ -98,10 +149,7 @@ class Store:
         self.db.close()
 
     def _views(self, clauses: str, params: tuple = ()) -> builtins.list[BuildView]:
-        return [
-            BuildView.model_validate(dict(row) | {"command": json.loads(row["command"])})
-            for row in self.db.rows(f"{_SELECT} {clauses}", params)
-        ]
+        return [_view(row) for row in self.db.rows(f"{_SELECT} {clauses}", params)]
 
     def add(
         self,
@@ -111,10 +159,13 @@ class Store:
         config_version: str,
         commit: str | None,
         tree: str | None,
+        max_queued: int,
+        max_queued_each: int,
     ) -> tuple[BuildView, bool]:
         """Queue a build. A repeated request_id returns the first build and False.
 
-        Raises NotAllowed and RequestTaken, as earlier() does.
+        Raises NotAllowed and RequestTaken, as earlier() does, and QueueFull if that many wait,
+        in all or of the caller's user.
         """
         source = request.source
         values = {
@@ -137,6 +188,7 @@ class Store:
             caller = self._check_rights(request, caller)
             if first := self._earlier(request, caller):
                 return first, False
+            self._check_room(caller, max_queued, max_queued_each)
             values["user_id"] = caller.user_id
             values["key_id"] = None if caller.signed_in else caller.credential[1]
             columns = ", ".join(f'"{name}"' for name in values)
@@ -145,6 +197,22 @@ class Store:
                 f"INSERT INTO builds ({columns}) VALUES ({marks})", tuple(values.values())
             )
             return self._earlier(request, caller), True
+
+    def _check_room(self, caller: Caller, most: int, most_each: int) -> None:
+        """In the transaction that adds the build, so that requests at once cannot all get in."""
+        [[waiting, own]] = self.db.rows(
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE user_id = ?) FROM builds "
+            "WHERE state = 'queued'",
+            (caller.user_id,),  # keys without a user are nobody's, and not one user's
+        )
+        if waiting >= most:
+            builds = "build is" if waiting == 1 else "builds are"
+            raise QueueFull(f"the queue is full: {waiting} {builds} waiting")
+        if own >= most_each:
+            builds = "build" if own == 1 else "builds"
+            raise QueueFull(
+                f"you have {own} {builds} waiting already, which is the most for one user"
+            )
 
     def earlier(self, request: BuildRequest, caller: Caller) -> BuildView | None:
         """The build that was made for the same request_id, if there is one.
@@ -260,6 +328,59 @@ class Store:
         rows = self.db.rows("SELECT user, since FROM pause")
         return Pause(rows[0]["user"], datetime.fromisoformat(rows[0]["since"])) if rows else None
 
+    def ask_cleanup(self, target: str) -> bool:
+        """Note what is to be cleared, until forget_cleanup(). False if that was asked already."""
+        changed = self.db.execute(
+            "INSERT INTO cleanups (target, asked_at) VALUES (?, ?) ON CONFLICT DO NOTHING",
+            (target, utc(datetime.now(UTC))),
+        )
+        return changed == 1
+
+    def cleanups(self) -> set[str]:
+        return {row["target"] for row in self.db.rows("SELECT target FROM cleanups")}
+
+    def forget_cleanup(self, target: str) -> None:
+        self.db.execute("DELETE FROM cleanups WHERE target = ?", (target,))
+
+    def note_cache_use(self, project: str, when: datetime) -> None:
+        self.db.execute(
+            "INSERT INTO cache_uses (project, last_used) VALUES (?, ?) "
+            "ON CONFLICT DO UPDATE SET last_used = excluded.last_used",
+            (project, utc(when)),
+        )
+
+    def adopt_caches(self, projects: Iterable[str], when: datetime) -> None:
+        """Count caches of which no use is known, as from before an upgrade, as used then."""
+        with self.db.transaction():
+            for project in projects:
+                self.db.execute(
+                    "INSERT INTO cache_uses (project, last_used) VALUES (?, ?) "
+                    "ON CONFLICT DO NOTHING",
+                    (project, utc(when)),
+                )
+
+    def cache_uses(self) -> dict[str, datetime]:
+        """When each project's cache was last used."""
+        rows = self.db.rows("SELECT project, last_used FROM cache_uses")
+        return {row["project"]: datetime.fromisoformat(row["last_used"]) for row in rows}
+
+    def forget_cache_use(self, project: str) -> None:
+        self.db.execute("DELETE FROM cache_uses WHERE project = ?", (project,))
+
+    def note_loaded_images(self, images: Iterable[str]) -> None:
+        """Store which images the configuration of a server that starts names, for
+        localmason-admin: it reads the file, which may have changed since."""
+        self.db.execute(
+            "INSERT INTO loaded (id, images) VALUES (1, ?) "
+            "ON CONFLICT (id) DO UPDATE SET images = excluded.images",
+            (json.dumps(sorted(set(images))),),
+        )
+
+    def loaded_images(self) -> set[str] | None:
+        """None if no server has told."""
+        rows = self.db.rows("SELECT images FROM loaded")
+        return set(json.loads(rows[0]["images"])) if rows else None
+
     def unwelcome(self) -> builtins.list[tuple[BuildView, str]]:
         """Queued builds whose owner may not send them any more, and why, in their order."""
         reasons = {
@@ -287,16 +408,18 @@ class Store:
     def internal(self, build_id: int) -> InternalRow:
         rows = self.db.rows(
             "SELECT step_index, step_log_offset, cancel_requested, cpus, memory, timeout, "
-            "stop_cause, stopping "
+            "stop_cause, stopping, passed, artifact_name, artifact_attempts, packages, boot_id "
             "FROM builds WHERE id = ?",
             (build_id,),
         )
         if not rows:
             raise KeyError(build_id)
-        step_index, step_log_offset, cancel_requested, *rest, stopping = rows[0]
-        return InternalRow(
-            step_index, step_log_offset, bool(cancel_requested), *rest, bool(stopping)
-        )
+        values = dict(rows[0])
+        for name in ("cancel_requested", "stopping", "passed"):
+            values[name] = bool(values[name])
+        if values["packages"] is not None:
+            values["packages"] = bool(values["packages"])
+        return InternalRow(**values)
 
     def update(self, build_id: int, **fields) -> BuildView:
         """Change columns of a build and return it as it is afterwards.
@@ -327,17 +450,90 @@ class Store:
         *,
         exit_code: int | None = None,
         reason: str | None = None,
+        files: Artifacts | None = None,
+        files_reason: str | None = None,
     ) -> bool:
-        """Put a build in a final state. False if it already was in one."""
+        """Put a build in a final state. False if it already was in one.
+
+        One whose pass is stored ends as passed, whatever is asked for.
+        """
         if state not in FINAL:
             raise ValueError(f"{state} is not a final state")
         # One conditional statement, so that only one of two callers can win.
         changed = self.db.execute(
-            "UPDATE builds SET state = ?, exit_code = ?, reason = ?, finished_at = ?, "
-            f"waiting_reason = NULL WHERE id = ? AND state NOT IN ({_FINAL_SQL})",
-            (state, exit_code, reason, utc(datetime.now(UTC)), build_id),
+            "UPDATE builds SET state = iif(passed, 'passed', ?), exit_code = iif(passed, 0, ?), "
+            "reason = iif(passed, NULL, ?), finished_at = ?, waiting_reason = NULL, "
+            "artifact_size = ?, artifact_files = ?, artifact_skipped = ?, artifact_sha256 = ?, "
+            "artifact_expires_at = ?, artifacts_reason = ? "
+            f"WHERE id = ? AND state NOT IN ({_FINAL_SQL})",
+            (
+                *(state, exit_code, reason, utc(datetime.now(UTC))),
+                *((files.size, files.files, files.skipped, files.sha256) if files else [None] * 4),
+                *(utc(files.expires_at) if files else None, files_reason),
+                build_id,
+            ),
         )
         return changed == 1
+
+    def keep_pass(self, build_id: int) -> bool:
+        """Store that the command of a build that runs has passed. False if it does not run.
+
+        The build goes on until finish(), which can then only end it as passed.
+        """
+        changed = self.db.execute(
+            "UPDATE builds SET passed = 1, exit_code = 0, stop_cause = NULL, stopping = 0 "
+            "WHERE id = ? AND state = 'running'",
+            (build_id,),
+        )
+        return changed == 1
+
+    def _zips(self, condition: str, params: tuple = ()) -> builtins.list[Zip]:
+        """In the order in which their builds ended."""
+        return [
+            Zip(
+                build_id=row["id"],
+                user_id=row["user_id"],
+                name=row["artifact_name"],
+                size=row["artifact_size"],
+                expires_at=(at := row["artifact_expires_at"]) and datetime.fromisoformat(at),
+                reason=row["artifacts_reason"],
+            )
+            for row in self.db.rows(
+                "SELECT id, user_id, artifact_name, artifact_size, artifact_expires_at, "
+                f"artifacts_reason FROM builds WHERE {condition} ORDER BY finished_at, id",
+                params,
+            )
+        ]
+
+    def zip_of(self, build_id: int) -> Zip | None:
+        """The zip that a build has or had."""
+        zips = self._zips("id = ? AND artifact_size IS NOT NULL", (build_id,))
+        return zips[0] if zips else None
+
+    def zips(self) -> builtins.list[Zip]:
+        """All that take room, also those that are about to be deleted."""
+        return self._zips("artifact_name IS NOT NULL AND artifact_size IS NOT NULL")
+
+    def zips_to_delete(self, now: datetime, before: datetime) -> builtins.list[Zip]:
+        """Those that have expired, were given up or are not whole, and those of builds that
+        finished before then, whose records are to be deleted."""
+        return self._zips(
+            f"artifact_name IS NOT NULL AND state IN ({_FINAL_SQL}) AND (artifact_size IS NULL "
+            "OR artifacts_reason IS NOT NULL OR artifact_expires_at <= ? OR finished_at < ?)",
+            (utc(now), utc(before)),
+        )
+
+    def give_up_zip(self, build_id: int, reason: str) -> None:
+        """Say why a zip is deleted, before that is done. The first reason stays."""
+        self.db.execute(
+            "UPDATE builds SET artifacts_reason = ? WHERE id = ? AND artifact_size IS NOT NULL "
+            "AND artifacts_reason IS NULL",
+            (reason, build_id),
+        )
+
+    def forget_zip(self, build_id: int) -> None:
+        """Note that the zip of a build is deleted, after which its record may go as well."""
+        self.db.execute("UPDATE builds SET artifact_name = NULL WHERE id = ?", (build_id,))
 
     def find_pass(
         self,
@@ -366,10 +562,13 @@ class Store:
         return rows[0]["tree"] if rows else None
 
     def delete_older_than(self, when: datetime) -> builtins.list[int]:
-        """Delete builds that finished before then, and return their IDs."""
+        """Delete builds that finished before then, and return their IDs.
+
+        Not those that may still have a zip, as nothing else knows its name.
+        """
         rows = self.db.rows(
             f"DELETE FROM builds WHERE state IN ({_FINAL_SQL}) "
-            "AND COALESCE(finished_at, created_at) < ? RETURNING id",
+            "AND COALESCE(finished_at, created_at) < ? AND artifact_name IS NULL RETURNING id",
             (utc(when),),
         )
         return sorted(row["id"] for row in rows)

@@ -22,6 +22,8 @@ are in scope:
 
 - using the API without a valid key or sign-in, or with one that was revoked or ended, or of a disabled account;
 - a user or a key that sees or cancels another user's build, or reads its log, through the API;
+- a user or a key that fetches files of another user's build, or an address for a
+  download that works more than once or after its time;
 - a user or a key that sends builds to a project that it is not allowed;
 - a user or a key that does what only an admin, or only a sign-in, may do;
 - a build that signs in, other than through a proxy or where `sign_in_from_host`
@@ -34,6 +36,9 @@ are in scope:
   it load something from elsewhere;
 - another website that uses somebody's sign-in on the web page;
 - uploaded files that are written outside the build's workspace;
+- files from a build that make the client write, replace or delete anything outside
+  the paths that were asked for, or the folder given with `--to`;
+- a build that changes what the package cache of all projects gives to other builds;
 - a server that touches containers other than its own;
 - a password, key, sign-in or the GitHub token in a log, an error message or a build;
 - a build recorded as passed that did not pass, other than in the shutdown case
@@ -51,8 +56,11 @@ not trust:
   build, or reads its files.
 - A build can read all that its project gives it, such as the code of a private
   repository and the variables in `env`.
-- Builds can reach the internet and your network. They can reach each other
-  unless their network is made as [the guide](docs/unraid.md#4-make-a-network-for-builds) says.
+- Builds can reach the internet. They cannot reach each other or private addresses,
+  but for those in `allow`. Public addresses are open to them, also [your
+  own](docs/unraid.md#what-builds-can-reach). With `block_home_network = false` they
+  reach your whole network, and also each other unless their network is made as [the
+  guide](docs/unraid.md#4-make-a-network-for-builds) says.
 - All users share one queue and the machine's limits, so one can make the others
   wait.
 - A new server has the admin `admin` with the password `localmason`. Until that is
@@ -77,9 +85,11 @@ not trust:
   Content-Security-Policy allows only scripts, styles, images and connections of the
   server itself, and nothing inline. No other site can show the page in a frame. What
   comes from builds is shown as text only.
-- Nobody can sign in from the network of builds, with two exceptions. With
-  `sign_in_from_host = true`, builds that come through the Docker host can try
-  passwords. Behind a proxy the server cannot tell who is a build, so they can too.
+- Builds cannot reach the page at a private address, unless `allow` names it or
+  `block_home_network` is false. If they reach it, nobody can sign in from the
+  network of builds, with two exceptions. With `sign_in_from_host = true`, builds
+  that come through the Docker host can try passwords. Behind a proxy the server
+  cannot tell who is a build, so they can too.
 
 Known limits, which the README lists under *Risks that you accept*, and the ones
 above are not vulnerabilities.

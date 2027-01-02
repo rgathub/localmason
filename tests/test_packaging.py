@@ -3,6 +3,7 @@
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import tarfile
 import tomllib
@@ -11,12 +12,12 @@ from pathlib import Path
 
 import pytest
 
-from localmason.server.pages import FILES
+from localmason.server.pages import FILES, FOLDER
 
 ROOT = Path(__file__).parent.parent
 SETTINGS = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))
 SENT = (
-    *("src", "tests", "docs", "examples", "images"),
+    *("src", "tests", "docs", "examples", "fuzz", "images"),
     *("README.md", "LICENSE", "uv.lock", "Dockerfile", ".dockerignore"),
 )
 ADDED = ("PKG-INFO", "pyproject.toml", ".gitignore")  # by hatchling itself
@@ -101,6 +102,17 @@ def test_the_wheel_has_the_page(tmp_path):
             assert package.read(path) == (ROOT / "src" / path).read_bytes()
 
 
+def test_the_images_say_what_they_are():
+    """The server's own image sets the rules of a build's network, so it needs iptables."""
+    server = (ROOT / "Dockerfile").read_text("utf-8")
+    assert re.search(r"^RUN apk add .*\biptables\b", server, re.MULTILINE)
+    assert "\nLABEL localmason.image=server\n" in server
+    builds = [*ROOT.glob("images/*/Dockerfile")]
+    assert len(builds) >= 2
+    for file in builds:
+        assert "\nLABEL localmason.image=build\n" in file.read_text("utf-8"), file.parent.name
+
+
 def test_containers_are_recognized_by_their_names():
     """Docker would give one without a name two random words."""
     files = [*ROOT.glob("tools/*.sh"), *ROOT.glob("docs/*.md"), *ROOT.glob("*.md")]
@@ -115,3 +127,28 @@ def test_containers_are_recognized_by_their_names():
     assert len(found) >= 4
     assert "\nname=localmason-" in (ROOT / "tools/check_image.sh").read_text("utf-8")
     assert "container_name: localmason\n" in (ROOT / "docker-compose.yml").read_text("utf-8")
+
+
+def images():
+    return sorted(path.name for path in ROOT.glob("images/*") if path.is_dir())
+
+
+def test_ci_builds_every_image_and_dependabot_watches_it():
+    ci = (ROOT / ".github/workflows/ci.yml").read_text("utf-8").split("\n  build-image:\n")[1]
+    [matrix] = re.findall(r"^ +name: \[(.*)\]$", ci, re.MULTILINE)
+    assert sorted(matrix.split(", ")) == images()
+    updates = (ROOT / ".github/dependabot.yml").read_text("utf-8")
+    [watched] = re.findall(r"^ +directories: \[(.*)\]$", updates, re.MULTILINE)
+    assert sorted(watched.split(", ")) == ["/", *(f"/images/{name}" for name in images())]
+
+
+def test_the_logo_is_the_icon_of_the_page():
+    assert (ROOT / "docs/logo.svg").read_bytes() == (FOLDER / "icon.svg").read_bytes()
+    assert 'src="docs/logo.svg"' in (ROOT / "README.md").read_text("utf-8")
+
+
+def test_the_social_preview_has_the_size_that_github_asks_for():
+    picture = (ROOT / "docs/social-preview.png").read_bytes()
+    assert picture.startswith(b"\x89PNG\r\n\x1a\n")
+    assert struct.unpack(">II", picture[16:24]) == (1280, 640)
+    assert len(picture) < 1_000_000  # GitHub refuses a larger one

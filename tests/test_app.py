@@ -50,7 +50,7 @@ from localmason.server.app import (
     listen,
     web_config,
 )
-from localmason.server.config import GIB, MIB
+from localmason.server.config import GIB, MIB, ConfigError
 from localmason.server.github import GitHub
 from localmason.server.http import Limits
 from localmason.server.logs import LogFile
@@ -385,6 +385,21 @@ def test_files_are_submitted_and_built(server, web, tmp_path):
     assert (view.id, view.command, view.client) == (1, ["test", "a b", ""], "laptop")
     assert server.finished(1).state == State.PASSED
     assert uploads(server) == []
+
+
+def test_a_full_queue_is_trouble_that_passes(server, tmp_path):
+    server.engine.pause("anna", lambda: None)
+    server.limits(max_queued=1)
+    server.restart()
+    server.submit()
+    for options in (
+        {"json": github_request().model_dump(mode="json")},
+        form(files_request(), zipped(tmp_path)),
+    ):
+        response = ask(server, "POST", BUILDS, **options)
+        assert error_of(response, 503) == "the queue is full: 1 build is waiting"
+        assert response.headers["Retry-After"] == "30"
+    assert len(uploads(server)) == 1 and len(server.store.list(server.caller)) == 1
 
 
 def test_a_github_commit_is_submitted(server):
@@ -1979,6 +1994,41 @@ def test_the_program_says_plainly_why_it_does_not_start(program, environment, me
     code, output = program(**environment).ended()
     assert code == 1
     assert message in output and "Traceback" not in output and "secret" not in output
+
+
+def test_the_program_does_not_start_without_the_mount_for_files(program, tmp_path):
+    folder = tmp_path / "artifacts"
+    folder.mkdir()
+    config = tmp_path / "files.toml"
+    config.write_text(
+        f"data_dir = {json.dumps(str(tmp_path / 'data'))}\n"
+        f"artifacts_dir = {json.dumps(str(folder))}\n"
+        'host_data_dir = "/srv/localmason"\n',
+        encoding="utf-8",
+    )
+    code, output = program(LOCALMASON_CONFIG=str(config)).ended()
+    assert code == 1
+    assert "artifacts_dir" in output and "not a mount" in output and "Traceback" not in output
+
+
+def test_a_folder_for_files_that_does_not_answer(monkeypatch, caplog, tmp_path):
+    answer = threading.Event()
+    monkeypatch.setattr(app_module, "check_folder", lambda folder: answer.wait(PATIENCE))
+    caplog.set_level(logging.INFO)
+    try:
+        with pytest.raises(app_module.StartError, match="did not answer") as refusal:
+            app_module.check_files_folder(tmp_path, patience=0.01)
+    finally:
+        answer.set()
+    assert str(tmp_path) in str(refusal.value) and str(tmp_path) in caplog.text
+    app_module.check_files_folder(tmp_path)
+
+    def refuse(folder):
+        raise ConfigError("not a mount")
+
+    monkeypatch.setattr(app_module, "check_folder", refuse)
+    with pytest.raises(ConfigError, match="not a mount"):
+        app_module.check_files_folder(tmp_path)
 
 
 def test_the_program_checks_its_limits_before_anything_else(program, tmp_path):

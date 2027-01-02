@@ -35,6 +35,9 @@ dev = [
     "pytest",
     "ruff",
 ]
+fuzz = [  # for the targets in fuzz/, which Atheris runs on Linux only
+    "atheris>=3.1; sys_platform == 'linux'",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -47,6 +50,7 @@ only-include = [
     "tests",
     "docs",
     "examples",
+    "fuzz",
     "images",
     "README.md",
     "LICENSE",

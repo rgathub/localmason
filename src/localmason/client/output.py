@@ -224,7 +224,7 @@ class Display:
 
     def _show_state(self, view: BuildView) -> None:
         self._view = view
-        shown = (view.state, view.position, view.waiting_reason, view.step)
+        shown = (view.state, view.position, view.waiting_reason, view.step, _collecting(view))
         if view.state not in FINAL and shown != self._shown:
             self.notice(unfinished(view))
             self._progress = (view.progress, view.progress_message)  # which it names
@@ -233,7 +233,8 @@ class Display:
 
     def _show_progress(self) -> None:
         view = self._view
-        if view.progress is None or view.state in FINAL:
+        # That files are collected was said with the state, and no progress comes after it.
+        if view.progress is None or view.state in FINAL or _collecting(view):
             return
         progress = (view.progress, view.progress_message)
         now = self._clock()
@@ -247,7 +248,8 @@ class Display:
         if self._view:
             self._show_progress()
         if self._clock() - self._last >= QUIET:
-            self.notice(unfinished(self._view) if self._view else f"still {self.activity}")
+            goes_on = self._view and self._view.state not in FINAL
+            self.notice(unfinished(self._view) if goes_on else f"still {self.activity}")
 
     def end(self) -> None:
         if self._cleaner:
@@ -271,6 +273,11 @@ def _step(step: str) -> str:
     return "the command" if step == "command" else step.replace("setup", "setup command")
 
 
+def _collecting(view: BuildView) -> bool:
+    """Whether the command has passed, and the server is packing the files to keep."""
+    return view.state is State.RUNNING and view.exit_code == 0 and bool(view.progress_message)
+
+
 def unfinished(view: BuildView) -> str:
     """The state of a build that is not finished, in one line."""
     details = []
@@ -278,6 +285,8 @@ def unfinished(view: BuildView) -> str:
         details.append(f"position {view.position}")
         if view.waiting_reason:
             details.append(one_line(view.waiting_reason))
+    elif _collecting(view):
+        details.append(one_line(view.progress_message))
     elif view.step:
         details.append(_step(view.step))
         if view.progress is not None:
@@ -305,6 +314,18 @@ def finished(view: BuildView) -> str:
     return f"Build {view.id} {view.state}"
 
 
+def not_fetched(view: BuildView, reason: str) -> str:
+    """The same for a build that passed, but whose files are not there."""
+    return f"Build {view.id} passed, but its files were not fetched: {one_line(reason)}"
+
+
+def _files(view: BuildView) -> str:
+    if kept := view.artifacts:
+        until = kept.expires_at.astimezone().strftime("%Y-%m-%d %H:%M")
+        return f"{kept.files} kept on the server until {until}, {kept.size / 1e6:.1f} MB zipped"
+    return f"none kept: {one_line(view.artifacts_reason or 'the server gave no reason')}"
+
+
 def _source(view: BuildView) -> str:
     if view.source_kind == "github":
         text = f"{view.repo}, commit {view.commit}"
@@ -318,8 +339,9 @@ def _command(view: BuildView) -> str:
     return text if len(text) <= COMMAND_WIDTH else f"{text[:COMMAND_WIDTH]}..."
 
 
-def show_build(output: Output, view: BuildView) -> None:
-    """A build and its state, which is the last line."""
+def show_build(output: Output, view: BuildView, no_files: str | None = None) -> None:
+    """A build and its state, which is the last line. no_files says why its files could not be
+    fetched."""
     unsuccessful = view.state in (State.FAILED, State.TIMED_OUT, State.ERROR)
     tail = view.tail if isinstance(view, BuildDetail) else []
     if unsuccessful and tail:
@@ -345,8 +367,10 @@ def show_build(output: Output, view: BuildView) -> None:
                 output.line(f"Exit code: {view.exit_code}")
         if view.log_cut:
             output.line("Log:       cut off at its size limit")
+        if view.artifacts_requested and view.state is State.PASSED:
+            output.line(f"Files:     {_files(view)}")
         output.line(f"Full log:  {output.program} logs {view.id}")
-        output.line(finished(view))
+        output.line(finished(view) if no_files is None else not_fetched(view, no_files))
     else:
         text = unfinished(view)
         output.line(text[0].upper() + text[1:])
