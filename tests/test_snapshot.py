@@ -714,6 +714,27 @@ def test_a_zip_that_cannot_be_written(repo, tmp_path):
     refused(repo, tmp_path / "missing" / "out.zip", "cannot take a snapshot")
 
 
+@pytest.mark.skipif(os.name != "nt", reason="an open file keeps a folder only on Windows")
+def test_a_file_that_is_held_a_little_longer_leaves_nothing(repo, out, temp, monkeypatch):
+    """As by a Git that was ended, whose own child goes on for a moment."""
+    held, pauses = [], []
+
+    def refuse(entries, path):
+        [folder] = temp.iterdir()
+        held.append((folder / "held").open("w"))
+        raise SourceError("too large")
+
+    def pause(seconds):
+        pauses.append(seconds)
+        if len(pauses) == 2:
+            held[0].close()
+
+    monkeypatch.setattr("localmason.client.snapshot.write_zip", refuse)
+    monkeypatch.setattr("localmason.client.snapshot.time.sleep", pause)
+    refused(repo, out, "too large")
+    assert len(pauses) == 2
+
+
 def test_an_interruption_leaves_nothing(repo, out, monkeypatch):
     def interrupted(entries, path):
         path.write_bytes(b"part")

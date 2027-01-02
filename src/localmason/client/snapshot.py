@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -72,6 +73,11 @@ INHERITED = {
 }
 
 
+# To delete what another program may still hold, which matters only on Windows.
+TRIES = 20 if os.name == "nt" else 1
+PAUSE = 0.1  # seconds between tries
+
+
 @dataclass(frozen=True)
 class Snapshot:
     zip_path: Path
@@ -98,15 +104,31 @@ def take_snapshot(
     failure. Raises SourceError for what cannot be sent.
     """
     try:
-        # Python removes the read-only object files too, which Windows would otherwise keep.
-        with tempfile.TemporaryDirectory(prefix="localmason-", ignore_cleanup_errors=True) as temp:
-            return _take(folder, out, Path(temp), tracked_only, exclude, allow_secret)
+        with _temporary_folder() as temp:
+            return _take(folder, out, temp, tracked_only, exclude, allow_secret)
     except BaseException as error:
         with suppress(OSError):
             out.unlink(missing_ok=True)
         if isinstance(error, OSError):
             raise SourceError(f"cannot take a snapshot of {folder}: {error}") from error
         raise
+
+
+@contextmanager
+def _temporary_folder() -> Iterator[Path]:
+    """On Windows a program that is about to end, or one that looks for viruses, can hold a file in
+    it a little longer. If that lasts, the folder stays."""
+    # Python removes the read-only object files too, which Windows would otherwise keep.
+    folder = tempfile.TemporaryDirectory(prefix="localmason-", ignore_cleanup_errors=True)
+    try:
+        yield Path(folder.name)
+    finally:
+        folder.cleanup()
+        for _ in range(TRIES - 1):
+            if not os.path.lexists(folder.name):
+                break
+            time.sleep(PAUSE)
+            folder.cleanup()
 
 
 def _take(
