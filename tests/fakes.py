@@ -1,6 +1,7 @@
 """Stand-ins for the parts of the server that need what tests do not have."""
 
 import threading
+import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -84,6 +85,7 @@ class FakeRunner(Runner):
         self.may_delete.set()
         self._scripts: dict[tuple[int, int], _Script] = {}
         self._containers: dict[tuple[int, int], _Container] = {}
+        self._known: set[tuple[int, int]] = set()  # also those that were removed
 
     def script(
         self,
@@ -115,9 +117,13 @@ class FakeRunner(Runner):
         if not running:
             container.exit(self.clock())
         self._containers[build_id, step] = container
+        self._known.add((build_id, step))
 
     def release(self, build_id: int, step: int) -> None:
-        """Let a blocked step exit, with the code of its script."""
+        """Let a blocked step exit, with the code of its script, once it has been started."""
+        deadline = time.monotonic() + PATIENCE
+        while (build_id, step) not in self._known and time.monotonic() < deadline:
+            time.sleep(0.005)
         self._containers[build_id, step].exit(self.clock())
 
     def _check(self, method: str) -> None:
@@ -158,6 +164,7 @@ class FakeRunner(Runner):
         if old := self._containers.get((build_id, step)):
             self._remove(old)
         self._containers[build_id, step] = container
+        self._known.add((build_id, step))
         self.started.append(Started(build_id, step, project, tuple(command), packages))
 
     def find(self, build_id: int, step: int) -> Literal["running", "exited"] | None:

@@ -8,7 +8,8 @@ LOCALMASON_TEST_HOST_DATA     the same folder, as Docker sees it
 LOCALMASON_TEST_SERVER_IMAGE  the ID of LocalMason's own image, as built from this repository
 
 To run several of these at once, give each its own LOCALMASON_TEST_FIRST_ID, the ID of its first
-build (900001 if not set), far enough apart that no two use the same one.
+build (900001 if not set), far enough apart that no two use the same one. Or run
+pytest with -n 3 --dist loadgroup: each worker then has its own IDs, names and data folder.
 
 It is instance "dev", so every container it makes has a name ending in "-dev". An instance has only
 one package cache, so for that each run has an instance of its own, whose name ends the same way.
@@ -49,6 +50,9 @@ pytestmark = [
 ]
 
 FIRST_ID = int(os.environ.get("LOCALMASON_TEST_FIRST_ID") or 900001)
+if worker := os.environ.get("PYTEST_XDIST_WORKER"):
+    FIRST_ID += 1000 * int(worker.removeprefix("gw"))
+    DATA, HOST_DATA = f"{DATA}/{FIRST_ID}", f"{HOST_DATA}/{FIRST_ID}"
 BUILD_IDS = itertools.count(FIRST_ID)
 USER_ID = 64000
 MEMORY = 512 * MIB
@@ -239,9 +243,13 @@ for path in ("/tmp/program", "/work/src/program"):
 
 
 def test_too_much_memory_is_reported(build):
-    _, result = build.run("x = b'x' * (256 * 1024 * 1024)", memory=64 * MIB)
-    assert result.oom
-    assert result.exit_code != 0
+    """Rarely Docker never tells it: what it asks, the container's cgroup, can be gone by then."""
+    for step in range(1, 6):
+        _, result = build.run("x = b'x' * (256 * 1024 * 1024)", step, memory=64 * MIB)
+        assert result.exit_code == 137
+        if result.oom:
+            return
+    pytest.fail("Docker did not once tell that memory ran out")
 
 
 def test_stop_ends_a_process_that_ignores_the_signal(build):
@@ -297,7 +305,7 @@ def test_another_instances_container_is_left_alone(build):
     client = docker.from_env(timeout=300)
     other = client.containers.create(
         IMAGE,
-        name="localmason-test-other-dev",
+        name=f"localmason-test-other-{FIRST_ID}-dev",
         labels={
             "localmason.instance": "other-dev",
             "localmason.build": str(build.id),
@@ -345,15 +353,12 @@ def connect(build: Build, *addresses: tuple[str, int], step: int = 1) -> list[st
 @pytest.mark.parametrize(
     ("name", "options", "is_open"),
     [
-        ("localmason-test-open-dev", {}, True),
-        (
-            "localmason-test-closed-dev",
-            {"com.docker.network.bridge.enable_icc": "false"},
-            False,
-        ),
+        ("open", {}, True),
+        ("closed", {"com.docker.network.bridge.enable_icc": "false"}, False),
     ],
 )
 def test_whether_builds_can_connect_to_each_other(name, options, is_open):
+    name = f"localmason-test-{name}-{FIRST_ID}-dev"
     with make_network(name, options):
         runner = make_runner(name, block_home_network=False)
         network = runner.network()
@@ -376,7 +381,7 @@ def test_whether_builds_can_connect_to_each_other(name, options, is_open):
 @contextmanager
 def make_listener(name: str, network: str, code: str) -> Iterator[str]:
     """A container that is not of a build. Gives the first that it prints."""
-    with make_container(f"localmason-test-{name}-dev", network, code) as said:
+    with make_container(f"localmason-test-{name}-{FIRST_ID}-dev", network, code) as said:
         yield said
 
 
@@ -407,7 +412,7 @@ servers = [socket.create_server(("{}", 0)) for _ in range(2)]
 print(*(server.getsockname()[1] for server in servers), flush=True)
 time.sleep(600)
 """
-BUILDS = "localmason-test-builds-dev"
+BUILDS = f"localmason-test-builds-{FIRST_ID}-dev"
 
 
 @pytest.fixture
@@ -423,7 +428,7 @@ def at_home() -> Iterator[list[tuple[str, int]]]:
 def test_a_build_reaches_the_internet_and_nothing_at_home(at_home):
     with make_build(make_runner(BUILDS, block_home_network=False)) as build:
         assert connect(build, at_home[0]) == ["connected"]  # so it is the rules that refuse it
-    home = "localmason-test-home-dev"
+    home = f"localmason-test-home-{FIRST_ID}-dev"
     with (
         make_network(home, {}),
         make_listener("device", home, LISTEN) as device,
@@ -480,7 +485,7 @@ def make_cache(network: str = "bridge", **settings) -> Iterator[DockerRunner]:
     runner = make_runner(network, instance=CACHE, packages_limit=GIB, **settings)
     folder = Path(DATA) / "packages"
     shutil.rmtree(folder, ignore_errors=True)
-    folder.mkdir()
+    folder.mkdir(parents=True)
     os.chown(folder, *map(int, PACKAGES_USER.split(":")))
     try:
         deadline = time.monotonic() + 120
@@ -599,7 +604,7 @@ def test_a_build_with_the_cache_does_not_reach_this_machine_on_its_ports(block):
         api = docker.from_env(timeout=300).api
         network = api.inspect_network(f"localmason-packages-{CACHE}")
         host = network["IPAM"]["Config"][0]["Gateway"].partition("/")[0]
-        with make_listener(f"host-{FIRST_ID}", "host", LISTEN_IF_FREE.format(host)) as said:
+        with make_listener("host", "host", LISTEN_IF_FREE.format(host)) as said:
             if said != "listens":
                 pytest.skip(f"cannot listen on port 8101 of this machine: {said}")
             with make_build(runner, packages=True) as build:
@@ -618,13 +623,22 @@ def nobody_has(name: str) -> None:
             pytest.skip(f"the container {container.name} is here, so {name} may be a real one")
 
 
-@pytest.mark.parametrize("old_name", [False, True], ids=["alone", "beside the old name"])
+# Only one container can have the old name, so one worker takes all tests that make it.
+WITH_OLD_NAME = pytest.param(
+    True, id="beside the old name", marks=pytest.mark.xdist_group("old name")
+)
+
+
+@pytest.mark.parametrize("old_name", [pytest.param(False, id="alone"), WITH_OLD_NAME])
 @pytest.mark.parametrize("block", [True, False])
-def test_builds_find_the_cache_on_a_network_with_names(block, old_name):
+def test_builds_find_the_cache_on_a_network_with_names(block, old_name, request):
     """On a network that somebody made, Docker knows each container by its name. There the cache
     must not be found, as builds can reach it only on its own network."""
     taken = "localmason-packages"
     if old_name:
+        # Otherwise the other test that makes it could be running, and this one would be skipped.
+        alone = "PYTEST_XDIST_WORKER" not in os.environ
+        assert alone or request.config.option.loadgroup, "run pytest -n with --dist loadgroup"
         nobody_has(taken)
     closed = {"com.docker.network.bridge.enable_icc": "false"}
     with (

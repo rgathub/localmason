@@ -15,6 +15,7 @@ import signal
 import socket
 import tempfile
 import threading
+import time
 import tracemalloc
 from contextlib import AsyncExitStack, closing, contextmanager
 from dataclasses import dataclass
@@ -1586,6 +1587,19 @@ def test_one_build_cannot_take_all_connections(cache, monkeypatch):
         assert get(ports["pypi"], "/health")[0] == 200
 
 
+def is_stuck(connection):
+    """Whether nothing more can be sent. While the system still takes some, it also pauses."""
+    paused = connection._unread
+    for _ in range(20):
+        turned = threading.Event()
+        connection.loop.call_soon_threadsafe(turned.set)
+        assert turned.wait(PATIENCE)
+        time.sleep(0.01)
+        if paused is None or connection._unread is not paused:
+            return False
+    return True
+
+
 @pytest.mark.parametrize("breaks_off", [False, True])
 def test_a_build_that_reads_nothing_is_cut_off(cache, monkeypatch, breaks_off):
     """Closing its connection would wait for ever until it has read what was sent."""
@@ -1607,8 +1621,9 @@ def test_a_build_that_reads_nothing_is_cut_off(cache, monkeypatch, breaks_off):
         sock.connect(("127.0.0.1", ports["pypi"]))
         sock.sendall(f"GET {wheel(sha256(data))} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
         if breaks_off:
-            until(lambda: any(c.flow.write_paused for c in server.server_state.connections))
+            until(lambda: server.server_state.connections)
             [connection] = server.server_state.connections
+            until(lambda: is_stuck(connection))
             for call in (connection.transport.close, connection._check_idle):
                 connection.loop.call_soon_threadsafe(call)
             looked = threading.Event()

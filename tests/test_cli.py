@@ -881,11 +881,18 @@ def test_the_pause_between_questions(client, server, relay):
     assert Timing().poll == 2
     server.runner.script(1, 1, block=True)
     between = relay(following(lambda number: answer(403)))
-    threading.Timer(1, lambda: server.runner.release(1, 1)).start()
+    question = "GET /api/v1/builds/1 "
+
+    def end_later():
+        until(lambda: between.count(question) >= 20)  # too many for the usual pause
+        server.runner.release(1, 1)
+
+    began = time.monotonic()
+    threading.Thread(target=end_later, daemon=True).start()
     code, _, err = client(*RUN)
+    took = time.monotonic() - began
     assert code == 0 and "live updates are not possible (HTTP status 403)" in err
-    questions = [head for head in between.heads if head.startswith("GET /api/v1/builds/1 ")]
-    assert 5 < len(questions) <= 1 / QUICK.poll + 5
+    assert 20 <= between.count(question) <= took / QUICK.poll + 5
 
 
 def test_a_server_that_restarts_while_a_build_is_followed(client, server, web, relay):

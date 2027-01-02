@@ -37,7 +37,7 @@ uv run pytest
    ```sh
    uv run ruff check .
    uv run ruff format --check .
-   uv run pytest
+   uv run pytest -n auto    # with as many processes as there are cores
    ```
 
 4. If your change affects how containers run, run the Docker tests too. They need Linux, root and Docker,
@@ -50,7 +50,7 @@ uv run pytest
    sudo env LOCALMASON_TEST_IMAGE="$(docker image inspect -f '{{.Id}}' python:3.13-slim-trixie)" \
      LOCALMASON_TEST_SERVER_IMAGE="$(docker image inspect -f '{{.Id}}' localmason:test)" \
      LOCALMASON_TEST_DATA="$data" LOCALMASON_TEST_HOST_DATA="$data" \
-     .venv/bin/pytest -m docker tests/docker
+     .venv/bin/pytest -m docker tests/docker    # -n 3 --dist loadgroup runs three at a time
    ```
 
 5. If it affects the web page, run its tests in a browser too. They use Playwright's Chromium, or an installed
@@ -58,7 +58,7 @@ uv run pytest
 
    ```sh
    uv run playwright install chromium    # not needed with LOCALMASON_TEST_BROWSER=msedge
-   uv run pytest -m browser tests/browser
+   uv run pytest -n auto -m browser tests/browser
    ```
 
 6. If it affects the server image, build it and check that it runs a build:

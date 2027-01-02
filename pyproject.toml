@@ -33,6 +33,7 @@ dev = [
     "localmason[server]",
     "playwright>=1.66.1",
     "pytest",
+    "pytest-xdist>=3.9.0",
     "ruff",
 ]
 fuzz = [  # for the targets in fuzz/, which Atheris runs on Linux only
@@ -66,6 +67,7 @@ addopts = "-m 'not docker and not browser' --strict-markers"
 markers = [
     "docker: needs a Docker daemon (run on the build server)",
     "browser: needs a browser",
+    "xdist_group: tests that one worker has to take, with --dist loadgroup",
 ]
 
 [tool.ruff]

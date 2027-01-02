@@ -13,9 +13,9 @@ see `docs/claude-instructions.md` instead.
 ```sh
 uv sync
 uv run ruff check . && uv run ruff format --check .
-uv run pytest                                  # all but the Docker and browser tests; takes several minutes
+uv run pytest -n auto                          # all but the Docker and browser tests; takes a few minutes
 uv run pytest tests/test_engine.py -k name     # one test
-uv run pytest -m browser tests/browser         # the web page, in a browser
+uv run pytest -n auto -m browser tests/browser # the web page, in a browser
 sh tools/check_image.sh IMAGE                  # does a built server image run a build? Linux with Docker
 ```
 
