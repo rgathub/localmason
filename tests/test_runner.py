@@ -2023,6 +2023,7 @@ def test_the_client_waits_at_least_five_minutes():
 @pytest.mark.parametrize(("set_to", "first"), [(None, 900001), ("", 900001), ("910000", 910000)])
 def test_the_docker_tests_can_be_given_their_first_build_id(monkeypatch, set_to, first):
     """So that several runs of them at once do not use the same build."""
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)  # which has IDs of its own
     if set_to is None:
         monkeypatch.delenv("LOCALMASON_TEST_FIRST_ID", raising=False)
     else:
