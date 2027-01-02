@@ -7,10 +7,19 @@ from uuid import uuid4
 
 import pytest
 
-from localmason.protocol import FINAL, BuildRequest, State
+from localmason.protocol import FINAL, Artifacts, BuildRequest, State
 from localmason.server import passwords
 from localmason.server.accounts import Caller, Role
-from localmason.server.store import _SELECT, InternalRow, NotAllowed, RequestTaken, Store
+from localmason.server.store import (
+    _SELECT,
+    InternalRow,
+    NotAllowed,
+    QueueFull,
+    RequestTaken,
+    Store,
+)
+
+NOON = datetime(2027, 1, 1, 12, tzinfo=UTC)
 
 
 @pytest.fixture
@@ -25,12 +34,13 @@ def store(path):
     store.close()
 
 
-def request(project="example", command=("pytest",), request_id=None, source=None):
+def request(project="example", command=("pytest",), request_id=None, source=None, artifacts=None):
     return BuildRequest(
         request_id=request_id or uuid4(),
         project=project,
         command=list(command),
         source=source or {"kind": "files", "tree": "a" * 40, "head": None, "dirty": True},
+        artifacts=artifacts,
     )
 
 
@@ -42,8 +52,18 @@ def caller_of(store, client="laptop", user=None):
     return store.accounts.again(Caller(client, ("key", found[0])))
 
 
-def submit(store, caller, sent, *, config_version="v1", commit=None, tree="t1"):
-    return store.add(sent, caller=caller, config_version=config_version, commit=commit, tree=tree)
+def submit(
+    store, caller, sent, *, config_version="v1", commit=None, tree="t1", most=200, most_each=50
+):
+    return store.add(
+        sent,
+        caller=caller,
+        config_version=config_version,
+        commit=commit,
+        tree=tree,
+        max_queued=most,
+        max_queued_each=most_each,
+    )
 
 
 def add(
@@ -104,6 +124,75 @@ def test_unknown_build(store):
     with pytest.raises(KeyError):
         store.update(1, step="x")
     assert store.finish(1, State.PASSED) is False
+
+
+def test_no_more_builds_wait_than_the_queue_takes(store):
+    caller = caller_of(store)
+    ids = [submit(store, caller, request(), most=2)[0].id for _ in range(2)]
+    with pytest.raises(QueueFull, match="^the queue is full: 2 builds are waiting$"):
+        submit(store, caller, request(), most=2)
+    assert sorted(listed(store)) == ids
+    store.update(ids[0], state=State.RUNNING)  # also while its files are collected
+    assert store.keep_pass(ids[0])
+    assert submit(store, caller, request(), most=2)[1]
+
+
+def test_one_user_can_only_have_so_many_waiting(store):
+    for name in ("anna", "bob"):
+        store.accounts.create_user(name, Role.ADMIN)
+    anna, bob = (caller_of(store, user=name) for name in ("anna", "bob"))
+    for _ in range(2):
+        submit(store, anna, request(), most_each=2)
+    with pytest.raises(QueueFull) as full:
+        submit(store, anna, request(), most_each=2)
+    assert str(full.value) == ("you have 2 builds waiting already, which is the most for one user")
+    assert submit(store, bob, request(), most_each=2)[1]
+
+
+def test_keys_without_a_user_are_not_one_user(store):
+    caller = caller_of(store)
+    for _ in range(3):
+        assert submit(store, caller, request(), most_each=2)[1]
+
+
+def test_a_repeated_request_is_answered_while_the_queue_is_full(store):
+    sent = request()
+    first, _ = submit(store, caller_of(store), sent, most=1)
+    assert submit(store, caller_of(store), sent, most=1) == (first, False)
+
+
+def test_the_queue_limit_holds_for_requests_at_once(path):
+    stores = [Store(path) for _ in range(4)]
+    caller = caller_of(stores[0])
+
+    def send(store):
+        try:
+            return submit(store, caller, request(), most=3)[1]
+        except QueueFull:
+            return False
+
+    assert sum(at_once(*(lambda s=s: send(s) for s in stores + stores))) == 3
+    for store in stores:
+        store.close()
+
+
+def sign_in_of(store, name="anna"):
+    password = store.accounts.create_user(name, Role.ADMIN)
+    return store.accounts.sign_in(name, password, False)[1]
+
+
+def test_only_a_sign_in_sends_from_the_page(store, monkeypatch):
+    monkeypatch.setattr(passwords, "_N", 2)
+    from_page, _ = submit(store, sign_in_of(store), request())
+    assert (from_page.client, from_page.from_page) == ("page", True)
+    assert not add(store, user="anna").from_page
+
+
+def test_an_old_key_named_page_is_not_the_page(store):
+    caller = caller_of(store, "old")
+    store.db.execute("UPDATE keys SET name = 'page'")
+    view, _ = submit(store, store.accounts.again(caller), request())
+    assert (view.client, view.from_page) == ("page", False)
 
 
 def test_same_request_id_returns_the_same_build(store):
@@ -697,3 +786,84 @@ def test_unwelcome_builds(store, people):
 def test_builds_without_an_owner_are_welcome(store):
     add(store)
     assert store.unwelcome() == []
+
+
+# A stored pass, and its files
+
+
+def kept(store, size=10, user=None, name="a.zip", expires_at=NOON):
+    """A build that passed, with a zip."""
+    build_id = add(store, user=user, artifacts=["dist"]).id
+    store.update(build_id, state=State.RUNNING, artifact_name=name)
+    assert store.keep_pass(build_id)
+    files = Artifacts(size=size, files=3, skipped=1, sha256="f" * 64, expires_at=expires_at)
+    assert store.finish(build_id, State.PASSED, exit_code=0, files=files)
+    return build_id
+
+
+def test_a_stored_pass(store):
+    build_id = add(store).id
+    assert not store.keep_pass(build_id)  # it does not run
+    store.update(build_id, state=State.RUNNING, stop_cause="timeout", stopping=True)
+    assert not store.internal(build_id).passed and store.keep_pass(build_id)
+    row, view = store.internal(build_id), store.get(build_id)
+    assert row.passed and row.stop_cause is None and not row.stopping
+    assert (view.state, view.exit_code) == (State.RUNNING, 0)
+
+
+@pytest.mark.parametrize("state", sorted(FINAL - {State.PASSED}))
+def test_a_stored_pass_has_no_other_end(store, state):
+    build_id = add(store).id
+    store.update(build_id, state=State.RUNNING)
+    store.keep_pass(build_id)
+    assert store.finish(build_id, state, exit_code=7, reason="trouble")
+    view = store.get(build_id)
+    assert (view.state, view.exit_code, view.reason) == (State.PASSED, 0, None)
+
+
+@pytest.mark.parametrize("state", sorted(FINAL))
+def test_a_build_that_is_over_cannot_pass_any_more(store, state):
+    build_id = add(store).id
+    store.update(build_id, state=State.RUNNING)
+    store.finish(build_id, state)
+    assert not store.keep_pass(build_id)
+    assert store.get(build_id).state == state and not store.internal(build_id).passed
+
+
+def test_the_files_of_a_build(store):
+    build_id = kept(store)
+    found = store.get(build_id).artifacts
+    assert found == Artifacts(size=10, files=3, skipped=1, sha256="f" * 64, expires_at=NOON)
+    [zip_] = store.zips()
+    assert (zip_.build_id, zip_.name, zip_.size, zip_.reason) == (build_id, "a.zip", 10, None)
+    assert store.zip_of(build_id) == zip_
+    store.give_up_zip(build_id, "too old")
+    store.give_up_zip(build_id, "for another reason")
+    assert store.get(build_id).artifacts is None and len(store.zips()) == 1
+    store.forget_zip(build_id)
+    assert store.zips() == [] and store.zip_of(build_id).reason == "too old"
+
+
+def test_which_zips_are_to_go(store):
+    fresh, old = kept(store, expires_at=NOON + timedelta(seconds=1)), kept(store)
+    given_up = kept(store, expires_at=NOON + timedelta(days=9))
+    store.give_up_zip(given_up, "no room")
+    half = add(store).id  # which was never finished
+    store.update(half, state=State.RUNNING, artifact_name="half.zip")
+    long_ago = NOON - timedelta(days=9999)
+
+    def due(now=NOON, before=long_ago):
+        return [zip_.build_id for zip_ in store.zips_to_delete(now, before)]
+
+    assert due() == [old, given_up]  # not of one that still runs
+    store.finish(half, State.ERROR)
+    assert due() == [old, given_up, half]
+    assert fresh in due(before=datetime.now(UTC) + timedelta(days=1))
+
+
+def test_a_record_waits_for_its_zip(store):
+    build_id = kept(store)
+    later = datetime.now(UTC) + timedelta(days=1)
+    assert store.delete_older_than(later) == []
+    store.forget_zip(build_id)
+    assert store.delete_older_than(later) == [build_id]

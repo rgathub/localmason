@@ -1,8 +1,28 @@
 // One build: what it is, what has become of it, and its log.
 
 import { call, look, repeat } from "./api.js";
-import { age, clean, el, setText, setTime } from "./dom.js";
-import { badge, cancelButton, details, isOver, sentBy, stepOf, took } from "./builds.js";
+import {
+  age,
+  clean,
+  day,
+  el,
+  exactly,
+  oneAtATime,
+  oneLine,
+  setText,
+  setTime,
+  size,
+} from "./dom.js";
+import {
+  badge,
+  cancelButton,
+  details,
+  isCollecting,
+  isOver,
+  sentBy,
+  stepOf,
+  took,
+} from "./builds.js";
 import { join } from "./newbuild.js";
 
 const PAUSE = 2000; // milliseconds between two looks
@@ -109,6 +129,85 @@ function sourceOf(build) {
   return `uploaded files, ${build.dirty ? "with uncommitted changes" : "as committed"}`;
 }
 
+// The files that a build is to keep, and what has become of them.
+function filesPart(build, isGone) {
+  const text = el("p");
+  const problem = el("p", { className: "problem long", role: "alert" });
+  const download = el(
+    "button",
+    {
+      type: "button",
+      className: "quiet",
+      hidden: true,
+      onclick: oneAtATime(async () => {
+        setText(problem, "");
+        try {
+          const { path } = await call("POST", `/builds/${build.id}/artifacts/link`);
+          if (!isGone()) {
+            // As a download, so that the page also stays if the server answers with an error.
+            el("a", { href: path, download: "" }).click();
+          }
+        } catch (error) {
+          setText(problem, `The files could not be downloaded: ${oneLine(error.message)}`);
+          if (error.status === undefined) {
+            throw error;
+          }
+        }
+      }),
+    },
+    "Download the files",
+  );
+  const wanted = build.artifacts_requested.map((path) => el("li", null, oneLine(path)));
+  const element = el(
+    "div",
+    { role: "region", "aria-label": "Files" },
+    el("div", { className: "who log-head" }, el("h2", { tabIndex: -1 }, "Files"), download),
+    problem,
+    el("ul", { className: "arguments", "aria-label": "Files that were asked for" }, wanted),
+    text,
+  );
+
+  function describe(now) {
+    if (now.artifacts) {
+      const { files, size: bytes, skipped, expires_at: end } = now.artifacts;
+      const until = day(end);
+      until.title = exactly(end);
+      const left =
+        skipped === 1
+          ? " 1 link or special file was left out."
+          : ` ${skipped} links or special files were left out.`;
+      return [
+        `${files} ${files === 1 ? "file" : "files"}, ${size(bytes)}, kept until `,
+        until,
+        ".",
+        skipped ? left : "",
+      ];
+    }
+    if (now.artifacts_reason) {
+      return [`There are no files: ${oneLine(now.artifacts_reason)}`];
+    }
+    return [
+      isCollecting(now)
+        ? "The server is collecting them."
+        : "If the build passes, the server keeps them for a while.",
+    ];
+  }
+
+  let shown = null;
+  return {
+    element,
+    set(now) {
+      download.hidden = !now.artifacts;
+      const content = describe(now);
+      const words = content.map((part) => part.textContent ?? part).join("");
+      if (words !== shown) { // or a selection in it would be lost
+        shown = words;
+        text.replaceChildren(...content);
+      }
+    },
+  };
+}
+
 // The view.
 export function build(main, session, id) {
   let gone = false;
@@ -146,6 +245,7 @@ export function build(main, session, id) {
       "Download whole log",
     );
     const problem = el("p", { className: "problem", role: "alert" });
+    const files = build.artifacts_requested.length ? filesPart(build, () => gone) : null;
     const note = el("p", { className: "hint", hidden: true }, "Older output is left out here: ");
     note.append("the whole log has all of it.");
     const cut = el("p", { className: "hint", hidden: true }, "The log was cut at its size limit.");
@@ -154,6 +254,7 @@ export function build(main, session, id) {
     place.replaceChildren(
       facts,
       el("div", { className: "buttons" }, cancel, again),
+      ...(files ? [files.element] : []),
       el("div", { className: "who log-head" }, el("h2", { tabIndex: -1 }, "Log"), download),
       problem,
       note,
@@ -188,6 +289,7 @@ export function build(main, session, id) {
           again.hidden = !over;
         }
         cut.hidden = !now.log_cut;
+        files?.set(now);
       },
       empty(over) {
         const isEmpty = log.isEmpty();

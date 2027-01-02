@@ -2,7 +2,7 @@
 
 import threading
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +16,7 @@ from localmason.server.runner import (
     StepResult,
     container_options,
 )
+from localmason.server.storage import ImageKept, ImageList, kept_because
 from localmason.source import Entry, SourceError, tree_id
 
 PATIENCE = 30  # seconds: a test that forgets to release a step fails and does not hang
@@ -29,6 +30,7 @@ class Started:
     step: int
     project: Project
     command: tuple[str, ...]
+    packages: bool = False
 
 
 @dataclass(frozen=True)
@@ -71,6 +73,15 @@ class FakeRunner(Runner):
         self.failing: set[str] = set()
         self.build_network = BuildNetwork(("172.30.0.0/16",), open_between_builds=False)
         self.looks: list[BuildNetwork] = []  # what each call of network() found
+        self.cache_works = True  # what ensure_packages() says
+        self.cache_looks = 0  # the calls of it
+        self.cache_anew = 0  # those that were to make it anew
+        self.cache_stops = 0  # the calls of stop_packages() that did not fail
+        self.image_list = ImageList((), other_server=False, own="sha256:" + "f" * 64)
+        self.kept: dict[str, str] = {}  # why delete_image() refuses, by the ID of an image
+        self.deleting = threading.Event()  # set once delete_image() has begun
+        self.may_delete = threading.Event()  # which waits for this
+        self.may_delete.set()
         self._scripts: dict[tuple[int, int], _Script] = {}
         self._containers: dict[tuple[int, int], _Container] = {}
 
@@ -126,9 +137,20 @@ class FakeRunner(Runner):
         if not container.exited.wait(PATIENCE):
             raise AssertionError("a blocked step was never released")
 
-    def start(self, build_id: int, step: int, project: Project, command: Sequence[str]) -> None:
+    def start(
+        self,
+        build_id: int,
+        step: int,
+        project: Project,
+        command: Sequence[str],
+        *,
+        packages: bool = False,
+        check: Callable[[], object] = lambda: None,
+    ) -> None:
         self._check("start")
-        container_options(CONFIG, project, build_id, step, command)  # for what it refuses
+        # For what it refuses.
+        container_options(CONFIG, project, build_id, step, command, packages=packages)
+        check()
         script = self._scripts.get((build_id, step), _Script())
         container = _Container(script.output, script.exit_code, script.oom, script.broken_output)
         if not script.block:
@@ -136,7 +158,7 @@ class FakeRunner(Runner):
         if old := self._containers.get((build_id, step)):
             self._remove(old)
         self._containers[build_id, step] = container
-        self.started.append(Started(build_id, step, project, tuple(command)))
+        self.started.append(Started(build_id, step, project, tuple(command), packages))
 
     def find(self, build_id: int, step: int) -> Literal["running", "exited"] | None:
         self._check("find")
@@ -195,6 +217,33 @@ class FakeRunner(Runner):
         self.looks.append(self.build_network)
         self._check("network")
         return self.build_network
+
+    def ensure_packages(self, *, anew: bool = False) -> bool:
+        self.cache_looks += 1
+        self.cache_anew += anew
+        self._check("ensure_packages")
+        return self.cache_works
+
+    def stop_packages(self) -> None:
+        self._check("stop_packages")
+        self.cache_stops += 1
+
+    def images(self) -> ImageList:
+        self._check("images")
+        return self.image_list
+
+    def delete_image(self, image_id: str, loaded: Callable = tuple) -> None:
+        self.deleting.set()
+        assert self.may_delete.wait(PATIENCE), "delete_image() was never let go on"
+        self._check("delete_image")
+        left = tuple(image for image in self.image_list.images if image.id != image_id)
+        if len(left) == len(self.image_list.images):
+            raise KeyError(image_id)
+        if image_id in self.kept:
+            raise ImageKept(self.kept[image_id])
+        if reason := kept_because(self.image_list, {}, loaded())[image_id]:
+            raise ImageKept(reason)
+        self.image_list = replace(self.image_list, images=left)
 
 
 class FakeGitHub:

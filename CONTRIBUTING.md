@@ -44,9 +44,11 @@ uv run pytest
    and only touch containers that they made:
 
    ```sh
+   docker build -t localmason:test .
    docker pull python:3.13-slim-trixie
    data=$(mktemp -d)
    sudo env LOCALMASON_TEST_IMAGE="$(docker image inspect -f '{{.Id}}' python:3.13-slim-trixie)" \
+     LOCALMASON_TEST_SERVER_IMAGE="$(docker image inspect -f '{{.Id}}' localmason:test)" \
      LOCALMASON_TEST_DATA="$data" LOCALMASON_TEST_HOST_DATA="$data" \
      .venv/bin/pytest -m docker tests/docker
    ```
@@ -66,9 +68,32 @@ uv run pytest
    sh tools/check_image.sh localmason:check
    ```
 
-7. Update the documentation when a command or a setting changes, and add a line to `CHANGELOG.md`. Tests hold
+7. What reads bytes from others, such as a zip or a registry's list, has a fuzz target in `fuzz/`.
+   `uv run pytest` runs each with a few hundred inputs. Atheris, which searches for more, runs on Linux only,
+   and in CI on pull requests and each week:
+
+   ```sh
+   uv run --group fuzz python fuzz/fuzz_zip.py -max_total_time=120
+   ```
+
+   It writes an input that it fails on to a file, which the same command takes in place of the option.
+
+8. Update the documentation when a command or a setting changes, and add a line to `CHANGELOG.md`. Tests hold
    the examples in the documentation to the code.
-8. Open a pull request against `main`. CI must pass before it can be merged.
+9. Open a pull request against `main`. CI must pass before it can be merged.
+
+## The logo
+
+The logo is `docs/logo.svg`, and `src/localmason/server/page/icon.svg` is the same file. GitHub shows
+`docs/social-preview.png` when somebody shares a link to the repository. After a change of the logo, make that
+picture again, with a browser as for the tests:
+
+```sh
+uv run python tools/social_preview.py
+```
+
+GitHub does not take it from the repository. Its owner uploads it in the repository's **Settings**, under
+**General**, **Social preview**: **Edit**, then **Upload an image**.
 
 ## Guidelines
 

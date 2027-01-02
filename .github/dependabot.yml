@@ -13,11 +13,11 @@ updates:
       python:
         update-types: [minor, patch]
   - package-ecosystem: docker
-    directories: [/, /images/java, /images/panelglide]
+    directories: [/, /images/java, /images/panelglide, /images/python, /images/rust-windows]
     schedule:
       interval: weekly
-    # Chosen by hand: Python is the one of pyproject.toml and, as Node, of PanelGlide's own checks. Java is a
-    # long-term release
+    # Chosen by hand: Python is the one of pyproject.toml and, as Node, of PanelGlide's own checks, and in
+    # images/python the 3.11 of bookwright. Java is a long-term release
     ignore:
       - dependency-name: python
         update-types: [version-update:semver-major, version-update:semver-minor]

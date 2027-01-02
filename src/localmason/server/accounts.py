@@ -132,6 +132,12 @@ def _check_name(kind: str, name: str) -> None:
         )
 
 
+def _check_key_name(name: str) -> None:
+    """A build from the page says "page" where another names its key."""
+    if name.casefold() == PAGE:
+        raise AccountError(f'a key cannot be named "{PAGE}", as builds from the page are')
+
+
 def _view(row: sqlite3.Row) -> User:
     return User(
         name=row["name"],
@@ -422,6 +428,7 @@ class Accounts:
     def create_key(self, name: str, user: str | None = None) -> str:
         """Return a new key. Only its hash is stored, so it cannot be read back."""
         _check_name("key", name)
+        _check_key_name(name)
         key = "lm_" + secrets.token_urlsafe(32)
         with self._db.transaction():
             user_id = None
@@ -481,6 +488,7 @@ class Accounts:
             [(key_name, owner)] = rows
             if owner == receiver:
                 raise AccountError(f"the key {key_name} is {row['name']}'s already")
+            _check_key_name(key_name)
             self._check_room(user, key_name)
             self._db.execute("UPDATE keys SET user_id = ? WHERE id = ?", (receiver, key_id))
             self._db.execute("UPDATE builds SET user_id = ? WHERE key_id = ?", (receiver, key_id))

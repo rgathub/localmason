@@ -34,6 +34,10 @@ const word = (state) => state.replace("_", " ");
 // Whether a build has its final state.
 export const isOver = (build) => RESULTS.includes(build.state);
 
+// Whether the command of a build has passed, and the server is packing the files to keep.
+export const isCollecting = (build) =>
+  build.state === "running" && build.exit_code === 0 && Boolean(build.progress_message);
+
 // The state of a build as a word with a colour. set(build) changes it.
 export function badge() {
   const element = el("span", { className: "state" });
@@ -60,7 +64,7 @@ export function details(build) {
   const parts = {
     queued: [build.waiting_reason || `place ${build.position}`],
     preparing: [build.step && stepOf(build), progress],
-    running: [progress],
+    running: [isCollecting(build) ? build.progress_message : progress],
     passed: [],
     failed: [code, reason],
     timed_out: ["it reached the time limit of its project"],
@@ -79,7 +83,7 @@ export function took(build) {
 
 // Who sent a build, and with which key.
 export function sentBy(build) {
-  return [build.user, build.client === "page" ? "on the page" : build.client]
+  return [build.user, build.from_page ? "on the page" : build.client]
     .filter(Boolean)
     .join(", ");
 }
@@ -108,7 +112,11 @@ export function cancelButton(build, isGone, then) {
     let message = "";
     try {
       const now = await call("POST", `/builds/${build.id}/cancel`);
-      message = isOver(now) ? `Build ${build.id} is cancelled.` : `Build ${build.id} is stopping.`;
+      if (isCollecting(now)) {
+        message = `Build ${build.id} has passed, and only its files are not kept.`;
+      } else {
+        message = `Build ${build.id} is ${isOver(now) ? "cancelled" : "stopping"}.`;
+      }
     } catch (error) {
       button.setAttribute("aria-disabled", "false");
       if (error.status === undefined) {
@@ -199,6 +207,7 @@ function goingRow(build, isGone, then, moveFirst) {
 
 function endedRow(build) {
   const state = badge();
+  const files = el("span", { className: "hint" }, "has files");
   const time = el("time");
   state.set(build);
   return {
@@ -206,12 +215,15 @@ function endedRow(build) {
       link(build),
       el("span", { className: "long" }, build.project),
       commandOf(build),
-      [state.element, " ", el("span", { className: "long brief" }, details(build))],
+      [state.element, " ", files, el("span", { className: "long brief" }, details(build))],
       took(build) || "did not run",
       time,
       el("span", { className: "long" }, sentBy(build)),
     ]),
-    set: () => setTime(time, build.finished_at, `${age(build.finished_at)} ago`),
+    set(now) {
+      files.hidden = !now.artifacts; // they go after some days
+      setTime(time, build.finished_at, `${age(build.finished_at)} ago`);
+    },
   };
 }
 
@@ -243,8 +255,9 @@ function list(title, columns, ...above) {
   };
 }
 
-// The rows of some builds, in their order. Those that were there already are kept, by number.
-function rowsOf(known, builds, make, ...values) {
+// The rows of some builds, in their order. Those that were there already are kept, by number. Also
+// for other things with an id.
+export function rowsOf(known, builds, make, ...values) {
   const left = new Map(builds.map((build) => [build.id, known.get(build.id) ?? make(build)]));
   known.clear();
   for (const build of builds) {

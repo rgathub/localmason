@@ -57,7 +57,7 @@ async function lookAgain(refresh) {
 // alone(work) is for what can end one's own sign-in. work(send) gets its own way to send, and nothing
 // else of the view is sent until it is done, nor is anything under way when it begins. Any other
 // request would be refused then, and the sign-in form would come in place of what work() has to show.
-function sender(heading, refresh) {
+export function sender(heading, refresh) {
   const going = new Set();
   let gate = Promise.resolve(); // settled once nobody is alone
 
@@ -67,10 +67,10 @@ function sender(heading, refresh) {
     }
   }
 
-  async function sendNow(method, path, body) {
+  async function sendNow(...request) {
     check();
     try {
-      return await call(method, path, body);
+      return await call(...request);
     } catch (error) {
       if (error.status === 403 && heading.isConnected) {
         const now = await session().catch(() => null);

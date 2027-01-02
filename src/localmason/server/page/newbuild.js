@@ -39,6 +39,14 @@ export function split(text) {
   return argument === null ? found : [...found, argument];
 }
 
+// The paths in a text with one on each line.
+function pathsOf(text) {
+  return text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
 // A command as text, from which split() makes the same list.
 export function join(command) {
   return command
@@ -59,28 +67,37 @@ function forWindows(argument) {
   return `"${argument.replaceAll('"', '""').replace(/(\\+)$/, "$1$1")}"`;
 }
 
-// The lines that send a build of files, as [label, line], to paste into a shell. One line is right
-// in PowerShell and in sh if it can be. None if the command has characters that cannot be pasted,
-// and none for PowerShell if there is a backslash before a double quote: its versions differ there.
-export function toCopy(project, command) {
-  if (command.some((argument) => /[\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(argument))) {
+// The lines that send a build of files, as [label, line], to paste into a shell, with the paths of
+// the files that it is to hand back. One line is right in PowerShell and in sh if it can be. None if
+// there are characters that cannot be pasted, and none for PowerShell if there is a backslash before
+// a double quote: its versions differ there.
+export function toCopy(project, command, paths = []) {
+  const get = paths.flatMap((path) =>
+    path.startsWith("-") ? [`--get=${path}`] : ["--get", path],
+  );
+  const all = [...get, ...command];
+  if (all.some((argument) => /[\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(argument))) {
     return [];
   }
   // PowerShell splits a bare -a.b and -a:b in two, and zsh looks for a program named a at =a.
   const isPlain = (argument) => /^(?!=|-.*[.:])[\w.\/:=+-]+$/.test(argument);
-  const line = (quote, start = "localmason") =>
-    [
-      `${start} run --project ${project} --files . --`,
-      ...command.map((argument) => (isPlain(argument) ? argument : quote(argument))),
+  const line = (quote, start = "localmason") => {
+    const shown = (argument) => (isPlain(argument) ? argument : quote(argument));
+    return [
+      `${start} run --project ${project} --files .`,
+      ...get.map(shown),
+      "--",
+      ...command.map(shown),
     ].join(" ");
+  };
   // PowerShell takes these curly quotes for single ones as well. Its older versions lose an empty
   // argument and double quotes, and end one wrongly that has blanks and a backslash at its end. All
   // obey --% also in quotes.
-  const isHard = command.some(
+  const isHard = all.some(
     (argument) => !argument || argument === "--%" || /["'\u2018-\u201b\n]|\s.*\\$/.test(argument),
   );
   // Git Bash makes a path of Windows from one that begins with a slash.
-  const hasPath = command.some((argument) => /(^|[^\w.-])\//.test(argument));
+  const hasPath = all.some((argument) => /(^|[^\w.-])\//.test(argument));
   if (!isHard && !hasPath) {
     return [["Command to copy", line((argument) => `'${argument}'`)]];
   }
@@ -95,7 +112,7 @@ export function toCopy(project, command) {
     ? `& { $PSNativeCommandArgumentPassing = 'Legacy'; ${line((a) => quoted(forWindows(a)))} }`
     : line(quoted);
   const others = ["For Git Bash, Linux and macOS", inSh];
-  return command.some((argument) => argument.includes('\\"'))
+  return all.some((argument) => argument.includes('\\"'))
     ? [others]
     : [["For PowerShell", inPowerShell], others];
 }
@@ -106,9 +123,9 @@ function howToRun(command, lines) {
     return "Type the command, and the line to run there shows here.";
   }
   if (!lines.length) {
-    return "This command has characters that cannot be pasted into a shell.";
+    return "This has characters that cannot be pasted into a shell.";
   }
-  if (lines.length === 1 && command.some((argument) => argument.includes('\\"'))) {
+  if (lines.length === 1 && lines[0][0] !== "Command to copy") {
     return (
       "Run this in the project's folder. PowerShell cannot pass this command on simply: use Git " +
       "Bash, or put the command into a script in the project and run that."
@@ -219,6 +236,18 @@ function content(projects, like, isGone) {
     },
   );
 
+  const files = field(
+    "Files to keep",
+    { rows: 2, autocapitalize: "none", autocomplete: "off", spellcheck: false },
+    {
+      tag: "textarea",
+      hint:
+        "If you want files that the build makes: the path of a file or folder on each line, from " +
+        "the root of the repository. If the build passes, you can get them for some days.",
+    },
+  );
+  const wantedFiles = () => pathsOf(files.input.value);
+
   const listName = newId();
   const list = el("ol", { className: "arguments", "aria-labelledby": listName });
   const preview = el("div", null, el("p", { id: listName, className: "hint" }, "Arguments"), list);
@@ -242,6 +271,9 @@ function content(projects, like, isGone) {
       command: split(command.input.value),
       source: { kind: "github", repo: chosen().github, ref: ref.input.value.trim() },
     };
+    if (wantedFiles().length) { // the server takes no empty list
+      wanted.artifacts = wantedFiles();
+    }
     const what = JSON.stringify(wanted);
     if (last.what !== what) {
       last = { id: uuid(), what };
@@ -323,7 +355,7 @@ function content(projects, like, isGone) {
     }
     local.hidden = !isLocal();
     if (isLocal()) {
-      const lines = found[0] ? toCopy(chosen().name, found) : [];
+      const lines = found[0] ? toCopy(chosen().name, found, wantedFiles()) : [];
       const boxes = lines.map(([label, line]) => secret(label, line));
       for (const box of boxes) {
         box.querySelector(".secret").autofocus = false; // it is no dialog
@@ -344,7 +376,7 @@ function content(projects, like, isGone) {
   }
 
   const shown = form(
-    [project, ref, command, changedNote, preview, local],
+    [project, ref, command, changedNote, preview, files, local],
     "Start the build",
     start,
   );
@@ -357,12 +389,19 @@ function content(projects, like, isGone) {
     project.input.value = projects.some(({ name }) => name === like.project) ? like.project : "";
     ref.input.value = like.commit ?? "";
     command.input.value = join(like.command);
-    // A text field knows only one kind of line break.
-    const kept = split(command.input.value);
-    changedNote.hidden = JSON.stringify(kept) === JSON.stringify(like.command);
-    changedNote.textContent =
-      `This command is not exactly the one of build ${like.id}: some of its line breaks are of ` +
-      "a kind that this field cannot keep.";
+    files.input.value = like.artifacts_requested.join("\n");
+    // A text field knows only one kind of line break, and that of the files has one path per line.
+    const same = (one, other) => JSON.stringify(one) === JSON.stringify(other);
+    const notes = [
+      !same(split(command.input.value), like.command) &&
+        `This command is not exactly the one of build ${like.id}: some of its line breaks are of ` +
+          "a kind that this field cannot keep.",
+      !same(wantedFiles(), like.artifacts_requested) &&
+        `The files to keep are not exactly those of build ${like.id}: a path has line breaks, or ` +
+          "blanks at an end, which this field cannot keep.",
+    ].filter(Boolean);
+    changedNote.hidden = !notes.length;
+    changedNote.textContent = notes.join(" ");
   }
   changed();
   return [shown];

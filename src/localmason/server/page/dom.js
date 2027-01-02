@@ -361,6 +361,17 @@ export function duration(seconds) {
   return minutes ? `${minutes} min ${all % 60} s` : `${all} s`;
 }
 
+// A number of bytes, as in "1.5 GB".
+export function size(bytes) {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  while (value >= 1000 && units.length > 1) {
+    value /= 1024;
+    units.shift();
+  }
+  return `${value < 10 ? Math.round(value * 10) / 10 : Math.round(value)} ${units[0]}`;
+}
+
 // Milliseconds since a time of the API, by the clock of the server.
 function since(time) {
   return Math.max(0, now() - new Date(time));

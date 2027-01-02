@@ -165,7 +165,7 @@ def tree_of(folder: Path, commit: str) -> str:
     unknown = SourceError(f"{commit!r} is not a commit in the Git repository around {folder}")
     if not commit or commit.startswith("-"):  # no name can, and Git would take it for an option
         raise unknown
-    git = _Git(folder, _environment(), folder)
+    git = git_at(folder)
     if git.run("rev-parse", "--git-dir", check=False).returncode != 0:
         raise SourceError(f"{folder} is not a Git repository that Git can use")
     try:
@@ -177,6 +177,11 @@ def tree_of(folder: Path, commit: str) -> str:
     if found.returncode != 0:
         raise unknown
     return found.stdout.decode().strip()
+
+
+def git_at(folder: Path) -> "_Git":
+    """Git for questions about the repository around a folder, which change nothing."""
+    return _Git(folder, _environment(), folder)
 
 
 def _environment() -> dict[str, str]:
@@ -252,13 +257,15 @@ class _Git:
         except FileNotFoundError as error:
             raise SourceError("Git is not installed, or is not on PATH") from error
 
-    def run(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    def run(
+        self, *args: str, check: bool = True, stdin=subprocess.DEVNULL
+    ) -> subprocess.CompletedProcess:
         with self._starting():
             process = subprocess.Popen(
                 [*self._command, *args],
                 cwd=self.cwd,
                 env=self._env,
-                stdin=subprocess.DEVNULL,
+                stdin=stdin,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )

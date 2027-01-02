@@ -6,12 +6,21 @@ instance = ""
 # The data folder as the server sees it, and as the Docker host sees it.
 data_dir = "/data"
 host_data_dir = "/mnt/cache/appdata/localmason/data"
-# Docker network for build containers. On "bridge" builds can reach each other and your other containers:
-# give them a network of their own, as in docs/unraid.md.
+# Docker network for build containers. Give them one of their own, as in docs/unraid.md: on "bridge", only
+# block_home_network below keeps them from each other and from your other containers.
 network = "bridge"
 # true lets people sign in from the gateway of the server's network, as which every PC looks with Docker
-# Desktop and the like. Builds can then try passwords there too.
+# Desktop and the like. Without block_home_network, builds can then try passwords there too.
 sign_in_from_host = false
+# true keeps builds from every private address: the router, this server and other devices. Public addresses
+# stay open, also your own. allow opens single IPv4 addresses with their port, such as ["192.0.2.5:5432"].
+block_home_network = true
+allow = []
+# The ID of the image that the server itself runs. Needed only if the server cannot find it.
+# server_image = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+# Keep files that a build made, such as an app, to fetch them later. The folder must be a mount of its own in the
+# server's container: see "Files from builds" in docs/unraid.md. Without this line no files are kept.
+# artifacts_dir = "/artifacts"
 
 [limits]
 # The most the server container and all builds may use together.
@@ -22,6 +31,8 @@ server_cpus = 1
 server_memory = "2g"
 
 max_running = 2
+max_queued = 200           # builds that wait: more are turned away, and the client tries again
+max_queued_each = 50       # of them, for one user
 min_free_disk = "50g"      # builds wait while less than this is free
 workspace_limit = "20g"    # per build
 cache_limit = "20g"        # package cache, per project
@@ -29,6 +40,17 @@ log_cap = "200m"           # per build
 upload_limit = "500m"
 unpacked_limit = "2g"
 keep_days = 30             # build records and logs
+artifact_limit = "1g"      # files that one build keeps, before they are packed
+artifacts_total = "20g"    # all of them together: the oldest make room for new ones
+artifacts_keep_days = 7
+cache_keep_days = 60       # a project's package cache that no build uses
+
+# One store of the packages that builds download from PyPI, npm and crates.io, for all projects. It is a
+# small container of its own, which takes 0.5 CPUs and 512 MB from what builds get: see "The package
+# cache" in docs/unraid.md.
+[packages]
+enabled = false
+limit = "50g"              # what was not used for longest goes first
 
 [projects.example]
 # The approved build image, pinned by ID: docker image inspect -f '{{.Id}}' <image>

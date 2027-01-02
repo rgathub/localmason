@@ -13,6 +13,7 @@ RUN echo "7d3df2acfb4fd2a6e0e2bd19509e336484cc7c205e6c26bdba4cf5656a6513ee64d97e
  && tar -xzf /tmp/maven.tar.gz -C /opt/maven --strip-components=1
 
 FROM eclipse-temurin:25.0.5.1_2-jdk-noble
+LABEL localmason.image=build
 COPY --from=maven /opt/maven /opt/maven
 ENV PATH=/opt/maven/bin:$PATH
 RUN mvn --version

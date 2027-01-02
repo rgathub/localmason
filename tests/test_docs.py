@@ -11,6 +11,7 @@ from localmason.client import cli
 from localmason.client.snapshot import NOT_SECRET, SECRET_NAMES
 from localmason.server import admin
 from localmason.server import config as settings
+from localmason.server.artifacts import MAX_FILES
 from localmason.server.config import GIB, MIB, load_config
 from localmason.server.runner import PIDS_LIMIT, SHM_SIZE, container_options
 
@@ -65,6 +66,23 @@ def test_the_example_has_the_projects_of_the_guide():
     assert {name: guide.get(name) for name in example} == example
 
 
+def test_the_guide_has_every_image_and_the_projects_that_use_the_new_ones():
+    text = (ROOT / "docs" / "projects.md").read_text("utf-8")
+    for folder in ROOT.glob("images/*"):
+        assert f"images/{folder.name}" in text, folder.name
+    guide = {}
+    for page, settings_text in SETTINGS:
+        if page == "projects.md":
+            guide |= tomllib.loads(settings_text)["projects"]
+    assert {"bookwright", "aesthete", "fehrust"} <= set(guide)
+    # Cargo's downloads stay for the next build, and what it compiles is gone with the build.
+    for name in ("aesthete", "fehrust"):
+        assert guide[name]["env"] == {
+            "CARGO_HOME": "/cache/cargo",
+            "CARGO_TARGET_DIR": "/work/target",
+        }
+
+
 def rows(heading):
     """The cells of the table under a heading, without its first two lines."""
     text = (ROOT / "docs" / "projects.md").read_text("utf-8")
@@ -92,10 +110,14 @@ def test_the_guide_has_the_defaults(tmp_path):
         "Package cache of a project": gb(config.cache_limit),
         "Log of one build": mb(config.log_cap),
         "Builds at once": str(config.max_running),
+        "Builds that wait": f"{config.max_queued}, and {config.max_queued_each} of one user",
         "Free disk space": gb(config.min_free_disk),
         "All builds together": f"{config.build_cpus:g} CPUs and {gb(config.build_memory)}",
         "Zip of uploaded files": mb(config.upload_limit),
         "Unpacked files": gb(config.unpacked_limit),
+        "Files that one build [keeps](unraid.md#files-from-builds)": (
+            f"{gb(config.artifact_limit)} and {MAX_FILES:,} files"
+        ),
         "Processes of one build": str(PIDS_LIMIT),
         "Shared memory (`/dev/shm`)": gb(SHM_SIZE),
         "`/tmp`": f"{re.match(r'size=([0-9]+)g,', options['tmpfs']['/tmp'])[1]} GB",
@@ -125,6 +147,7 @@ def test_the_readme_has_the_exit_codes_of_the_client():
         str(cli.CANCELLED): "The build wa",
         str(cli.BAD_REQUEST): "Wrong usage,",
         str(cli.NOT_FINISHED): "The build is",
+        str(cli.NOT_FETCHED): "The build pa",
         str(cli.INTERRUPTED): "You stopped ",
         str(cli.TERMINATED): "The system s",
     }
@@ -152,6 +175,23 @@ def test_the_compose_file_names_this_version():
     version = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))["project"]["version"]
     text = (ROOT / "docker-compose.yml").read_text("utf-8")
     assert re.findall(r"^ *image: (\S+)", text, re.M) == [f"localmason:{version}"]
+
+
+def test_the_guide_keeps_changes_for_compose_out_of_the_source():
+    """An upgrade deletes that folder. So each command has to name the second file as well."""
+    guide = ROOT / "docs" / "unraid.md"
+    commands = [
+        line.strip()
+        for text in blocks(guide, "text")
+        for line in text.splitlines()
+        if "docker compose " in line
+    ]
+    both = "docker compose -f source/docker-compose.yml -f docker-compose.override.yml up -d"
+    assert commands and all(line.startswith(both) for line in commands)
+    assert "`docker compose up" not in guide.read_text("utf-8")
+    version = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))["project"]["version"]
+    examples = blocks(guide, "yaml")
+    assert examples and all(f"image: localmason:{version}\n" in text for text in examples)
 
 
 def test_links_between_the_pages():

@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/logo.svg" alt="" width="96" height="96"></p>
+
 # LocalMason
 
 [![CI](https://github.com/rgathub/localmason/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/rgathub/localmason/actions/workflows/ci.yml)
@@ -25,9 +27,17 @@ localmason client  -- HTTP -->  localmason server  -- Docker -->  one container 
   and sees only their own builds.
 - **A web page.** Watch builds and their logs, start builds from GitHub, and manage the queue, keys and users in a
   browser, also on a phone.
+- **Files from builds.** Get what a build made, such as an app, back into your working folder.
 
-This version gives you the result and the log. It does not give you files that a build made, build Docker
-images, or run Windows or GPU jobs.
+LocalMason does not build Docker images, or run Windows or GPU jobs.
+
+## What is new
+
+| New | What you get |
+| --- | --- |
+| Files from builds | `--get` brings what a build made back to your folder |
+| Package cache | Projects can share one store of downloads |
+| Cleaning up | An admin can see what caches and old images take, and remove them |
 
 ## Quick start
 
@@ -56,6 +66,8 @@ You need a Linux machine with Docker and cgroup version 2, and Git on your PC.
 ```text
 localmason run --project example --files . -- python -m pytest
 localmason run --project example --github owner/name@main -- python -m pytest
+localmason run --project example --files . --get dist/app -- python tools/build.py
+localmason get 42
 localmason status 42
 localmason watch 42
 localmason logs 42
@@ -67,6 +79,7 @@ localmason check HEAD --project example -- python -m pytest
 | Command | What it does |
 | --- | --- |
 | `run` | Sends a build, and follows it to its result. With `--detach` it returns once the build is queued |
+| `get` | Fetches the files of a build that was sent with `--get` |
 | `status` | Shows the state of a build, or its result |
 | `watch` | Follows a build from the start of its log to its result |
 | `logs` | Prints the log of a build as far as it goes |
@@ -84,6 +97,11 @@ server. For shell features, run a shell: `-- sh -c "make && make test"`.
 files that Git does not ignore. The `.git` folder is never sent. `--tracked-only` and `--exclude` leave out
 untracked files: see [what is sent](docs/projects.md#what-is-sent).
 
+`--get PATH` brings back a file or folder that the build made, if it passes, and replaces what an earlier build put
+there. It refuses to replace anything else, unless you allow it for files that Git ignores: see
+[files from a build](docs/projects.md#files-from-a-build). The server needs
+[a folder for them](docs/unraid.md#files-from-builds).
+
 Ctrl+C stops following and leaves the build running. `--json` prints one JSON object as the result; all
 commands but `logs` have it. `localmason run --help` explains every option. The client is also installed
 under the shorter name `lmason`. `localmason --version` prints its version.
@@ -95,7 +113,7 @@ from your PC need the client.
 
 ## Exit codes
 
-These are the codes of `run`, `watch` and `status`:
+These are the codes of `run`, `get`, `watch` and `status`:
 
 | Code | Meaning |
 | --- | --- |
@@ -105,12 +123,14 @@ These are the codes of `run`, `watch` and `status`:
 | 121 | The build timed out |
 | 122 | The build was cancelled |
 | 123 | Wrong usage, settings, key or request |
-| 124 | The build is not finished yet. Only `status` returns this |
+| 124 | The build is not finished yet. Only `status` and `get` return this |
+| 125 | The build passed, but its files could not be fetched. Only `run --get` and `get` return this |
 | 130 | You stopped the client with Ctrl+C. The build goes on |
 | 143 | The system stopped the client (SIGTERM). The build goes on |
 
 A command can return one of these codes itself, so read the last line of the output as well. It always
-names the state, such as `Build 42 passed` or `Build 42 failed: exit code 1`.
+names the state, such as `Build 42 passed` or `Build 42 failed: exit code 1`. For 125 it is `Build 42 passed, but its
+files were not fetched: ...`.
 
 With `--detach`, and for `logs`, `cancel` and `list`, 0 means only that the request worked. `check` returns
 0 if there is such a pass and 1 if there is none.
@@ -122,11 +142,11 @@ Read this before you install it.
 - **The server holds the Docker socket, and access to that socket is equal to root on the host.** A
   serious bug in LocalMason could give somebody control of the whole machine. To lower the risk, clients
   cannot choose images, mounts, privileges or limits, and builds never get the socket.
-- **Builds are not for untrusted code.** They run without root and with limits, but they can use the
-  internet and reach every device on your network, the host and its guest shares included. On Docker's
-  default network they also reach each other, and your other containers there, even on ports that were never
-  published:
-  [give builds a network of their own](docs/unraid.md#4-make-a-network-for-builds).
+- **Builds are not for untrusted code.** They run without root and with limits, but they share the kernel of the
+  machine and can use the internet, so they can also send away what they read. They cannot reach each other or
+  the private addresses of your home network, apart from what you allow. They can still look up names there, and
+  reach what is open at [your public address](docs/unraid.md#what-builds-can-reach). If you set
+  `block_home_network = false`, they reach every device on your network, the host and its guest shares included.
 - **Traffic is not encrypted.** Keys, passwords, files and logs travel as plain HTTP, also those of the web page. Use
   LocalMason on a network you trust, and never make it reachable from the internet. For the page, you can
   [put HTTPS in front](docs/unraid.md#https-with-a-proxy).

@@ -1,6 +1,8 @@
-"""localmason-admin: manage accounts and API keys, inside the server container.
+"""localmason-admin: manage accounts, API keys, package caches and images, inside the server
+container.
 
-It is also the way back for an owner who cannot sign in. The rules are those of Accounts.
+It is also the way back for an owner who cannot sign in. The rules are those of Accounts, and of
+storage.py for what may be deleted.
 """
 
 import argparse
@@ -13,9 +15,20 @@ from importlib.metadata import version
 from pathlib import Path
 
 from localmason.server.accounts import DEFAULT_ADMIN, AccountError, Accounts, Key, Role, User
-from localmason.server.config import Config, ConfigError, load_config
+from localmason.server.config import GIB, MIB, Config, ConfigError, load_config
 from localmason.server.database import DATABASE_NAME
+from localmason.server.runner import DockerRunner, RunnerError
+from localmason.server.storage import (
+    NO_PACKAGE_CACHE,
+    PACKAGES,
+    ImageKept,
+    cache_names,
+    cache_target,
+    kept_because,
+    look_at_caches,
+)
 from localmason.server.store import Store
+from localmason.server.workspace import disk_use
 
 DEFAULT_CONFIG = "/config/localmason.toml"
 
@@ -194,6 +207,69 @@ def _key_give(args: argparse.Namespace, store: Store, config: Config) -> None:
     print(f"Gave the key {key.name} of {_owner(key)} to {receiver}, with the builds sent with it.")
 
 
+def _size(size: int | None) -> str:
+    if size is None:
+        return "unknown size"
+    return f"{size / GIB:.1f} GB" if size >= GIB else f"{size / MIB:.1f} MB"
+
+
+def _storage(args: argparse.Namespace, store: Store, config: Config) -> None:
+    """Measures the caches itself, as only the server's own process knows what it has measured."""
+    folder = config.data_dir / "cache"
+    caches = []
+    if folder.is_dir():  # which a server that has not run yet lacks
+        caches = look_at_caches(
+            folder, store, config.projects, lambda name: disk_use(folder / name)
+        )
+    print("Package caches:")
+    for cache in caches:
+        used = f"{cache.last_used:%Y-%m-%d %H:%M} UTC" if cache.last_used else None
+        said = [
+            cache.project,
+            _size(cache.size),
+            f"last used {used}" if used else "no use is known",
+        ]
+        said += [] if cache.configured else ["no longer configured"]
+        said += ["is being cleared"] if cache.clearing else []
+        print(" ", "  ".join(said))
+    if config.packages_limit is not None:
+        size = _size(disk_use(config.data_dir / "packages"))
+        clearing = "  is being cleared" if PACKAGES in store.cleanups() else ""
+        print(f"  of all projects  {size} of at most {_size(config.packages_limit)}{clearing}")
+    found = DockerRunner(config).images()
+    kept = kept_because(found, config.projects, store.loaded_images())
+    print("Images:")
+    for image in sorted(found.images, key=lambda image: image.created_at, reverse=True):
+        names = ", ".join(image.names) or "without a name"
+        why = f"kept: {kept[image.id]}" if kept[image.id] else "can be deleted"
+        print(f"  {image.id}  {names}  {_size(image.size)}  {image.created_at:%Y-%m-%d}  {why}")
+
+
+def _clear_cache(args: argparse.Namespace, store: Store, config: Config) -> None:
+    folder = config.data_dir / "cache"
+    if not folder.is_dir() or args.project not in cache_names(folder):
+        raise AccountError(f"there is no package cache of {args.project!r}")
+    store.ask_cleanup(cache_target(args.project))
+    print(f"The server clears the package cache of {args.project} once no build uses it.")
+
+
+def _clear_packages(args: argparse.Namespace, store: Store, config: Config) -> None:
+    if config.packages_limit is None:
+        raise AccountError(NO_PACKAGE_CACHE)
+    store.ask_cleanup(PACKAGES)
+    print("The server clears the package cache of all projects once no build uses it.")
+
+
+def _delete_image(args: argparse.Namespace, store: Store, config: Config) -> None:
+    """The server goes on starting builds meanwhile, also such as were sent after the check. But a
+    build can only have an image that the server has loaded, and all of those are kept."""
+    try:
+        DockerRunner(config).delete_image(args.id, store.loaded_images)
+    except KeyError:
+        raise AccountError(f"LocalMason has no image with the ID {args.id}") from None
+    print(f"Deleted {args.id}.")
+
+
 def _command(
     actions: argparse._SubParsersAction,
     name: str,
@@ -255,6 +331,15 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     give.add_argument("name")
     give.add_argument("--user", metavar="NAME", required=True, help="who gets it")
     give.add_argument("--from", dest="owner", metavar="NAME", help="whose key it is now")
+
+    storage = areas.add_parser("storage", help="show and clean up package caches and images")
+    storage.set_defaults(run=_storage)
+    actions = storage.add_subparsers(dest="action")
+    clear = _command(actions, "clear-cache", _clear_cache, "clear the package cache of a project")
+    clear.add_argument("project")
+    _command(actions, "clear-packages", _clear_packages, "clear the package cache of all projects")
+    delete = _command(actions, "delete-image", _delete_image, "delete an image of LocalMason's")
+    delete.add_argument("id", help="the whole ID, as storage prints it")
     return parser.parse_args(argv)
 
 
@@ -273,7 +358,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with closing(Store(database)) as store:
             args.run(args, store, config)
-    except ValueError as error:
+    except (ValueError, RunnerError, ImageKept) as error:
         return _fail(error)
     except sqlite3.Error as error:
         return _fail(f"{database}: {error}")

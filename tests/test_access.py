@@ -18,7 +18,7 @@ from test_app import (
     server,  # noqa: F401
     web,  # noqa: F401
 )
-from test_engine import PATIENCE
+from test_engine import PATIENCE, until
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.sync.client import connect
 
@@ -136,7 +136,8 @@ def callers(server, people):
 @pytest.mark.parametrize(("address", "who"), RULES.items())
 def test_who_may_do_what(server, callers, web, address, who):
     method, path = address
-    path = path.format(build_id=9, key_id=9, name="nobody")
+    names = dict.fromkeys(("name", "project", "secret"), "nobody")
+    path = path.format(build_id=9, key_id=9, image_id="none", **names)
     for key in (None, WRONG):
         assert (answer(web, method, path, key)[0] == 401) == (who is not Who.ANYONE)
     for caller, key in callers.items():
@@ -224,7 +225,13 @@ def test_the_log_names_the_caller(server, caplog):
     def logged(path, key):
         caplog.clear()
         ask(server, "GET", path, headers=bearer(key))
-        [line] = [r.getMessage() for r in caplog.records if r.name == "localmason.server.http"]
+
+        def lines():
+            records = list(caplog.records)
+            return [r.getMessage() for r in records if r.name == "localmason.server.http"]
+
+        until(lines)  # it follows the answer
+        [line] = lines()
         return line.rpartition(",")[0]
 
     assert logged(BUILDS, WRONG) == f"127.0.0.1 GET {BUILDS} 401"

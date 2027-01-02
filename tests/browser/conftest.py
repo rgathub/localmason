@@ -53,10 +53,11 @@ def browser():
 
 @pytest.fixture
 def start_site(tmp_path, monkeypatch):
-    """Starts one server, and prepares it with a function that gets its accounts."""
+    """Starts one server, and prepares it with a function that gets its accounts. Another one can
+    change the Server of test_engine.py before its start."""
     monkeypatch.setattr(passwords, "_N", 2)  # for quick hashes
     if os.name != "nt" and os.geteuid() != 0:  # only root may give files away
-        monkeypatch.setattr(workspace, "_give", lambda path: None)
+        monkeypatch.setattr(workspace, "_give", lambda path, owner=None: None)
     data = tmp_path / "data"
     data.mkdir()
     server = Server(data)
@@ -67,7 +68,8 @@ def start_site(tmp_path, monkeypatch):
     # Playwright runs an event loop in this thread, and a thread can have only one.
     with ThreadPoolExecutor(1) as thread:
 
-        def start(prepare):
+        def start(prepare, configure=lambda server: None):
+            configure(server)
             thread.submit(server.start).result()
             prepare(server.store.accounts)
             serving.append(serve(server))
@@ -107,19 +109,20 @@ def start_site(tmp_path, monkeypatch):
         server.runner.remove(build_id)
 
 
+def two_accounts(accounts):
+    """The admin `admin`, and `anna`, who may use two of the three projects."""
+    accounts.create_user("admin", Role.ADMIN)
+    accounts.create_user("anna", Role.USER, ["example", "local"])
+    for name, password in PASSWORDS.items():
+        row = accounts._user(name)
+        accounts._set_password(row["id"], passwords.hash_password(password), must_change=False)
+
+
 @pytest.fixture
 def site(start_site):
-    """A server with the admin `admin`, and `anna`, who may use two of its three projects. The
-    project `local` has no GitHub repository."""
-
-    def prepare(accounts):
-        accounts.create_user("admin", Role.ADMIN)
-        accounts.create_user("anna", Role.USER, ["example", "local"])
-        for name, password in PASSWORDS.items():
-            row = accounts._user(name)
-            accounts._set_password(row["id"], passwords.hash_password(password), must_change=False)
-
-    return start_site(prepare)
+    """A server with two_accounts(). The project `local` has no GitHub repository. A file whose
+    tests need other settings has a fixture of this name of its own."""
+    return start_site(two_accounts)
 
 
 class Builds:
@@ -129,7 +132,16 @@ class Builds:
         self._site = site
         self._keys = {}
 
-    def start(self, user="anna", *, github=False, project="example", command=("test",), **script):
+    def start(
+        self,
+        user="anna",
+        *,
+        github=False,
+        project="example",
+        command=("test",),
+        artifacts=None,
+        **script,
+    ):
         """Queue a build and return its number. It runs until end(), or with block=False until it
         has given its output. Two fit beside each other."""
         accounts, server = self._site.store.accounts, self._site.server
@@ -140,9 +152,9 @@ class Builds:
         self._site.runner.script(last + 1, 1, **{"block": True, **script})
         if github:
             request = github_request(project=project)
-            request = request.model_copy(update={"command": list(command)})
+            request = request.model_copy(update={"command": list(command), "artifacts": artifacts})
         else:
-            request = files_request(project=project, command=command)
+            request = files_request(project=project, command=command, artifacts=artifacts)
         view, _ = self._site.engine.submit(request, caller, None if github else server.zip())
         assert view.id == last + 1
         return view.id

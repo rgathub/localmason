@@ -12,6 +12,7 @@ import shutil
 import socket
 import sqlite3
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager, suppress
@@ -41,6 +42,8 @@ from localmason.protocol import (
 from localmason.server.account_api import account_routes
 from localmason.server.accounts import DEFAULT_ADMIN, AccountError, Caller, NoSuchUser
 from localmason.server.admin import DEFAULT_CONFIG
+from localmason.server.artifact_api import artifact_routes
+from localmason.server.artifacts import check_folder
 from localmason.server.config import Config, ConfigError, Project, check_own_limits, load_config
 from localmason.server.database import DATABASE_NAME
 from localmason.server.engine import ConflictError, Engine, RequestError
@@ -62,7 +65,8 @@ from localmason.server.http import (
 from localmason.server.pages import page_routes
 from localmason.server.queue_api import queue_routes
 from localmason.server.runner import DockerRunner
-from localmason.server.store import Store, unknown_project
+from localmason.server.storage_api import storage_routes
+from localmason.server.store import QueueFull, Store, unknown_project
 from localmason.server.uploads import FRAMING, Submissions
 from localmason.source import SourceError
 
@@ -77,6 +81,8 @@ FINISH_PATIENCE = 4  # seconds for open requests to finish when the server stops
 
 Offset = Annotated[int, Query(ge=0, le=2**63 - 1)]
 ObjectId = Annotated[str | None, Query(pattern=r"^[0-9a-f]{40}$")]
+
+FOLDER_PATIENCE = 60  # seconds for the folder of files to answer at the start
 
 logger = logging.getLogger(__name__)
 
@@ -374,6 +380,11 @@ def create_app(
     async def refused(request: Request, error: RequestError) -> Response:
         return error_response(422, error)
 
+    @app.exception_handler(QueueFull)
+    async def queue_full(request: Request, error: QueueFull) -> Response:
+        # With Retry-After, as nothing was done: see unavailable() in http.py.
+        return error_response(503, error, {"Retry-After": "30"})
+
     @app.exception_handler(ConflictError)
     async def conflict(request: Request, error: ConflictError) -> Response:
         return error_response(409, error)
@@ -480,6 +491,8 @@ def create_app(
 
     app.include_router(account_routes(config, store, engine, threads))
     app.include_router(queue_routes(config, store, engine, threads))
+    app.include_router(artifact_routes(store, engine, threads, limits))
+    app.include_router(storage_routes(config, store, engine, threads))
     app.include_router(page_routes())
     return app
 
@@ -491,7 +504,7 @@ class StartError(Exception):
     """The server cannot start. The message says why."""
 
 
-class _Connection(H11Protocol):
+class Connection(H11Protocol):
     """Closes a connection that keeps a request coming for ever, which uvicorn would let anybody
     do, and takes no more than so many at once."""
 
@@ -519,7 +532,7 @@ class _Connection(H11Protocol):
 
 def web_config(app: FastAPI, **options) -> uvicorn.Config:
     values = {
-        "http": _Connection,
+        "http": Connection,
         "ws": "websockets-sansio",
         "loop": "asyncio",
         "lifespan": "off",
@@ -643,9 +656,33 @@ def _set_up_logging() -> None:
     logging.getLogger("python_multipart").setLevel(logging.ERROR)  # it quotes bad forms
 
 
+def check_files_folder(folder: Path, patience: float = FOLDER_PATIENCE) -> None:
+    """Check the folder for files of builds, but do not wait for ever for a share that hangs."""
+    logger.info("checking the folder for files of builds, %s", folder)
+    errors: list[Exception] = []
+
+    def check() -> None:
+        try:
+            check_folder(folder)
+        except Exception as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=check, name="check of the folder", daemon=True)
+    thread.start()
+    thread.join(patience)
+    if thread.is_alive():
+        raise StartError(
+            f"artifacts_dir: the folder {folder} did not answer within {patience:g} seconds"
+        )
+    if errors:
+        raise errors[0]
+
+
 def _run() -> None:
     config = load_config(Path(os.environ.get("LOCALMASON_CONFIG") or DEFAULT_CONFIG))
     check_own_limits(config)
+    if config.artifacts_dir:
+        check_files_folder(config.artifacts_dir)
     host, port = address()
     try:
         github = GitHub(

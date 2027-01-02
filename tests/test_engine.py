@@ -1,9 +1,11 @@
 import asyncio
+import json
 import logging
 import os
 import random
 import threading
 import time
+import zipfile
 from collections import Counter
 from contextlib import closing
 from dataclasses import replace
@@ -16,14 +18,21 @@ from test_runner import PROJECT, config
 from test_store import caller_of
 
 from localmason import source
-from localmason.protocol import COMMAND_BYTES, FINAL, BuildRequest, State
+from localmason.protocol import COMMAND_BYTES, FINAL, Artifacts, BuildRequest, State
+from localmason.server import artifacts, passwords, workspace
 from localmason.server import engine as engine_module
-from localmason.server import passwords, workspace
 from localmason.server.accounts import Role
 from localmason.server.config import GIB, MIB
-from localmason.server.engine import ConflictError, Engine, RequestError, Timing, Usage
+from localmason.server.engine import (
+    ConflictError,
+    Engine,
+    Gone,
+    RequestError,
+    Timing,
+    Usage,
+)
 from localmason.server.runner import BuildNetwork, RunnerError
-from localmason.server.store import Store
+from localmason.server.store import QueueFull, Store
 from localmason.source import Entry
 
 PATIENCE = 20  # seconds: only a test that fails waits this long
@@ -90,7 +99,8 @@ class Server:
         self.free = 100 * GIB
         self.now = datetime(2027, 1, 1, tzinfo=UTC)
         self.looks = 0  # at the clock
-        self.boot = None  # when the machine started
+        self.boot = None  # when the machine started, by its clock
+        self.boot_id = None  # of this run of the machine, as if it had no such file
         self.timing = FAST
         self.config = replace(
             config(), data_dir=data, host_data_dir="/mnt/pool/localmason", projects={}
@@ -133,6 +143,7 @@ class Server:
             self.free_disk,
             now=self.look,
             boot_time=lambda: self.boot,
+            boot_id=lambda: self.boot_id,
             timing=self.timing,
         )
         asyncio.run(self.engine.start())
@@ -157,8 +168,8 @@ class Server:
         source.write_zip(files, path)
         return path
 
-    def submit(self, project="example", command=("test",), tree=TREE, upload=None):
-        request = files_request(project=project, command=command, tree=tree)
+    def submit(self, project="example", command=("test",), tree=TREE, upload=None, artifacts=None):
+        request = files_request(project=project, command=command, tree=tree, artifacts=artifacts)
         return self.engine.submit(request, self.caller, upload or self.zip())[0].id
 
     def submit_github(self, **fields):
@@ -200,10 +211,16 @@ class Server:
         return [p.name for name in folders for p in (self.data / name).iterdir()]
 
 
-def files_request(request_id=None, project="example", command=("test",), tree=TREE, **fields):
+def files_request(
+    request_id=None, project="example", command=("test",), tree=TREE, artifacts=None, **fields
+):
     values = {"kind": "files", "tree": tree, "head": None, "dirty": True, **fields}
     return BuildRequest(
-        request_id=request_id or uuid4(), project=project, command=list(command), source=values
+        request_id=request_id or uuid4(),
+        project=project,
+        command=list(command),
+        source=values,
+        artifacts=artifacts,
     )
 
 
@@ -219,7 +236,7 @@ def github_request(request_id=None, project="example", repo="owner/name", ref="m
 @pytest.fixture(autouse=True)
 def owner(monkeypatch):
     if os.name != "nt" and os.geteuid() != 0:  # only root may give files away
-        monkeypatch.setattr(workspace, "_give", lambda path: None)
+        monkeypatch.setattr(workspace, "_give", lambda path, owner=None: None)
 
 
 @pytest.fixture
@@ -305,7 +322,7 @@ class CountingRunner(FakeRunner):
         self._counting = threading.Lock()
         self._given = {}
 
-    def start(self, build_id, step, project, command):
+    def start(self, build_id, step, project, command, **options):
         with self._counting:
             self._given[build_id] = project
             given = self._given.values()
@@ -315,7 +332,7 @@ class CountingRunner(FakeRunner):
                 "memory": sum(p.memory for p in given),
             }
             self.most |= Counter(totals)
-        super().start(build_id, step, project, command)
+        super().start(build_id, step, project, command, **options)
 
     def remove(self, build_id):
         super().remove(build_id)
@@ -728,6 +745,37 @@ def test_an_upload_is_deleted_if_the_build_cannot_be_stored(server, monkeypatch)
     assert server.files_left() == []
 
 
+# The queue limit
+
+
+def test_a_full_queue_takes_no_more_builds(idle):
+    idle.limits(max_queued=1)
+    idle.start()
+    idle.engine.pause("anna", allow)
+    request = files_request()
+    first, _ = idle.engine.submit(request, idle.caller, idle.zip())
+    kept = idle.files_left()
+    text = refusal(idle, QueueFull, idle.caller, files_request(), idle.zip())
+    assert text == "the queue is full: 1 build is waiting"
+    assert idle.files_left() == kept  # the refused upload is deleted
+    again, is_new = idle.engine.submit(request, idle.caller, idle.zip())
+    assert (again.id, is_new) == (first.id, False)
+    assert [view.id for view in idle.store.queued()] == [first.id]
+
+
+def test_a_build_whose_files_are_collected_does_not_wait(keeping, monkeypatch):
+    keeping.limits(max_queued=1, max_running=1)
+    gate = Gate(monkeypatch)
+    server = keeping.start()
+    server.submit(artifacts=["docs"])
+    assert gate.reached.wait(PATIENCE)
+    server.engine.pause("anna", allow)
+    second = server.submit()
+    assert server.view(second).state == State.QUEUED
+    gate.open.set()
+    assert server.finished(1).state == State.PASSED
+
+
 # Users
 
 
@@ -923,13 +971,13 @@ def test_a_build_with_setup(idle):
     seen = []
     start = idle.runner.start
 
-    def look(build_id, step, project, command):
+    def look(build_id, step, project, command, **options):
         src = idle.data / "workspaces" / "1" / "src"
         view = idle.view(1)
         seen.append((step, view.state, view.step, (src / "run.py").read_bytes()))
         assert {p.name for p in src.parent.iterdir()} == {"src", "home", "venv"}
         assert (idle.data / "cache" / "example").is_dir()
-        start(build_id, step, project, command)
+        start(build_id, step, project, command, **options)
 
     idle.runner.start = look
     idle.start()
@@ -965,9 +1013,9 @@ def test_the_container_of_a_step_stays_until_the_next_one_is_stored(idle, monkey
     found = []
     start = idle.runner.start
 
-    def look(build_id, step, project, command):
+    def look(build_id, step, project, command, **options):
         found.append((idle.view(1).step, idle.runner.find(1, 1)))
-        start(build_id, step, project, command)
+        start(build_id, step, project, command, **options)
 
     monkeypatch.setattr(idle.runner, "start", look)
     idle.start()
@@ -1127,17 +1175,19 @@ def test_cancel_during_a_fetch(server):
     assert server.runner.started == [] and server.files_left() == []
 
 
-def test_cancel_during_a_start_that_no_stop_can_see(idle, monkeypatch):
+@pytest.mark.parametrize("state", [State.CANCELLED, State.TIMED_OUT])
+def test_a_stop_during_a_start_that_no_stop_can_see(idle, monkeypatch, state):
     idle.timing = replace(FAST, retry=NEVER_AGAIN)  # so the guard stops it only once
     server = idle.start()
     starting, may_start = threading.Event(), threading.Event()
     stopped_before = []
     start, stop = server.runner.start, server.runner.stop
 
-    def slow_start(*args):
+    def slow_start(*args, check, **options):
+        check()  # which is before the container is created
         starting.set()
         assert may_start.wait(PATIENCE)
-        start(*args)
+        start(*args, **options)
 
     def noted_stop(build_id):
         if not may_start.is_set():
@@ -1149,10 +1199,36 @@ def test_cancel_during_a_start_that_no_stop_can_see(idle, monkeypatch):
     server.runner.script(1, 1, block=True)
     server.submit()
     assert starting.wait(PATIENCE)
-    server.engine.cancel(1, server.caller)
+    if state == State.CANCELLED:
+        server.engine.cancel(1, server.caller)
+    else:
+        server.now += timedelta(seconds=PROJECT.timeout)
     until(lambda: stopped_before)
     may_start.set()
-    assert server.finished(1).state == State.CANCELLED
+    assert server.finished(1).state == state
+
+
+@pytest.mark.parametrize("state", [State.CANCELLED, State.TIMED_OUT])
+def test_a_stop_while_the_network_is_set_up(server, monkeypatch, state):
+    """That takes seconds, and then the step is not even started."""
+    starting, may_start = threading.Event(), threading.Event()
+    start = server.runner.start
+
+    def slow_start(*args, **options):
+        starting.set()
+        assert may_start.wait(PATIENCE)
+        start(*args, **options)
+
+    monkeypatch.setattr(server.runner, "start", slow_start)
+    server.submit()
+    assert starting.wait(PATIENCE)
+    if state == State.CANCELLED:
+        server.engine.cancel(1, server.caller)
+    else:
+        server.now += timedelta(seconds=PROJECT.timeout)
+    may_start.set()
+    assert server.result(1) == (state, None, None)
+    assert server.runner.started == []
 
 
 def test_cancel_after_the_exit_and_before_the_end_wins(server, monkeypatch):
@@ -1291,7 +1367,7 @@ def test_reasons_hold_no_server_paths(server, monkeypatch):
     data = server.data
     shown = f"{data / 'workspaces'} and {str(data / 'x')!r} and {data.as_posix()}/y"
 
-    def fail(*args):
+    def fail(*args, **options):
         cause = OSError("from Docker")
         raise RunnerError(
             f"Docker could not: {shown}, /mnt/pool/localmason/workspaces/1, /var/lib/docker/z: "
@@ -1385,9 +1461,9 @@ def test_recovery_of_a_step_that_starts_as_the_server_stops(idle, monkeypatch, s
     engine, start_step, go = idle.engine, idle.runner.start, threading.Event()
     close = engine.close
 
-    def late(*args):
+    def late(*args, **options):
         assert (go if start == "right before" else engine._closed).wait(PATIENCE)
-        start_step(*args)
+        start_step(*args, **options)
 
     async def closing():
         if start == "right before":
@@ -1650,10 +1726,10 @@ def test_close_is_quick_while_docker_hangs(idle, monkeypatch, call):
     hanging, over = threading.Event(), threading.Event()
     original = getattr(idle.runner, call)
 
-    def hang(*args):
+    def hang(*args, **options):
         hanging.set()
         over.wait(PATIENCE)
-        return original(*args)
+        return original(*args, **options)
 
     monkeypatch.setattr(idle.runner, call, hang)
     idle.runner.script(1, 1, block=True)
@@ -1681,7 +1757,10 @@ def test_close_is_quick_while_docker_hangs(idle, monkeypatch, call):
 
 OPEN = BuildNetwork(("172.30.0.0/16",), open_between_builds=True)
 CLOSED = replace(OPEN, open_between_builds=False)
-OPEN_WARNING = "builds can reach each other on the network builds: see docs/unraid.md"
+OPEN_WARNING = (
+    "builds can reach each other on the network builds, as block_home_network is false: "
+    "see docs/unraid.md"
+)
 
 
 def sweeps(server):
@@ -2126,6 +2205,82 @@ def test_a_step_that_ended_after_the_machine_started(idle):
     assert idle.finished(1).state == State.PASSED
 
 
+@pytest.mark.parametrize("clock", [-1, 1], ids=["clock behind", "clock ahead"])
+@pytest.mark.parametrize("code", [0, 3])
+def test_a_restarted_machine_is_told_by_its_id(idle, code, clock):
+    """Whatever the clock says, which may have been wrong before the restart or after it."""
+    idle.boot_id = "first"
+    exited_while_down(idle, exit_code=code)
+    idle.boot_id, idle.boot = "second", idle.now + timedelta(hours=clock)
+    idle.start()
+    assert idle.result(1) == INTERRUPTED
+    assert idle.started(1) == [1]
+
+
+def test_a_clock_that_was_set_does_not_restart_a_machine(idle):
+    idle.boot_id = "first"
+    exited_while_down(idle)
+    idle.boot = idle.now + timedelta(hours=1)
+    idle.start()
+    assert idle.result(1) == (State.PASSED, 0, None)
+
+
+@pytest.mark.parametrize(("hours", "expected"), [(-1, (State.PASSED, 0, None)), (1, INTERRUPTED)])
+def test_a_step_without_a_stored_id_is_judged_by_the_clock(idle, hours, expected):
+    """As of a build from before the upgrade."""
+    exited_while_down(idle)
+    idle.boot_id, idle.boot = "first", idle.now + timedelta(hours=hours)
+    idle.start()
+    assert idle.result(1) == expected
+
+
+def test_an_id_that_cannot_be_read_any_more_proves_nothing(idle):
+    idle.boot_id, idle.boot = "first", idle.now - timedelta(hours=1)
+    exited_while_down(idle)
+    idle.boot_id = None
+    idle.start()
+    assert idle.result(1) == INTERRUPTED
+
+
+def test_a_step_from_before_the_upgrade_that_still_runs_goes_on(idle):
+    idle.runner.script(1, 1, block=True)
+    idle.start()
+    idle.submit()
+    idle.until_started(1)
+    idle.close()
+    idle.boot_id = "first"
+    idle.start()
+    idle.runner.release(1, 1)
+    assert idle.result(1) == (State.PASSED, 0, None)
+
+
+def test_the_id_is_stored_with_each_step(idle):
+    """A later step of the same build may start after the machine did."""
+    idle.project(setup=(("install",),))
+    idle.boot_id = "first"
+    idle.runner.script(1, 1, block=True)
+    idle.start()
+    idle.submit()
+    idle.until_started(1)
+    assert idle.store.internal(1).boot_id == "first"
+    idle.boot_id = "second"
+    idle.runner.script(1, 2, block=True)
+    idle.runner.release(1, 1)
+    idle.until_started(1, 2)
+    assert idle.store.internal(1).boot_id == "second"
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [(b"an-id\n", "an-id"), (b"\n", None), (b"\xff", None), (None, None)],
+)
+def test_reading_the_id_of_a_run_of_the_machine(tmp_path, content, expected):
+    path = tmp_path / "boot_id"
+    if content is not None:
+        path.write_bytes(content)
+    assert engine_module.read_boot_id(path) == expected
+
+
 def test_running_out_of_memory_comes_before_the_restart(idle):
     exited_while_down(idle, exit_code=137, oom=True)
     idle.boot = idle.now + timedelta(seconds=1)
@@ -2547,7 +2702,9 @@ def test_the_next_build_does_not_inherit_a_large_cache(idle):
     idle.until_started(1)
     large, found = write_large(idle), []
     start = idle.runner.start
-    idle.runner.start = lambda *args: found.append(large.exists()) or start(*args)
+    idle.runner.start = lambda *args, **options: (
+        found.append(large.exists()) or start(*args, **options)
+    )
     idle.runner.release(1, 1)
     assert idle.finished(2).state == State.PASSED
     assert found == [False]
@@ -2694,3 +2851,1009 @@ def test_output_that_breaks_during_a_replay_is_not_said_to_be_missing(idle):
 def test_the_intervals_of_a_real_server():
     timing = Timing()
     assert timing.disk == 5 and timing.tick == 1 and timing.cache == 30
+    assert timing.collect == 600 and timing.hang == 60
+    assert timing.packages == 60 and timing.packages_look == 30
+    assert timing.packages_anew == 300
+    assert timing.image == 60
+
+
+# The package cache that all projects share
+
+
+WITHOUT = "LocalMason: the package cache is not available, so this build runs without it\n"
+
+
+@pytest.fixture
+def caching(idle):
+    """A server with the package cache switched on, and a project with a setup step that waits."""
+    idle.limits(packages_limit=50 * GIB)
+    idle.project(setup=(("install",),))
+    idle.runner.script(1, 1, block=True)
+    return idle
+
+
+def used(server, build_id=1):
+    """For each step, whether it was started with the cache."""
+    return [s.packages for s in list(server.runner.started) if s.build_id == build_id]
+
+
+def told_of_cache(server, build_id=1):
+    """Whether npm and Cargo are told of it, for a build that runs."""
+    folder = server.data / "workspaces" / str(build_id)
+    told = {(folder / name).exists() for name in ("home/.npmrc", ".cargo/config.toml")}
+    assert len(told) == 1
+    return told.pop()
+
+
+def impatient(server):
+    """Let no build wait for the cache longer than for one look."""
+    server.timing = replace(FAST, packages=0.1)
+
+
+def test_a_build_uses_the_cache_if_it_runs(caching):
+    caching.start().submit()
+    caching.until_started(1)
+    assert told_of_cache(caching) and caching.store.internal(1).packages is True
+    caching.runner.release(1, 1)
+    assert caching.result(1) == (State.PASSED, 0, None)
+    assert used(caching) == [True, True] and caching.text(1) == ""
+    assert caching.runner.cache_stops == 0
+
+
+@pytest.mark.parametrize("trouble", ["not healthy", "fails", "hangs"])
+def test_a_build_runs_without_it_after_a_minute(caching, monkeypatch, caplog, trouble):
+    impatient(caching)
+    over = threading.Event()
+    if trouble == "not healthy":
+        caching.runner.cache_works = False
+    elif trouble == "fails":
+        caching.runner.failing.add("ensure_packages")
+    else:
+        monkeypatch.setattr(caching.runner, "ensure_packages", lambda **_: over.wait(PATIENCE))
+    try:
+        caching.start().submit()
+        caching.until_started(1)
+        assert not told_of_cache(caching) and caching.store.internal(1).packages is False
+        # It does not wait or choose again.
+        caching.runner.failing.clear()
+        caching.runner.cache_works = True
+        caching.runner.release(1, 1)
+        assert caching.result(1) == (State.PASSED, 0, None)
+    finally:
+        over.set()
+    assert used(caching) == [False, False] and caching.text(1) == WITHOUT
+    assert any("build 1 runs without the package cache" in text for text in caplog.messages)
+
+
+def test_a_build_waits_for_a_cache_that_is_starting(caching):
+    caching.timing = replace(FAST, packages=NEVER_AGAIN, packages_look=NEVER_AGAIN)
+    caching.runner.cache_works = False
+    caching.start().submit()
+    seen = until(lambda: caching.runner.cache_looks)
+    until(lambda: caching.runner.cache_looks > seen + 2)  # it is asked again while a build waits
+    assert caching.started(1) == []
+    caching.runner.cache_works = True
+    caching.until_started(1)
+    assert used(caching) == [True]
+
+
+def test_an_earlier_look_at_the_cache_does_not_count(caching):
+    caching.timing = replace(FAST, packages=0.1, packages_look=NEVER_AGAIN)
+    caching.start()
+    until(lambda: caching.engine._packages_worked)
+    caching.runner.cache_works = False
+    caching.submit()
+    caching.until_started(1)
+    assert used(caching) == [False]
+
+
+@pytest.mark.parametrize("works", [True, False])
+def test_the_decision_outlives_a_restart(caching, works):
+    impatient(caching)
+    caching.runner.cache_works = works
+    caching.start().submit()
+    caching.until_started(1)
+    caching.close()
+    caching.runner.cache_works = not works
+    caching.start()
+    caching.runner.release(1, 1)
+    assert caching.result(1) == (State.PASSED, 0, None)
+    assert used(caching) == [works, works]
+    assert caching.text(1) == ("" if works else WITHOUT)
+
+
+def test_a_restart_while_a_build_waits_for_the_cache(caching):
+    caching.timing = replace(FAST, packages=NEVER_AGAIN)
+    caching.runner.cache_works = False
+    caching.start().submit()
+    until(lambda: told_of_wait(caching))
+    caching.close()
+    caching.runner.cache_works = True
+    caching.start()
+    caching.until_started(1)
+    assert used(caching) == [True] and told_of_cache(caching)
+
+
+def told_of_wait(server):
+    """Whether build 1 has its files, and no decision yet."""
+    there = (server.data / "workspaces" / "1" / "src" / "run.py").exists()
+    return there and server.store.internal(1).packages is None
+
+
+@pytest.mark.parametrize("state", [State.CANCELLED, State.TIMED_OUT])
+def test_a_build_that_waits_for_the_cache_can_be_stopped(caching, state):
+    caching.timing = replace(FAST, packages=NEVER_AGAIN)
+    caching.runner.cache_works = False
+    caching.start().submit()
+    until(lambda: told_of_wait(caching))
+    if state == State.CANCELLED:
+        caching.engine.cancel(1, caching.caller)
+    else:
+        caching.now += timedelta(seconds=PROJECT.timeout)
+    assert caching.finished(1).state == state
+    assert caching.started(1) == []
+
+
+def test_a_build_from_before_the_upgrade_runs_without_it(caching):
+    """One that has begun. Nobody has told its npm of the cache."""
+    limit = caching.config.packages_limit
+    caching.limits(packages_limit=None)
+    caching.start().submit()
+    caching.until_started(1)
+    caching.store.update(1, packages=None)  # as the upgrade leaves it
+    caching.close()
+    caching.limits(packages_limit=limit)
+    caching.start()
+    caching.runner.release(1, 1)
+    assert caching.result(1) == (State.PASSED, 0, None)
+    assert used(caching) == [False, False]
+
+
+def test_a_cache_that_is_switched_off(server):
+    """Nothing is said of it, and what is left of it is removed."""
+    assert server.result(server.submit()) == (State.PASSED, 0, None)
+    assert server.store.internal(1).packages is False and server.text(1) == ""
+    assert used(server) == [False] and server.runner.cache_looks == 0
+    until(lambda: server.runner.cache_stops == 1)
+    until(lambda: not any(t.name == "packages" and t.is_alive() for t in server.engine._threads))
+
+
+def test_removing_the_cache_is_tried_again(idle, caplog):
+    idle.runner.failing.add("stop_packages")
+    idle.start()
+    until(lambda: any("told to fail: stop_packages" in text for text in caplog.messages))
+    idle.runner.failing.clear()
+    until(lambda: idle.runner.cache_stops == 1)
+
+
+def test_a_cache_that_is_switched_off_stays_for_the_builds_that_use_it(caching):
+    caching.start().submit()
+    caching.until_started(1)
+    caching.close()
+    caching.limits(packages_limit=None)
+    looked, holders = threading.Event(), []
+
+    def stop():
+        holders.append(caching.view(1).state)
+        looked.set()
+
+    caching.runner.stop_packages = stop
+    caching.start()
+    caching.runner.release(1, 1)
+    assert caching.result(1) == (State.PASSED, 0, None)
+    assert used(caching) == [True, True]
+    assert looked.wait(PATIENCE) and holders == [State.PASSED]
+
+
+def test_the_cache_is_looked_after_without_builds(caching, caplog):
+    caching.timing = replace(FAST, packages_look=0.02)
+    caching.runner.failing.add("ensure_packages")
+    caching.start()
+    until(lambda: caching.runner.cache_looks > 3)
+    about = [text for text in caplog.messages if "told to fail: ensure_packages" in text]
+    assert len(about) == 1 and about[0].startswith("the package cache: ")
+    caching.runner.failing.clear()
+    until(lambda: caching.engine._packages_worked)
+
+
+def test_a_cache_that_stays_broken_is_made_anew(caching):
+    caching.timing = replace(FAST, packages_look=0.02, packages_anew=0)
+    caching.runner.cache_works = False
+    caching.start()
+    until(lambda: caching.runner.cache_anew > 1)  # as the new one does not work either
+    caching.runner.cache_works = True
+    until(lambda: caching.engine._packages_worked)
+    anew, looks = caching.runner.cache_anew, caching.runner.cache_looks
+    until(lambda: caching.runner.cache_looks > looks + 3)
+    assert caching.runner.cache_anew == anew
+
+
+def test_one_slow_look_does_not_make_the_cache_anew(caching, monkeypatch):
+    """A single one can take longer than the cache may be broken."""
+    caching.timing = replace(FAST, packages_look=0.02, packages_anew=0)
+    caching.runner.cache_works = False
+    ensure, looks = caching.runner.ensure_packages, []
+
+    def noted(*, anew=False):
+        looks.append(anew)
+        return ensure(anew=anew)
+
+    monkeypatch.setattr(caching.runner, "ensure_packages", noted)
+    caching.start()
+    until(lambda: looks.count(True) > 2)
+    first = looks.index(True)
+    second = looks.index(True, first + 1)
+    assert first >= 2 and second - first > 2  # the new one is given as much time
+
+
+def test_a_cache_that_is_broken_for_a_moment_is_left_alone(caching):
+    caching.timing = replace(FAST, packages_look=0.02, packages_anew=NEVER_AGAIN)
+    caching.runner.cache_works = False
+    caching.start()
+    until(lambda: caching.runner.cache_looks > 5)
+    assert caching.runner.cache_anew == 0
+
+
+def test_a_broken_cache_is_not_taken_from_a_build_that_uses_it(caching):
+    """It may be unhealthy only because it has much to do."""
+    caching.timing = replace(FAST, packages_look=0.02, packages_anew=0)
+    caching.start().submit()
+    caching.until_started(1)
+    assert used(caching) == [True]
+    caching.runner.cache_works = False
+    looks = caching.runner.cache_looks
+    until(lambda: caching.runner.cache_looks > looks + 5)
+    assert caching.runner.cache_anew == 0
+    caching.runner.release(1, 1)
+    assert caching.finished(1).state == State.PASSED
+    until(lambda: caching.runner.cache_anew)
+
+
+def test_a_slow_look_at_the_network_does_not_undo_a_newer_one(idle, monkeypatch):
+    idle.timing = replace(FAST, sweep=NEVER_AGAIN)
+    server = idle.start()
+    until(lambda: server.engine.build_network)  # after which the sweeper looks no more
+    began, go_on = threading.Event(), threading.Event()
+    newer = replace(CLOSED, subnets=("172.31.0.0/16",))
+
+    def slow():
+        began.set()
+        assert go_on.wait(PATIENCE)
+        return CLOSED
+
+    answers = iter([slow, lambda: newer])
+    monkeypatch.setattr(server.engine._runner, "network", lambda: next(answers)())
+    first = threading.Thread(target=server.engine._look_at_network)
+    first.start()
+    assert began.wait(PATIENCE)
+    assert server.engine._look_at_network()
+    go_on.set()
+    first.join(PATIENCE)
+    assert server.engine.build_network == newer
+
+
+def test_no_build_is_on_the_caches_network_before_it_is_known(caching):
+    """As nobody may sign in from there."""
+    caching.timing = replace(FAST, packages=NEVER_AGAIN)
+    caching.runner.failing.add("network")
+    caching.start().submit()
+    until(lambda: told_of_wait(caching) and caching.runner.cache_looks > 2)
+    assert caching.started(1) == []
+    caching.runner.failing.clear()
+    caching.until_started(1)
+    assert caching.engine.build_network and used(caching) == [True]
+
+
+# Files that a build made
+
+
+NOT_COLLECTED = (
+    "the server could not store the result at once, so it did not collect the build's files"
+)
+
+
+@pytest.fixture
+def keeping(idle, tmp_path, monkeypatch):
+    """A server that keeps files, and is yet to be started."""
+    idle.kept = tmp_path / "artifacts"
+    idle.kept.mkdir()
+    idle.limits(artifacts_dir=idle.kept)
+    monkeypatch.setattr(artifacts, "is_mounted", lambda folder: folder == idle.kept)
+    return idle
+
+
+class Gate:
+    """Holds up a function of `artifacts` until open, or until the collecting is to stop."""
+
+    def __init__(self, monkeypatch, name="collect", stops=True):
+        self.reached, self.open = threading.Event(), threading.Event()
+        original = getattr(artifacts, name)
+
+        def call(*args, **kwargs):
+            self.reached.set()
+            stop = args[4] if stops else lambda: False
+            until(lambda: self.open.is_set() or stop())
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(artifacts, name, call)
+
+
+def run_out(server):
+    """Let the time for collecting be over now, so that no test has to race against it."""
+    server.engine._timing = replace(server.engine._timing, collect=0)
+
+
+def kept_names(server):
+    return sorted(path.name for path in server.kept.iterdir())
+
+
+def until_kept(server, count):
+    until(lambda: len(kept_names(server)) == count)
+
+
+def test_files_of_a_build_are_kept(keeping):
+    server = keeping.start()
+    server.submit(artifacts=["docs", "run.py"])
+    view = server.finished(1)
+    assert (view.state, view.exit_code, view.reason) == (State.PASSED, 0, None)
+    assert view.artifacts_requested == ["docs", "run.py"] and view.artifacts_reason is None
+    path = server.engine.artifact(1, server.caller)
+    assert [path.name] == kept_names(server)
+    assert path.name.startswith("localmason-example-1-") and path.suffix == ".zip"
+    with zipfile.ZipFile(path) as archive:
+        assert archive.namelist() == ["docs/a.txt", "run.py"]
+        assert archive.read("docs/a.txt") == b"a\n"
+    found = view.artifacts
+    assert (found.size, found.files, found.skipped) == (path.stat().st_size, 2, 0)
+    assert found.expires_at == server.now + timedelta(days=7)
+    assert server.files_left() == [] and server.runner.labelled() == set()
+
+
+def test_the_name_of_a_zip_has_the_instance(keeping):
+    keeping.limits(instance="dev")
+    keeping.start().submit(artifacts=["docs"])
+    keeping.finished(1)
+    assert keeping.engine.artifact(1, keeping.caller).name.startswith("dev-example-1-")
+
+
+def test_a_pass_is_stored_before_its_files_are_collected(keeping, monkeypatch):
+    gate = Gate(monkeypatch)
+    server = keeping.start()
+    server.submit(artifacts=["docs"])
+    assert gate.reached.wait(PATIENCE)
+    assert server.store.internal(1).passed
+    view = server.view(1)
+    assert (view.state, view.exit_code) == (State.RUNNING, 0)
+    assert view.progress_message == "collecting files" and view.artifacts is None
+    with pytest.raises(KeyError):
+        server.engine.artifact(1, server.caller)
+    gate.open.set()
+    view = server.finished(1)
+    assert view.state == State.PASSED and view.artifacts and view.progress_message is None
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        "cancel",
+        "timeout",
+        "disk limit",
+        "restart",
+        "containers gone",
+        "reboot",
+        "reboot, clock behind",
+        "cancel, restart",
+    ],
+)
+def test_nothing_changes_a_stored_pass(keeping, monkeypatch, event):
+    gate = Gate(monkeypatch)
+    if event == "reboot, clock behind":
+        keeping.boot_id = "first"
+    keeping.limits(workspace_limit=MIB)
+    server = keeping.start()
+    if event == "containers gone" or event.startswith("reboot"):
+        server.runner.failing.add("remove")
+    server.submit(artifacts=["docs"])
+    assert gate.reached.wait(PATIENCE)
+    run = server.engine._runs[1]
+    if event.startswith("cancel"):
+        if event != "cancel":  # so that the next server has only what cancel() stored
+            monkeypatch.setattr(server.engine, "_store_end", lambda *args: False)
+        assert server.engine.cancel(1, server.caller).state == State.RUNNING
+    elif event == "timeout":
+        server.now += timedelta(days=1)
+        server.engine._stop(run, engine_module.TIMED_OUT)
+        assert not server.engine._interrupted(run)
+    elif event == "disk limit":
+        (server.data / "workspaces" / "1" / "large").write_bytes(os.urandom(MIB + 1))
+        server.engine._stop(run, engine_module.OVER_DISK_LIMIT)
+    if event not in ("cancel", "timeout", "disk limit"):
+        server.close()
+        server.runner.failing.clear()
+        if event == "containers gone":
+            server.runner.remove(1)
+        elif event.startswith("reboot"):
+            server.runner.leftover(1, 1, exit_code=143)
+            server.boot = server.now + timedelta(hours=1 if event == "reboot" else -1)
+            server.boot_id = "second"
+            server.now += timedelta(days=1)
+        gate.open.set()
+        server.start()
+    gate.open.set()
+    view = server.finished(1)
+    assert (view.state, view.exit_code, view.reason) == (State.PASSED, 0, None)
+    if event.startswith("cancel"):
+        assert view.artifacts is None and "cancelled" in view.artifacts_reason
+        until_kept(server, 0)
+    elif event.startswith("reboot"):  # what was not on the disk yet may be damaged
+        assert view.artifacts is None and "machine was restarted" in view.artifacts_reason
+        until_kept(server, 0)
+    else:
+        assert view.artifacts_reason is None
+        assert [server.engine.artifact(1, server.caller).name] == kept_names(server)
+
+
+def test_a_pass_without_files_is_stored_at_once_too(server, monkeypatch):
+    """Nothing but the end is to be stored then, and a restart comes first."""
+    monkeypatch.setattr(server.engine, "_store_end", lambda *args: False)
+    server.submit()
+    until(lambda: server.store.internal(1).passed)
+    server.engine.cancel(1, server.caller)
+    server.boot = server.now + timedelta(hours=1)  # which matters only to files
+    server.restart()
+    assert server.result(1) == (State.PASSED, 0, None)
+    assert server.view(1).progress_message is None and server.view(1).artifacts_reason is None
+
+
+def test_a_cancel_before_the_pass_is_stored_wins(keeping, monkeypatch):
+    server = keeping.start()
+    wait = server.runner.wait
+
+    def cancel_then_answer(build_id, step):
+        result = wait(build_id, step)
+        server.engine.cancel(build_id, server.caller)
+        return result
+
+    monkeypatch.setattr(server.runner, "wait", cancel_then_answer)
+    server.submit(artifacts=["docs"])
+    assert server.result(1) == (State.CANCELLED, None, None)
+    assert not server.store.internal(1).passed and kept_names(server) == []
+
+
+@pytest.mark.parametrize("step", [1, 2])
+def test_only_the_command_can_pass(keeping, step):
+    keeping.project(setup=(("install",),))
+    keeping.runner.script(1, step, exit_code=3)
+    keeping.start().submit(artifacts=["docs"])
+    assert keeping.result(1) == (State.FAILED, 3, None)
+    assert not keeping.store.internal(1).passed
+
+
+def test_a_failed_build_has_no_files(keeping):
+    keeping.runner.script(1, 1, exit_code=3)
+    server = keeping.start()
+    server.submit(artifacts=["docs"])
+    assert server.result(1) == (State.FAILED, 3, None)
+    view = server.view(1)
+    assert view.artifacts is None and "did not pass" in view.artifacts_reason
+    assert kept_names(server) == []
+    with pytest.raises(KeyError):
+        server.engine.artifact(1, server.caller)
+
+
+def test_collecting_gives_back_the_share(keeping, monkeypatch):
+    gate = Gate(monkeypatch)
+    keeping.project("large", cpus=13, memory=30 * GIB)
+    keeping.limits(max_running=1)
+    keeping.runner.script(2, 1, block=True)
+    server = keeping.start()
+    server.submit("large", artifacts=["docs"])
+    assert gate.reached.wait(PATIENCE)
+    assert server.engine.usage().cpus == server.engine.usage().memory == 0
+    server.submit("large")  # also of the same project, as its cache is measured already
+    server.until_started(2)
+    assert server.view(1).state == State.RUNNING
+    assert server.engine.usage().cpus == 13
+    gate.open.set()
+    assert server.finished(1).artifacts
+    assert server.view(2).state == State.RUNNING
+    server.runner.release(2, 1)
+    server.finished(2)
+
+
+def test_a_full_cache_is_cleared_while_files_are_collected(keeping, monkeypatch):
+    """The build that is over does not use it any more."""
+    gate = Gate(monkeypatch)
+    keeping.limits(cache_limit=MIB)
+    server = keeping.start()
+    server.submit(artifacts=["docs"])
+    assert gate.reached.wait(PATIENCE)
+    large = server.data / "cache" / "example" / "large"
+    large.write_bytes(os.urandom(MIB + 1))
+    until(lambda: not large.exists())
+    gate.open.set()
+    assert server.finished(1).artifacts
+
+
+def test_containers_that_stay_do_not_hold_up_the_files(keeping):
+    """But they keep the share."""
+    keeping.runner.failing.add("remove")
+    server = keeping.start()
+    server.submit(artifacts=["docs"])
+    server.until_state(1, State.PASSED)
+    assert server.view(1).artifacts and server.engine.usage().cpus == 6.5
+    server.runner.failing.clear()
+    server.finished(1)
+    assert server.engine.usage().cpus == 0
+
+
+@pytest.mark.parametrize("call", ["collect", "publish", "discard"])
+def test_a_share_that_hangs_still_ends_as_passed(keeping, monkeypatch, call):
+    gate = Gate(monkeypatch, call, stops=False)
+    server = keeping.start()
+    server.submit(artifacts=["docs"])
+    assert gate.reached.wait(PATIENCE)
+    run_out(server)
+    try:
+        view = server.finished(1)
+        assert (view.state, view.exit_code, view.reason) == (State.PASSED, 0, None)
+        assert view.artifacts is None and "took longer than" in view.artifacts_reason
+        assert server.files_left() == []
+        server.submit()  # nothing else waits for it
+        assert server.finished(2).state == State.PASSED
+    finally:
+        gate.open.set()
+    # Later, it deletes what it had made and changes nothing.
+    until(
+        lambda: not any("files of build" in t.name for t in server.engine._threads if t.is_alive())
+    )
+    until_kept(server, 0)
+    assert server.view(1) == view
+    until(lambda: server.store.zips() == [] and server.store.internal(1).artifact_name is None)
+    assert server.engine._reserved == {}
+
+
+@pytest.mark.parametrize("how", ["time", "cancel"])
+def test_a_share_that_still_hangs_is_not_waited_for_again(keeping, monkeypatch, how):
+    gate = Gate(monkeypatch, "publish", stops=False)
+    server = keeping.start()
+    server.submit(artifacts=["docs"])
+    assert gate.reached.wait(PATIENCE)
+    if how == "time":
+        run_out(server)
+    else:
+        server.engine.cancel(1, server.caller)
+    server.finished(1)
+    server.engine._timing = replace(server.engine._timing, collect=NEVER_AGAIN, hang=0)
+    server.submit(artifacts=["docs"])
+    view = server.finished(2)
+    assert view.state == State.PASSED and "does not answer" in view.artifacts_reason
+    assert server.store.internal(2).artifact_attempts == 0
+    gate.open.set()
+    until(lambda: not server.engine._collecting)
+    server.submit(artifacts=["docs"])
+    assert server.finished(3).artifacts
+
+
+def test_two_builds_are_collected_at_a_time(keeping, monkeypatch):
+    """A third one waits for its turn, and its time has not begun by then."""
+    gate = Gate(monkeypatch)
+    server = keeping.start()
+    for build_id in (1, 2):
+        server.submit(artifacts=["docs"])
+        until(lambda build_id=build_id: build_id in server.engine._collecting)
+    for build_id in (3, 4):
+        server.submit(artifacts=["docs"])
+        until(lambda build_id=build_id: server.store.internal(build_id).passed)
+        until(lambda build_id=build_id: server.engine._runs[build_id].share_returned)
+    server.engine.cancel(4, server.caller)
+    assert "cancelled" in server.finished(4).artifacts_reason
+    assert set(server.engine._collecting) == {1, 2}
+    assert server.store.internal(3).artifact_attempts == 0
+    assert server.view(3).state == State.RUNNING
+    gate.open.set()
+    assert all(server.finished(build_id).artifacts for build_id in (1, 2, 3))
+
+
+def test_the_time_counts_from_a_builds_own_turn(keeping, monkeypatch):
+    gate = Gate(monkeypatch, stops=False)
+    keeping.timing = replace(FAST, hang=NEVER_AGAIN)
+    server = keeping.start()
+    for build_id in (1, 2):
+        server.submit(artifacts=["docs"])
+        until(lambda build_id=build_id: build_id in server.engine._collecting)
+    server.submit(artifacts=["docs"])
+    until(lambda: server.engine._runs.get(3) and server.engine._runs[3].share_returned)
+    run_out(server)
+    for build_id in (1, 2):
+        assert "took longer" in server.finished(build_id).artifacts_reason
+    assert server.view(3).state == State.RUNNING
+    server.engine._timing = replace(server.engine._timing, collect=NEVER_AGAIN)
+    gate.open.set()
+    assert server.finished(3).artifacts
+
+
+def test_collecting_that_ends_the_server_is_not_tried_for_ever(keeping, monkeypatch):
+    """As it could be what the server runs out of memory for."""
+    gate = Gate(monkeypatch)
+    server = keeping.start()
+    server.submit(artifacts=["docs"])
+    for attempt in (1, 2):
+        until(lambda attempt=attempt: server.store.internal(1).artifact_attempts == attempt)
+        assert gate.reached.wait(PATIENCE)
+        server.restart()
+    view = server.finished(1)
+    assert (view.state, view.exit_code) == (State.PASSED, 0)
+    assert view.artifacts is None and "broken off" in view.artifacts_reason
+    assert server.store.internal(1).artifact_attempts == 2
+    until_kept(server, 0)
+
+
+def test_a_workspace_that_was_being_deleted_is_not_packed(keeping, monkeypatch):
+    """The end could not be stored, and the server ended while it made room for that."""
+    server = keeping.start()
+    broken, deleting = threading.Event(), threading.Event()
+    broken.set()
+    monkeypatch.setattr(server.store, "finish", unless(broken, server.store.finish))
+
+    def half(path):
+        (path / "src" / "docs" / "a.txt").unlink()
+        deleting.set()
+        raise PermissionError("the server ends here")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(workspace, "_remove_tree", half)
+        server.submit(artifacts=["docs"])
+        assert deleting.wait(PATIENCE)
+        server.close()
+    server.start()
+    view = server.finished(1)
+    assert view.state == State.PASSED and view.artifacts is None
+    assert "workspace is gone" in view.artifacts_reason
+    until_kept(server, 0)
+    until(lambda: server.files_left() == [])
+
+
+def test_what_cannot_be_collected_leaves_a_reason(keeping):
+    server = keeping.start()
+    server.submit(artifacts=["docs", "dist"])
+    view = server.finished(1)
+    assert view.state == State.PASSED and view.artifacts is None
+    assert view.artifacts_reason == "'dist' does not exist after the build"
+    until_kept(server, 0)
+
+
+def test_a_lost_mount_is_not_written_to(keeping, monkeypatch):
+    server = keeping.start()
+    monkeypatch.setattr(artifacts, "is_mounted", lambda folder: False)
+    server.submit(artifacts=["docs"])
+    view = server.finished(1)
+    assert view.state == State.PASSED and "not mounted" in view.artifacts_reason
+    assert kept_names(server) == []
+
+
+def test_a_full_share(keeping, monkeypatch):
+    def fail(*args):
+        raise OSError(28, "No space left on device", str(keeping.kept / "secret-name"))
+
+    monkeypatch.setattr(artifacts, "publish", fail)
+    server = keeping.start()
+    server.submit(artifacts=["docs"])
+    view = server.finished(1)
+    assert view.state == State.PASSED
+    assert view.artifacts_reason.endswith("No space left on device")
+    until_kept(server, 0)
+
+
+def test_an_owner_that_cannot_be_set_is_logged_once(keeping, monkeypatch, caplog):
+    def refuse(path):
+        raise PermissionError("not on this share")
+
+    monkeypatch.setattr(artifacts, "give_to_owner", refuse)
+    server = keeping.start()
+    for build_id in (1, 2):
+        server.submit(artifacts=["docs"])
+        assert server.finished(build_id).artifacts
+    assert caplog.text.count("not on this share") == 1
+
+
+def test_a_workspace_that_is_gone_after_a_restart(keeping, monkeypatch):
+    gate = Gate(monkeypatch)
+    server = keeping.start()
+    server.submit(artifacts=["docs"])
+    assert gate.reached.wait(PATIENCE)
+    server.close()
+    assert workspace.delete(server.data / "workspaces" / "1")
+    gate.open.set()
+    server.start()
+    view = server.finished(1)
+    assert view.state == State.PASSED and "workspace is gone" in view.artifacts_reason
+
+
+def test_a_server_that_ended_after_the_zip_was_there(keeping, monkeypatch):
+    """The next one makes it again, and leaves no second one."""
+    server = keeping.start()
+    collected = threading.Event()
+    monkeypatch.setattr(server.engine, "_finish", lambda *args: collected.set())
+    server.submit(artifacts=["docs"])
+    assert collected.wait(PATIENCE)
+    [name] = kept_names(server)
+    artifacts.part_of(server.kept / name).write_bytes(b"half")
+    (server.kept / name).write_bytes(b"old")
+    server.restart()
+    assert server.finished(1).artifacts.size == (server.kept / name).stat().st_size > 3
+    assert kept_names(server) == [name]
+
+
+def test_a_pass_that_cannot_be_stored_at_once(keeping, monkeypatch):
+    """As on a full disk, which the workspace has to leave before anything can be stored."""
+    server = keeping.start()
+    broken = threading.Event()
+    broken.set()
+    for name in ("keep_pass", "finish"):
+        monkeypatch.setattr(server.store, name, unless(broken, getattr(server.store, name)))
+    server.submit(artifacts=["docs"])
+    server.until_started(1)
+    until_freed(server, 1)
+    assert server.view(1).state == State.RUNNING
+    broken.clear()
+    view = server.finished(1)
+    assert view.state == State.PASSED and view.artifacts_reason == NOT_COLLECTED
+    assert kept_names(server) == []
+
+
+def keep(server, size, user=None):
+    """Add a finished build with a zip of this size in the folder."""
+    caller = caller_of(server.store, f"pc-of-{user}", user)
+    store, request = server.store, files_request(artifacts=["docs"])
+    with store.db.transaction():  # so that the engine does not see it before it has ended
+        view, _ = store.add(
+            request,
+            caller=caller,
+            config_version="v",
+            commit=None,
+            tree=TREE,
+            max_queued=200,
+            max_queued_each=50,
+        )
+        name = f"localmason-example-{view.id}-old.zip"
+        store.update(view.id, state=State.RUNNING, artifact_name=name)
+        assert store.keep_pass(view.id)
+        expires_at = server.now + timedelta(days=7)
+        store.finish(
+            view.id,
+            State.PASSED,
+            files=Artifacts(size=size, files=1, skipped=0, sha256="0" * 64, expires_at=expires_at),
+        )
+        (server.kept / name).write_bytes(bytes(size))
+    return view.id
+
+
+def add_users(server, *names):
+    server.store.accounts.create_user("boss", Role.ADMIN)
+    for name in names:
+        server.store.accounts.create_user(name, Role.USER, projects=["example"])
+
+
+def has_files(server, build_id):
+    return server.view(build_id).artifacts is not None
+
+
+def test_the_oldest_of_who_has_most_goes_first(keeping):
+    keeping.limits(artifacts_total=9_800)
+    server = keeping.start()
+    add_users(server, "anna", "ben")
+    ids = [keep(server, size, user) for size, user in
+           [(3500, "ben"), (3000, "anna"), (3000, "anna")]]  # fmt: skip
+    build_id = server.submit(artifacts=["docs"])
+    assert server.finished(build_id).artifacts
+    assert [has_files(server, i) for i in ids] == [True, False, True]
+    assert "make room" in server.view(ids[1]).artifacts_reason
+    assert len(kept_names(server)) == 3
+    with pytest.raises(Gone, match="make room"):
+        server.engine.artifact(ids[1], caller_of(server.store, "pc-of-anna", "anna"))
+
+
+def test_files_that_do_not_fit_at_all_are_not_kept(keeping):
+    keeping.limits(artifacts_total=100)
+    server = keeping.start()
+    old = keep(server, 90)
+    build_id = server.submit(artifacts=["docs"])
+    view = server.finished(build_id)
+    assert view.state == State.PASSED and "artifacts_total" in view.artifacts_reason
+    assert has_files(server, old)  # as it would have gone for nothing
+
+
+def test_no_room_is_made_for_what_was_given_up(keeping, monkeypatch):
+    keeping.timing = replace(FAST, sweep=NEVER_AGAIN)
+    keeping.limits(artifacts_total=2_100)
+    server = keeping.start()
+    old = [keep(server, 1000), keep(server, 1000)]
+    gate = Gate(monkeypatch, "discard", stops=False)
+    build_id = server.submit(artifacts=["docs"])
+    assert gate.reached.wait(PATIENCE)
+    run_out(server)
+    assert "took longer" in server.finished(build_id).artifacts_reason
+    gate.open.set()
+    until(lambda: not server.engine._collecting)
+    assert [has_files(server, i) for i in old] == [True, True]
+
+
+def test_room_is_made_for_all_who_write_at_once(keeping, monkeypatch):
+    """What another build is about to write counts, though it is not there yet."""
+    gate = Gate(monkeypatch, "publish", stops=False)
+    keeping.limits(artifacts_total=800)  # each may take about 420 at most
+    server = keeping.start()
+    server.submit(artifacts=["docs"])
+    assert gate.reached.wait(PATIENCE)
+    server.submit(artifacts=["docs"])
+    assert "artifacts_total" in server.finished(2).artifacts_reason
+    gate.open.set()
+    assert server.finished(1).artifacts
+
+
+def test_room_that_cannot_be_made(keeping, monkeypatch):
+    keeping.limits(artifacts_total=3_100)
+    server = keeping.start()
+    old = keep(server, 3000)
+    discard = artifacts.discard
+
+    def refuse(path):
+        if f"-{old}-" in path.name:
+            raise PermissionError(13, "Permission denied", str(path))
+        discard(path)
+
+    monkeypatch.setattr(artifacts, "discard", refuse)
+    build_id = server.submit(artifacts=["docs"])
+    view = server.finished(build_id)
+    assert view.state == State.PASSED and "Permission denied" in view.artifacts_reason
+    assert str(server.kept) not in view.artifacts_reason
+
+
+def test_a_zip_that_cannot_be_deleted_does_not_stand_in_the_way(keeping, monkeypatch):
+    keeping.timing = replace(FAST, sweep=NEVER_AGAIN)
+    keeping.limits(artifacts_total=6_100)
+    server = keeping.start()
+    stuck, other = keep(server, 3000), keep(server, 3000)
+    discard = artifacts.discard
+
+    def refuse(path):
+        if f"-{stuck}-" in path.name:
+            raise PermissionError(13, "Permission denied", str(path))
+        discard(path)
+
+    monkeypatch.setattr(artifacts, "discard", refuse)
+    for _ in range(2):
+        assert server.finished(server.submit(artifacts=["docs"])).artifacts
+    assert not has_files(server, other)
+    assert stuck in [zip_.build_id for zip_ in server.store.zips()]
+
+
+def test_nothing_is_deleted_for_nothing(keeping, monkeypatch):
+    """What cannot be deleted takes so much that the others would not be enough."""
+    keeping.timing = replace(FAST, sweep=NEVER_AGAIN)
+    keeping.limits(artifacts_total=3_200)
+    server = keeping.start()
+    stuck, other = keep(server, 3000), keep(server, 100)
+    discard = artifacts.discard
+
+    def refuse(path):
+        if f"-{stuck}-" in path.name:
+            raise PermissionError(13, "Permission denied", str(path))
+        discard(path)
+
+    monkeypatch.setattr(artifacts, "discard", refuse)
+    view = server.finished(server.submit(artifacts=["docs"]))
+    assert "Permission denied" in view.artifacts_reason and has_files(server, other)
+
+
+def test_nothing_is_deleted_or_forgotten_without_the_mount(keeping, monkeypatch, caplog):
+    server = keeping.start()
+    old = keep(server, 100)
+    looked = []
+    monkeypatch.setattr(artifacts, "is_mounted", looked.append)
+    server.now += timedelta(days=60)
+    until(lambda: len(looked) > 3)
+    assert server.view(old).artifacts and len(server.store.zips()) == 1
+    assert len(kept_names(server)) == 1
+    assert caplog.text.count("not mounted") == 1
+    monkeypatch.setattr(artifacts, "is_mounted", lambda folder: True)
+    until(lambda: server.view(old) is None)
+    assert kept_names(server) == []
+
+
+def test_only_known_zips_are_deleted(keeping):
+    server = keeping.start()
+    others = ["localmason-example-1-0123456789abcdef.zip", "photo.jpg", ".other.zip.part"]
+    for name in others:
+        (server.kept / name).touch()
+    server.submit(artifacts=["docs"])
+    assert server.finished(1).artifacts
+    assert len(kept_names(server)) == 4
+    server.now += timedelta(days=7)
+    with pytest.raises(Gone, match="7 days"):
+        server.engine.artifact(1, server.caller)
+    until_kept(server, 3)
+    assert kept_names(server) == sorted(others)
+    view = until(lambda: server.view(1).artifacts is None and server.view(1))
+    assert view.state == State.PASSED and "7 days" in view.artifacts_reason
+    with pytest.raises(Gone):
+        server.engine.artifact(1, server.caller)
+
+
+def test_a_zip_goes_before_its_record(keeping, monkeypatch):
+    broken = threading.Event()
+    broken.set()
+    server = keeping.start()
+    old = keep(server, 100)
+    plain = server.submit()
+    server.finished(plain)
+    monkeypatch.setattr(artifacts, "discard", unless(broken, artifacts.discard))
+    server.now += timedelta(days=60)
+    until(lambda: server.view(plain) is None)
+    assert server.view(old) is not None and len(kept_names(server)) == 1
+    broken.clear()
+    until(lambda: server.view(old) is None)
+    assert kept_names(server) == []
+
+
+def test_a_zip_goes_with_a_record_that_is_kept_for_less_time(keeping):
+    keeping.limits(keep_days=1, artifacts_keep_days=1000)
+    server = keeping.start()
+    old = keep(server, 100)
+    server.now += timedelta(days=3)
+    until(lambda: server.view(old) is None)
+    assert kept_names(server) == []
+
+
+def test_the_files_of_another_user_are_as_unknown(keeping):
+    server = keeping.start()
+    add_users(server, "anna", "ben")
+    build_id = keep(server, 100, "anna")
+    anna, ben = (caller_of(server.store, f"pc-of-{name}", name) for name in ("anna", "ben"))
+    assert server.engine.artifact(build_id, anna).exists()
+    for caller, wanted in ((ben, build_id), (anna, 99)):
+        with pytest.raises(KeyError):
+            server.engine.artifact(wanted, caller)
+
+
+def test_a_repeated_request_from_before_the_upgrade_is_recognized(server):
+    request = files_request()
+    first, is_new = server.engine.submit(request, server.caller, server.zip())
+    assert is_new and "artifacts" not in server.store.request(first.id)
+    old = {
+        "request_id": str(request.request_id),
+        "project": "example",
+        "command": ["test"],
+        "source": {"kind": "files", "tree": TREE, "head": None, "dirty": True},
+    }
+    server.store.db.execute("UPDATE builds SET request = ?", (json.dumps(old),))
+    again, is_new = server.engine.submit(request, server.caller, server.zip())
+    assert (again.id, is_new) == (first.id, False)
+
+
+def test_a_repeated_request_for_other_files_is_a_conflict(keeping):
+    server = keeping.start()
+    request = files_request(artifacts=["docs"])
+    first = server.engine.submit(request, server.caller, server.zip())[0]
+    assert server.engine.submit(request, server.caller, server.zip())[0].id == first.id
+    other = files_request(request.request_id, artifacts=["run.py"])
+    with pytest.raises(ConflictError):
+        server.engine.submit(other, server.caller, server.zip())
+
+
+def test_files_are_refused_without_a_folder(server):
+    with pytest.raises(RequestError, match="keeps no files"):
+        server.submit(artifacts=["docs"])
+    assert server.files_left() == [] and server.view(1) is None
+
+
+def test_files_from_when_there_was_a_folder(keeping):
+    """They are out of reach, and the record stays, as the zip could not go before it."""
+    server = keeping.start()
+    old = keep(server, 100)
+    server.close()
+    server.limits(artifacts_dir=None)
+    server.start()
+    with pytest.raises(Gone):
+        server.engine.artifact(old, server.caller)

@@ -33,13 +33,14 @@ from localmason.server.store import Store
 API = "/api/v1"
 HEALTH = f"{API}/health"
 BUILDS = f"{API}/builds"
+DOWNLOADS = f"{API}/downloads"
 MESSAGE_LIMIT = 1000  # characters of an error, which may quote the request
 BODY_WITHOUT_KEY = 64 * 1024  # bytes, which is plenty for a name and a password
 PATH_LIMIT = 200  # characters of a path in the log
 CLOSING_CHECK = 0.5  # seconds between looks at whether the server stops
 STOPPING = "the server is stopping"
 # What the page asks for every few seconds.
-_REGULAR = re.compile(rf"{API}/queue|{BUILDS}(/[0-9]+(/logs)?)?")
+_REGULAR = re.compile(rf"{API}/queue|{BUILDS}(/[0-9]+(/logs)?)?|{API}/storage")
 
 BuildId = Annotated[int, InPath(ge=0, le=2**63 - 1)]
 
@@ -61,6 +62,9 @@ class Limits:
     event_chunk: int = 256 * 1024  # of the log in one WebSocket message
     poll: float = 0.25  # between looks at a build that is followed
     key_check: float = 2  # between looks at the key of an open WebSocket
+    download_chunk: int = 256 * 1024
+    download_patience: float = 60  # for the folder to give a chunk, or the client to take it
+    link_time: float = 60  # for which an address for one download is valid
     health_patience: float = 2.5
     health_reuse: float = 3  # for how long one check of Docker answers for
 
@@ -449,12 +453,14 @@ def is_form(scope: Scope) -> bool:
 def _name(scope: Scope) -> str:
     """A request in the log: without its query and headers, which may hold a key by mistake."""
     # As it was sent, where what is special is encoded, so that it cannot forge a line.
-    path = scope.get("raw_path") or b"?"
+    path = (scope.get("raw_path") or b"?").decode("ascii", "backslashreplace")
+    if "/downloads/" in scope["path"].lower():  # also if it is not quite the right address
+        path = f"{DOWNLOADS}/…"  # without the secret, with which anybody could download
     host = (scope.get("client") or ["unknown"])[0]
     caller = scope.get("state", {}).get("caller")
     return (
         f"{host}{f' {_caller_name(caller)}' if caller else ''} {scope.get('method', 'WebSocket')} "
-        f"{path.decode('ascii', 'backslashreplace')[:PATH_LIMIT]}"
+        f"{path[:PATH_LIMIT]}"
     )
 
 

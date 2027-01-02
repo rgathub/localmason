@@ -22,6 +22,7 @@ FILES: dict[str, tuple[str, str]] = {
     "/page/newbuild.js": ("newbuild.js", "text/javascript; charset=utf-8"),
     "/page/keys.js": ("keys.js", "text/javascript; charset=utf-8"),
     "/page/users.js": ("users.js", "text/javascript; charset=utf-8"),
+    "/page/storage.js": ("storage.js", "text/javascript; charset=utf-8"),
     "/page/style.css": ("style.css", "text/css; charset=utf-8"),
     "/page/icon.svg": ("icon.svg", "image/svg+xml"),
 }

@@ -1,11 +1,14 @@
 # The LocalMason server. First follow docs/unraid.md: it makes the folders, the network and the configuration
 # that this file expects.
-#   docker compose up -d --build
+#   cd /mnt/cache/appdata/localmason
+#   docker compose -f source/docker-compose.yml -f docker-compose.override.yml up -d --build
+# Change nothing here, as an upgrade replaces this file. What you change belongs into the second file, which step 7
+# there makes: the name of the image, and a folder for files from builds.
 # Then replace the admin's default password and make a key, as in step 8 there.
 # The server holds the socket of Docker, which is equal to root on this machine: see the risks in README.md.
 services:
   localmason:
-    image: localmason:0.1.0          # change this for an upgrade, which then keeps the old image
+    image: localmason:0.1.0          # the second file names the one that you use
     build:
       context: .
     container_name: localmason
@@ -32,3 +35,5 @@ services:
       # The data folder must be the one that the configuration names as host_data_dir
       - /mnt/cache/appdata/localmason/data:/data
       - /mnt/cache/appdata/localmason/config:/config:ro
+      # A folder for files from builds belongs into the second file, with this line under "volumes:" there:
+      # - /mnt/user/builds/localmason:/artifacts

@@ -13,7 +13,7 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from localmason.client.api import Api, Timing
+    from localmason.client.files import NewFolder, Place, Repo
     from localmason.client.output import Display, Output
     from localmason.client.snapshot import Snapshot
     from localmason.protocol import BuildRequest, BuildView
@@ -30,6 +31,7 @@ TIMED_OUT = 121
 CANCELLED = 122
 BAD_REQUEST = 123
 NOT_FINISHED = 124
+NOT_FETCHED = 125
 INTERRUPTED = 130
 TERMINATED = 143
 LISTED = 100  # untracked files that are named before an upload
@@ -49,7 +51,8 @@ exit codes:
   121      the build timed out
   122      the build was cancelled
   123      wrong usage, settings, key or request
-  124      the build is not finished yet (status only)
+  124      the build is not finished yet (status and get only)
+  125      the build passed, but its files could not be fetched (run --get and get only)
   130      stopped with Ctrl+C, which leaves the build as it is
   143      told to stop by the system (SIGTERM), which leaves the build as it is
 A command can use the same codes, so the last line of the output names the state."""
@@ -72,6 +75,14 @@ SETTINGS = """\
 settings, from the environment:
   LOCALMASON_URL   address of the server, such as http://server:8090
   LOCALMASON_KEY   your key for it"""
+TO_HELP = (
+    "put the files into this folder, which has to be new or empty, each at its path from the root "
+    "of the repository"
+)
+REPLACE_HELP = (
+    "also replace files that did not come from a build, if Git ignores them. A file that Git "
+    "tracks is never replaced"
+)
 EXCLUDE_HELP = (
     "leave out untracked files that match, which may be given several times. A pattern without "
     '"/" matches a file or folder name anywhere, and one with "/" a path from the root of the '
@@ -113,6 +124,7 @@ class Session:
     display: Display
     build: BuildView | None = None  # the last that is known of it
     asked: str | None = None  # what was sent to the server and is not confirmed
+    fetching: bool = False  # the files of the build, which has passed
 
     def end(self, view: BuildView) -> int:
         """Print the build as the result of the call."""
@@ -124,6 +136,22 @@ class Session:
         else:
             show_build(self.output, view)
         return exit_code(view)
+
+    def end_with_files(self, view: BuildView, no_files: str | None) -> int:
+        """The same for a build that passed and whose files were to be fetched. no_files says why
+        they were not."""
+        from localmason.client.output import not_fetched, show_build
+
+        self.build = view
+        if self.output.as_json:
+            values = view.model_dump(mode="json") | {"fetched": no_files is None}
+            if no_files is not None:
+                values["error"] = not_fetched(view, no_files)
+            self.output.json(values)
+        else:
+            show_build(self.output, view, no_files)
+        self.fetching = False  # only now, for a Ctrl+C before the result is out
+        return 0 if no_files is None else NOT_FETCHED
 
 
 def exit_code(view: BuildView) -> int:
@@ -150,19 +178,32 @@ def run(session: Session) -> int:
     from localmason.client.api import Refused
 
     args, api = session.args, session.api
+    paths = [_from_root(path) for path in args.get]
+    _check_get(args, paths)
+    place = sender = None
     if args.github is not None:
         if args.tracked_only or args.exclude or args.allow_secret:
             raise Refused("--tracked-only, --exclude and --allow-secret are only for --files")
         repo, _, ref = args.github.partition("@")
         if not ref or repo.count("/") != 1 or repo.startswith("/") or repo.endswith("/"):
             raise Refused("--github needs owner/name@ref, where ref is a commit, branch or tag")
-        request = _request(session, {"kind": "github", "repo": repo, "ref": ref})
+        request = _request(session, {"kind": "github", "repo": repo, "ref": ref}, paths)
+        if paths and not args.detach:
+            place = _place(session, None)
+            place.check(paths)
         api.check()
         session.output.notice(f"asking the server to build {repo}@{ref}")
         _submit(session, request, None)
     else:
         # Before anything is sent, although the tree is not known yet.
-        _request(session, {"kind": "files", "tree": "0" * 40, "head": None, "dirty": True})
+        _request(session, {"kind": "files", "tree": "0" * 40, "head": None, "dirty": True}, paths)
+        if paths:
+            from localmason.client.files import find_repo
+
+            sender = find_repo(Path(args.files))
+            if not args.detach:
+                place = _place(session, sender)
+                place.check(paths)
         api.check()
         with _upload_folder() as folder:
             snapshot = _snapshot(session, folder / "source.zip")
@@ -172,12 +213,79 @@ def run(session: Session) -> int:
                 "head": snapshot.head,
                 "dirty": snapshot.dirty,
             }
-            _submit(session, _request(session, source), snapshot.zip_path)
+            _submit(session, _request(session, source, paths), snapshot.zip_path)
     session.output.notice(f"the server has accepted build {session.build.id}")
+    if sender:
+        _note(session, sender, snapshot.tree, paths)
     if args.detach:
         session.end(session.build)
         return 0
-    return _follow(session)
+    return _follow(session, place, paths)
+
+
+def _from_root(path: str) -> str:
+    """A path as the server wants it, also if it was typed as the shell completes it."""
+    path = path.replace("\\", "/") if os.name == "nt" else path
+    return path.removeprefix("./").removesuffix("/")
+
+
+def _check_get(args: argparse.Namespace, paths: list[str]) -> None:
+    from localmason.client.api import Refused
+    from localmason.protocol import check_artifact_path
+
+    if not paths and (args.to is not None or args.replace):
+        raise Refused("--to and --replace are only for --get")
+    _check_place(args)
+    if args.detach and (args.to is not None or args.replace):
+        raise Refused(
+            "with --detach no files are fetched: give --to and --replace to the get command later"
+        )
+    if paths and args.github is not None and args.to is None and not args.detach:
+        raise Refused("--get needs --to with --github, as there is no folder that was sent")
+    for path in paths:
+        try:
+            check_artifact_path(path)
+        except ValueError as error:
+            raise Refused(str(error)) from None
+
+
+def _check_place(args: argparse.Namespace) -> None:
+    """Before anything else, as later it would count as trouble with the files of a passed build."""
+    from localmason.client.api import Refused
+
+    if args.to is not None and args.replace:
+        raise Refused("--replace is not for --to, which needs a new or empty folder")
+    if args.to == "":
+        raise Refused("--to needs the name of a folder")
+
+
+def _place(session: Session, repo: Repo | None) -> Place | NewFolder:
+    """Where the files are to go. Without a repository, --to has to be given."""
+    from localmason.client.files import NewFolder, Place
+
+    args = session.args
+    if args.to is None:
+        return Place(repo, replace=args.replace, notice=session.output.notice)
+    return NewFolder(Path(args.to))
+
+
+def _note(session: Session, repo: Repo, tree: str, paths: list[str]) -> None:
+    """Note where the build was sent from, for a later get. The build goes on without it."""
+    from localmason.client.files import FilesError, note_build
+
+    try:
+        note_build(
+            repo,
+            session.api.url,
+            session.build.id,
+            project=session.args.project,
+            tree=tree,
+            paths=paths,
+        )
+    except FilesError as error:
+        session.output.notice(
+            f"could not note that the build was sent from here, so a later get needs --to: {error}"
+        )
 
 
 @contextmanager
@@ -217,13 +325,18 @@ def _remove_old_uploads() -> None:
                     shutil.rmtree(entry.path, ignore_errors=True)
 
 
-def _request(session: Session, source: dict) -> BuildRequest:
+def _request(session: Session, source: dict, artifacts: list[str]) -> BuildRequest:
     from uuid import uuid4
 
     from pydantic import ValidationError
 
     from localmason.client.api import Refused
-    from localmason.protocol import COMMAND_ARGUMENTS, COMMAND_BYTES, BuildRequest
+    from localmason.protocol import (
+        ARTIFACT_PATHS,
+        COMMAND_ARGUMENTS,
+        COMMAND_BYTES,
+        BuildRequest,
+    )
 
     if not session.command[0]:
         raise Refused("the command is empty")
@@ -233,9 +346,14 @@ def _request(session: Session, source: dict) -> BuildRequest:
             project=session.args.project,
             command=session.command,
             source=source,
+            artifacts=artifacts or None,
         )
     except ValidationError as error:
         first = error.errors()[0]
+        if first["loc"][0] == "artifacts":
+            if first["type"] == "too_long":
+                raise Refused(f"--get may be given {ARTIFACT_PATHS} times") from None
+            raise Refused(first["msg"].removeprefix("Value error, ")) from None
         if first["loc"][0] == "command" and first["type"] in ("too_long", "value_error"):
             raise Refused(
                 f"the command is too long: it may have {COMMAND_ARGUMENTS} arguments and "
@@ -291,12 +409,19 @@ def _submit(session: Session, request: BuildRequest, source: Path | None) -> Non
             if error.uncertain
             else "The build was not queued"
         )
-        error.args = (f"{error}. {hint}",)
+        said = str(error)
+        # A server from before --get, which refuses whatever it does not know.
+        if request.artifacts and "a field that this server does not know" in said:
+            said = f"this server is too old for --get and has to be updated. It said: {said}"
+        error.args = (f"{said}. {hint}",)
         raise
     session.asked = None
 
 
-def _follow(session: Session) -> int:
+def _follow(
+    session: Session, place: Place | NewFolder | None = None, asked: Sequence[str] = ()
+) -> int:
+    """To the result, and with a place to the files of a build that passed, which were asked for."""
     from localmason.client.api import ClientError
     from localmason.protocol import FINAL, BuildView
 
@@ -316,7 +441,91 @@ def _follow(session: Session) -> int:
         view = api.get(build_id)
     except ClientError as error:  # the result is known all the same
         session.output.notice(f"could not get the last lines of the log: {error}")
+    if place:
+        return _end_with_files(session, view, lambda: (place, asked))
     return session.end(view)
+
+
+def _end_with_files(
+    session: Session,
+    view: BuildView,
+    find_place: Callable[[], tuple[Place | NewFolder, Sequence[str]]],
+) -> int:
+    """Fetch the files of a build if it passed, and print the result. Whatever goes wrong with
+    them, the build has passed. find_place also says which paths the person asked for."""
+    from localmason.client.api import ClientError
+    from localmason.client.files import FilesError
+    from localmason.protocol import State
+
+    session.build = view
+    if view.state is not State.PASSED:
+        return session.end(view)
+    session.fetching = True
+    try:
+        _fetch(session, view, find_place)
+    except (ClientError, FilesError, OSError) as error:
+        return session.end_with_files(view, str(error))
+    except Exception as error:
+        import traceback
+
+        session.output.trace(traceback.format_exc())
+        what = f"unexpected error in the client: {type(error).__name__}: {error}"
+        return session.end_with_files(view, what)
+    return session.end_with_files(view, None)
+
+
+def _fetch(
+    session: Session,
+    view: BuildView,
+    find_place: Callable[[], tuple[Place | NewFolder, Sequence[str]]],
+) -> None:
+    from localmason.client.files import FilesError
+
+    kept, named = view.artifacts, view.artifacts_requested
+    if "artifacts_requested" not in view.model_fields_set:
+        raise FilesError("this server is too old to keep files, and has to be updated")
+    if not named:
+        raise FilesError("none were asked for when it was sent, with --get")
+    if kept is None:
+        raise FilesError(view.artifacts_reason or "the server has none, and gave no reason")
+    place, paths = find_place()
+    if set(named) != set(paths):  # the server does not decide what is replaced here
+        raise FilesError("the server names other paths than those that were asked for")
+    place.check(paths)  # again, as there was time since, and before much is downloaded
+    session.output.notice(
+        f"getting the files of build {view.id}: {kept.files}, {kept.size / 1e6:.1f} MB zipped"
+    )
+    session.display.activity = f"getting the files of build {view.id}"
+    with _upload_folder() as folder:
+        session.api.download(view.id, kept, folder / "files.zip")
+        count = place.put(folder / "files.zip", paths)
+    session.output.notice(f"{count} files are in place: {', '.join(paths)}")
+    if kept.skipped:
+        session.output.notice(
+            f"{kept.skipped} links or special files of the build are not among them"
+        )
+
+
+def get(session: Session) -> int:
+    args, api = session.args, session.api
+    _check_place(args)
+    view = api.get(args.id)
+
+    def find_place() -> tuple[Place | NewFolder, Sequence[str]]:
+        from localmason.client.files import FilesError, find_repo, sent_paths
+
+        if args.to is not None:  # where nothing is replaced, so the server may say what there is
+            return _place(session, None), view.artifacts_requested
+        repo = find_repo(Path.cwd())
+        paths = sent_paths(repo, api.url, view.id, project=view.project, tree=view.tree)
+        if paths is None:
+            raise FilesError(
+                f"the build was not sent from the working folder {repo.top}. To get the files "
+                "into another folder, use --to"
+            )
+        return _place(session, repo), paths
+
+    return _end_with_files(session, view, find_place)
 
 
 def status(session: Session) -> int:
@@ -413,6 +622,11 @@ def _limit(text: str) -> int:
     return int(text[:9])
 
 
+def _add_place(sub: argparse.ArgumentParser) -> None:
+    sub.add_argument("--to", metavar="FOLDER", help=TO_HELP)
+    sub.add_argument("--replace", action="store_true", help=REPLACE_HELP)
+
+
 def _parse(program: str, options: list[str], command: list[str] | None) -> argparse.Namespace:
     """Raises _WrongUsage, and SystemExit after --help or --version."""
     try:
@@ -481,6 +695,16 @@ def _parse(program: str, options: list[str], command: list[str] | None) -> argpa
     sub.add_argument(
         "--detach", action="store_true", help="return once the build is queued, without its result"
     )
+    sub.add_argument(
+        "--get",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="if the build passes, fetch this file or folder that it made, and put it at the same "
+        "place here. The path is from the root of the repository, and may be given several times. "
+        "With --detach, the server only keeps the files for the get command",
+    )
+    _add_place(sub)
 
     for call, name, help, codes, as_json in (
         (status, "status", "show the state of a build, or its result", RESULT_CODES, True),
@@ -496,6 +720,15 @@ def _parse(program: str, options: list[str], command: list[str] | None) -> argpa
     ):
         sub = add(call, name, help, codes, as_json=as_json)
         sub.add_argument("id", type=_build_id, metavar="ID", help="the number of the build")
+
+    sub = add(
+        get,
+        "get",
+        "fetch the files of a build that was sent from this working folder with --get",
+        RESULT_CODES,
+    )
+    sub.add_argument("id", type=_build_id, metavar="ID", help="the number of the build")
+    _add_place(sub)
 
     sub = add(list_builds, "list", "list the latest builds, newest first", REQUEST_CODES)
     sub.add_argument("--project", metavar="NAME", help="only of this project")
@@ -576,14 +809,19 @@ class _Call:
 
     def fail(self, message: str) -> None:
         """Explain why there is no result. What is known of a build is said as well."""
-        from localmason.client.output import finished
+        from localmason.client.output import finished, not_fetched
         from localmason.protocol import FINAL
 
         output, build = self.output, self.session and self.session.build
+        fetching = self.session is not None and self.session.fetching
         output.notice(message)
         if output.as_json:
             known = build.model_dump(mode="json") if build else {}
+            if fetching:
+                known["fetched"] = False
             output.json(known | {"error": message})
+        elif fetching:
+            output.line(not_fetched(build, "the client was stopped"))
         elif build and self.args.call in (run, watch):
             output.line(
                 finished(build)
@@ -600,6 +838,11 @@ class _Call:
             return (
                 f"stopped before the server confirmed {session.asked}, so it is not known "
                 f"whether it took it: see {program} list"
+            )
+        if session and session.fetching:
+            return (
+                f"stopped while the files of build {session.build.id} were fetched, which are "
+                f"perhaps not in place. To get them: {program} get {session.build.id}"
             )
         if session and session.build and self.args.call in (run, watch):
             build = session.build
@@ -633,6 +876,7 @@ def _start(stop: _Stop, program: str, options: list[str], command: list[str] | N
 
 def _run(call: _Call, command: list[str]) -> int:
     from localmason.client.api import Refused, Unavailable
+    from localmason.client.files import FilesError
     from localmason.client.output import Display
     from localmason.source import SourceError
 
@@ -651,7 +895,7 @@ def _run(call: _Call, command: list[str]) -> int:
             )
         call.fail(str(error))
         return SERVER_TROUBLE
-    except (Refused, SourceError) as error:
+    except (Refused, FilesError, SourceError) as error:
         call.fail(str(error))
         return BAD_REQUEST
     except Exception as error:

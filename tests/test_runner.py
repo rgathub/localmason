@@ -5,6 +5,7 @@ closed port. What only a real daemon can show is in tests/docker/.
 """
 
 import gc
+import ipaddress
 import json
 import logging
 import re
@@ -24,8 +25,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import docker
 import pytest
 
-from localmason.server import runner
-from localmason.server.config import GIB, MIB, Config, Project
+from localmason.server import netrules, runner, storage
+from localmason.server.config import GIB, MIB, PACKAGES_HOST, Config, Project
 from localmason.server.runner import (
     BuildNetwork,
     DockerRunner,
@@ -33,9 +34,11 @@ from localmason.server.runner import (
     StepResult,
     container_options,
 )
+from localmason.server.signin import refused_from
 
 HOST = "/srv/localmason"
 IMAGE = "sha256:" + "a" * 64
+SERVER_IMAGE = "sha256:" + "b" * 64
 IMAGE_PATH = "/opt/tool/bin:/usr/local/bin:/usr/bin:/bin"
 NEVER = "0001-01-01T00:00:00Z"  # Docker's date for a container that has not finished
 SWAP_WARNING = "Your kernel does not support swap limit capabilities. Limited without swap."
@@ -193,6 +196,11 @@ class Daemon:
         self.drop_create_reply = False
         self.name_taken = lambda: None
         self.networks = {}  # by name, as Docker describes them
+        self.images = []  # as Docker lists them
+        self.built_on = {}  # what Docker says instead of deleting an image, by its ID
+        self.health = "healthy"  # of the package cache, once it runs
+        self.rules_exit = 0  # the exit code of a container that sets rules
+        self.wait_breaks = None  # "lost" or "silent": what comes after the head of the reply
         self._next = 0
 
     def add(self, name, labels, status="exited", exit_code=0, oom=False, finished=NEVER):
@@ -202,19 +210,94 @@ class Daemon:
             "Status": status,
             "ExitCode": exit_code,
             "OOMKilled": oom,
+            "StartedAt": f"start {self._next}",
             "FinishedAt": finished,
         }
         self.containers[container_id] = {
             "Id": container_id,
             "Name": "/" + name,
+            "Image": IMAGE,
             "Config": {"Labels": labels, "Tty": False},
             "State": state,
+            "NetworkSettings": {"Networks": {}},
         }
         return container_id
 
     def ours(self, instance, build_id, step, **state):
         o = options(instance=instance, build_id=build_id, step=step)
         return self.add(o["name"], o["labels"], **state)
+
+    def add_image(self, *names, kind=None, created=1, digests=()):
+        """An image with these names, and with the label of LocalMason's if it has a kind."""
+        image_id = f"sha256:{len(self.images) + 0xC00:064x}"
+        self.images.append(
+            {
+                "Id": image_id,
+                "RepoTags": list(names),
+                "RepoDigests": list(digests),
+                "Created": created,
+                "Size": 1000,
+                "Labels": {"localmason.image": kind} if kind else None,
+            }
+        )
+        return image_id
+
+    def image_of(self, reference):
+        for image in self.images:
+            if reference in (image["Id"], *image["RepoTags"]):
+                return image
+        return None
+
+    def delete_image(self, reference):
+        """What Docker does without force. Returns why it refuses, if so."""
+        image = self.image_of(reference)
+        names = image["RepoTags"]
+        if reference in names and len(names) > 1:
+            names.remove(reference)
+            return None
+        if len(names) > 1:
+            return "conflict: unable to delete: image is referenced in multiple repositories"
+        if image["Id"] in self.built_on:
+            return self.built_on[image["Id"]]
+        self.images.remove(image)
+        return None
+
+    def find(self, name):
+        """A container by its name, its ID or the beginning of that, as Docker takes them."""
+        for c in self.containers.values():
+            if c["Name"] == "/" + name or c["Id"].startswith(name):
+                return c
+        return None
+
+    def network(self, name):
+        """A network by its name or its ID."""
+        by_id = {each.get("Id"): each for each in self.networks.values()}
+        return self.networks.get(name) or by_id.get(name)
+
+    def add_network(self, name, subnets=("198.51.100.0/24",), labels=None, internal=True):
+        self.networks[name] = {
+            "Name": name,
+            "Id": f"id-of-{name}",
+            "Labels": labels or {},
+            "Internal": internal,
+            "IPAM": {
+                "Config": [
+                    {"Subnet": subnet, "Gateway": str(ipaddress.ip_network(subnet)[1])}
+                    for subnet in subnets
+                ]
+            },
+            "Options": {},
+        }
+        return self.networks[name]
+
+    def role(self, role):
+        """The containers with a role in a build's network."""
+        return self.matching({"label": [f"localmason.role={role}"]})
+
+    def created(self, part=""):
+        """What was asked for each new container whose name has this in it, in order."""
+        made = self.calls("POST", "/containers/create")
+        return [(query["name"], body) for _, _, query, body in made if part in query["name"]]
 
     def calls(self, method, ending):
         return [r for r in self.requests if r[0] == method and r[1].endswith(ending)]
@@ -265,21 +348,31 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "2")
             self.end_headers()
             return self.wfile.write(b"OK")
+        if path == "/images/json":
+            return self.reply(200, daemon.images)
+        if path.startswith("/images/") and (self.command == "DELETE" or daemon.images):
+            reference = path.removeprefix("/images/").removesuffix("/json")
+            if daemon.image_of(reference) is None:
+                return self.reply(404, {"message": f"No such image: {reference}"})
+            if self.command == "GET":
+                return self.reply(200, daemon.image_of(reference))
+            if refusal := daemon.delete_image(reference):
+                return self.reply(409, {"message": refusal})
+            return self.reply(200, [])
         if path.startswith("/images/"):
             if daemon.image is None:
                 return self.reply(404, {"message": f"No such image: {IMAGE}"})
             return self.reply(200, daemon.image)
         if path.startswith("/networks/"):
-            name = path.removeprefix("/networks/")
-            if name not in daemon.networks:
-                return self.reply(404, {"message": f"network {name} not found"})
-            return self.reply(200, daemon.networks[name])
+            return self.answer_network(daemon, path.removeprefix("/networks/"), body)
         if path == "/containers/create":
             names = {c["Name"] for c in daemon.containers.values()}
             if "/" + query["name"] in names:
                 daemon.name_taken()
                 return self.reply(409, {"message": "Conflict. The name is already in use"})
             container_id = daemon.add(query["name"], body["Labels"], status="created")
+            if body["Labels"].get("localmason.role") == "rules":
+                daemon.containers[container_id]["State"]["ExitCode"] = daemon.rules_exit
             if daemon.drop_create_reply:
                 self.close_connection = True
                 return None
@@ -289,13 +382,21 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(
                 200,
                 [
-                    {"Id": c["Id"], "Labels": c["Config"]["Labels"], "State": c["State"]["Status"]}
+                    {
+                        "Id": c["Id"],
+                        "Labels": c["Config"]["Labels"],
+                        "State": c["State"]["Status"],
+                        "ImageID": c["Image"],
+                        "Image": c["Image"],
+                        "Command": c.get("Command", "sleep infinity"),
+                        "Mounts": c.get("Mounts", []),
+                    }
                     for c in found
                 ],
             )
 
         container_id, _, action = path.removeprefix("/containers/").partition("/")
-        container = daemon.containers.get(container_id)
+        container = daemon.find(container_id)
         if container is None:
             return self.reply(404, {"message": f"No such container: {container_id}"})
         if self.command == "DELETE":
@@ -309,6 +410,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, container)
         if action == "start":
             container["State"]["Status"] = "running"
+            if container["Config"]["Labels"].get("localmason.role") == "packages":
+                container["State"]["Health"] = {"Status": daemon.health}
             return self.reply(204)
         if action == "stop" and container_id in daemon.stop_errors:
             status, message = daemon.stop_errors[container_id]
@@ -316,6 +419,14 @@ class Handler(BaseHTTPRequestHandler):
         if action == "stop":
             container["State"].update(Status="exited", ExitCode=143)
             return self.reply(204)
+        if action == "wait" and daemon.wait_breaks:
+            self.send_response(200)
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            self.wfile.flush()
+            time.sleep(2 if daemon.wait_breaks == "silent" else 0)
+            self.close_connection = True
+            return None
         if action == "wait":
             if container["State"]["Status"] == "running":
                 container["State"]["Status"] = "exited"
@@ -328,6 +439,26 @@ class Handler(BaseHTTPRequestHandler):
         if action == "logs":
             return self.send_logs(daemon, container)
         return self.reply(404, {"message": "unknown"})
+
+    def answer_network(self, daemon, path, body):
+        if path == "create":
+            name = body["Name"]
+            if name in daemon.networks:
+                return self.reply(409, {"message": f"network with name {name} already exists"})
+            made = daemon.add_network(name, labels=body["Labels"], internal=body["Internal"])
+            return self.reply(201, {"Id": made["Id"]})
+        name, _, action = path.partition("/")
+        network = daemon.network(name)
+        if network is None:
+            return self.reply(404, {"message": f"network {name} not found"})
+        if action == "connect":
+            joined = daemon.find(body["Container"])["NetworkSettings"]["Networks"]
+            joined[network["Name"]] = body["EndpointConfig"]
+            return self.reply(200)
+        if self.command == "DELETE":
+            del daemon.networks[network["Name"]]
+            return self.reply(204)
+        return self.reply(200, network)
 
     def send_logs(self, daemon, container):
         self.send_response(200)
@@ -366,8 +497,14 @@ def daemon(monkeypatch):
     thread.join()
 
 
-def docker_runner(instance=""):
-    return DockerRunner(config(instance))
+def docker_runner(instance="", **settings):
+    """Without the block of the home network, which has tests of its own."""
+    return DockerRunner(replace(config(instance), **{"block_home_network": False, **settings}))
+
+
+def blocking_runner(instance="", **settings):
+    settings = {"server_image": SERVER_IMAGE, "block_home_network": True, **settings}
+    return docker_runner(instance, **settings)
 
 
 # Starting
@@ -496,6 +633,682 @@ def test_an_old_container_that_stays_is_named_as_such(daemon, removing, monkeypa
     with pytest.raises(RunnerError, match="localmason-build-7-1-dev.* still being removed"):
         docker_runner("dev").start(7, 1, PROJECT, ["python"])
     assert list(daemon.containers) == [removing]
+
+
+# The home network
+
+
+def test_steps_join_the_helpers_network(daemon):
+    made = blocking_runner("dev")
+    made.start(7, 1, PROJECT, ["python", "-V"])
+    made.start(7, 2, PROJECT, ["python", "-V"])
+    [helper] = daemon.role("network")
+    assert helper["Name"] == "/localmason-build-7-net-dev"
+    assert helper["State"]["Status"] == "running"
+    [(_, first), (_, second)] = [daemon.created(f"-7-{step}-dev")[0] for step in (1, 2)]
+    for step in (first, second):
+        assert step["HostConfig"]["NetworkMode"] == f"container:{helper['Id']}"
+        # Docker refuses these together with the network of another container.
+        assert not step.get("Hostname") and not step.get("ExposedPorts")
+        assert not step["HostConfig"].get("PortBindings") and not step["HostConfig"].get("Links")
+    assert [name for name, _ in daemon.created()] == [
+        "localmason-build-7-net-dev",
+        "localmason-build-7-rules-dev",
+        "localmason-build-7-1-dev",
+        "localmason-build-7-2-dev",
+    ]
+
+
+def test_each_build_has_a_helper_of_its_own(daemon):
+    made = blocking_runner()
+    made.start(7, 1, PROJECT, ["python"])
+    made.start(8, 1, PROJECT, ["python"])
+    helpers = [h["Id"] for h in daemon.role("network")]
+    modes = [daemon.created(f"-{b}-1")[0][1]["HostConfig"]["NetworkMode"] for b in (7, 8)]
+    assert len(set(helpers)) == 2 and modes == [f"container:{h}" for h in helpers]
+
+
+def test_the_helper_has_no_rights(daemon):
+    blocking_runner("dev").start(7, 1, PROJECT, ["python"])
+    [(name, body)] = daemon.created("-net")
+    assert name == "localmason-build-7-net-dev"
+    assert body["Labels"] == {
+        "localmason.instance": "dev",
+        "localmason.build": "7",
+        "localmason.role": "network",
+    }
+    assert body["Image"] == SERVER_IMAGE and body["User"] == "64000:64000"
+    assert body["Entrypoint"] == ["sleep"] and body["Cmd"] == ["infinity"]
+    assert body["Healthcheck"]["Test"] == ["NONE"]
+    host = body["HostConfig"]
+    assert host["CapDrop"] == ["ALL"] and not host.get("CapAdd") and not host.get("Privileged")
+    assert host["SecurityOpt"] == ["no-new-privileges"] and host["ReadonlyRootfs"] and host["Init"]
+    assert host["NanoCpus"] == 50_000_000 and host["CpuShares"] == 256
+    assert host["Memory"] == host["MemorySwap"] == 32 * MIB and host["PidsLimit"] == 16
+    assert host["NetworkMode"] == "builds"
+    assert not host.get("RestartPolicy") and not host.get("Mounts") and not host.get("Binds")
+
+
+def test_only_the_rules_container_may_change_the_network(daemon):
+    blocking_runner("dev", allow=(("192.0.2.5", 5432),)).start(7, 1, PROJECT, ["python"])
+    with_rights = {n: b["HostConfig"].get("CapAdd") for n, b in daemon.created()}
+    assert with_rights == {
+        "localmason-build-7-net-dev": None,
+        "localmason-build-7-rules-dev": ["NET_ADMIN"],
+        "localmason-build-7-1-dev": None,
+    }
+    [(_, body)] = daemon.created("-rules")
+    assert body["Labels"] == {
+        "localmason.instance": "dev",
+        "localmason.build": "7",
+        "localmason.role": "rules",
+    }
+    assert body["Image"] == SERVER_IMAGE and body["User"] == "0:0"
+    [*command, plan] = body["Entrypoint"] + body["Cmd"]
+    assert command == ["python", "-m", "localmason.server.netrules"]
+    assert netrules.Plan.from_json(plan) == netrules.Plan(True, (), (), (), (("192.0.2.5", 5432),))
+    host = body["HostConfig"]
+    [helper] = daemon.role("network")
+    assert host["NetworkMode"] == f"container:{helper['Id']}"
+    assert host["CapDrop"] == ["ALL"] and not host.get("Privileged")
+    assert host["SecurityOpt"] == ["no-new-privileges"] and host["ReadonlyRootfs"]
+    assert host["Tmpfs"] == {"/tmp": "size=1m", "/run": "size=1m"}
+    assert host["Memory"] == host["MemorySwap"] == 128 * MIB and host["NanoCpus"] == 500_000_000
+    assert not host.get("Mounts") and not host.get("Binds")
+    assert daemon.role("rules") == []  # it is removed once it is done
+
+
+def test_rules_are_set_once_for_each_helper(daemon):
+    made = blocking_runner()
+    for step in 1, 2, 3:
+        made.start(7, step, PROJECT, ["python"])
+        made.remove_before(7, step)
+    assert len(daemon.created("-net")) == len(daemon.created("-rules")) == 1
+
+
+def test_rules_are_set_again_after_a_restart_of_the_server(daemon):
+    """The former server may have ended before it set them."""
+    blocking_runner().start(7, 1, PROJECT, ["python"])
+    [helper] = daemon.role("network")
+    blocking_runner().start(7, 2, PROJECT, ["python"])
+    assert daemon.role("network") == [helper]
+    assert len(daemon.created("-net")) == 1 and len(daemon.created("-rules")) == 2
+
+
+def test_what_sets_the_rules_is_replaced_after_a_restart_of_the_server(daemon):
+    blocking_runner().start(7, 1, PROJECT, ["python"])
+    [(name, body)] = daemon.created("-rules")
+    old = daemon.add(name, body["Labels"], status="running")
+    blocking_runner().start(7, 2, PROJECT, ["python"])
+    assert old not in daemon.containers and len(daemon.created("-rules")) == 2
+
+
+def test_rules_are_set_again_if_somebody_restarted_the_helper(daemon):
+    """It has the same ID and a new network."""
+    made = blocking_runner()
+    made.start(7, 1, PROJECT, ["python"])
+    [helper] = daemon.role("network")
+    helper["State"]["StartedAt"] = "later"
+    made.start(7, 2, PROJECT, ["python"])
+    assert len(daemon.created("-rules")) == 2
+
+
+@pytest.mark.parametrize("step", [1, 2])
+def test_a_step_does_not_go_on_if_its_helper_was_restarted_meanwhile(daemon, step):
+    """It may be in the new network, which has no rules."""
+    made = blocking_runner()
+    if step == 2:
+        made.start(7, 1, PROJECT, ["python"])
+
+    def restart(container):
+        steps = daemon.matching({"label": [f"localmason.step={step}"]})
+        runs = any(each["State"]["Status"] == "running" for each in steps)
+        if runs and container in daemon.role("network"):
+            container["State"]["StartedAt"] = "later"
+
+    daemon.before_inspect = restart
+    with pytest.raises(RunnerError, match="network of build 7 was restarted"):
+        made.start(7, step, PROJECT, ["python"])
+    assert len(daemon.created(f"-7-{step}")) == 1 and made.find(7, step) is None
+
+
+class Stop(Exception):
+    pass
+
+
+@pytest.mark.parametrize("make", [docker_runner, blocking_runner])
+def test_a_build_that_is_to_stop_gets_no_step(daemon, make):
+    """Setting the rules takes seconds, in which it may have been cancelled."""
+    made, roles = make(), []
+
+    def check():
+        roles.extend(name for name, _ in daemon.created())
+        raise Stop
+
+    with pytest.raises(Stop):
+        made.start(7, 1, PROJECT, ["python"], check=check)
+    helpers = ["localmason-build-7-net", "localmason-build-7-rules"]
+    assert roles == (helpers if make is blocking_runner else [])
+    assert made.find(7, 1) is None and daemon.created("-7-1") == []
+    made.remove(7)
+    assert daemon.containers == {}
+
+
+@pytest.mark.parametrize("status", ["exited", "created", "paused", "restarting", "dead"])
+def test_a_stopped_helper_is_replaced(daemon, status):
+    made = blocking_runner()
+    made.start(7, 1, PROJECT, ["python"])
+    [old] = daemon.role("network")
+    old["State"]["Status"] = status
+    made.start(7, 2, PROJECT, ["python"])
+    [new] = daemon.role("network")
+    assert new["Id"] != old["Id"] and len(daemon.created("-rules")) == 2
+    [(_, step)] = daemon.created("-7-2")
+    assert step["HostConfig"]["NetworkMode"] == f"container:{new['Id']}"
+
+
+def test_no_step_starts_if_the_rules_fail(daemon):
+    daemon.rules_exit = 1
+    daemon.logs = [[b"a warning\n", b"cannot set the network rules: no iptables\n"]]
+    with pytest.raises(RunnerError, match=r"build 7.*: cannot set the network rules: no iptables$"):
+        blocking_runner().start(7, 1, PROJECT, ["python"])
+    assert daemon.containers == {} and daemon.created("-7-1") == []
+
+
+def test_rules_that_fail_without_a_word(daemon):
+    daemon.rules_exit = 137
+    with pytest.raises(RunnerError, match="exit code 137"):
+        blocking_runner().start(7, 1, PROJECT, ["python"])
+    assert daemon.containers == {}
+
+
+def test_no_step_starts_if_the_rules_take_too_long(daemon, monkeypatch):
+    monkeypatch.setattr(runner, "RULES_TIMEOUT", 0.3)
+    daemon.delay["wait"] = 2
+    with pytest.raises(RunnerError, match="network rules of build 7 were not set within 0.3 s"):
+        blocking_runner().start(7, 1, PROJECT, ["python"])
+    assert daemon.containers == {} and daemon.created("-7-1") == []
+
+
+@pytest.mark.parametrize(
+    ("breaks", "message"),
+    [
+        ("silent", "network rules of build 7 were not set within 0.3 s"),  # Docker's own way
+        ("lost", "connection to Docker was lost while the network rules of build 7 were being set"),
+    ],
+)
+def test_no_step_starts_if_docker_does_not_say_how_the_rules_went(
+    daemon, monkeypatch, breaks, message
+):
+    monkeypatch.setattr(runner, "RULES_TIMEOUT", 0.3)
+    daemon.wait_breaks = breaks
+    with pytest.raises(RunnerError, match=message):
+        blocking_runner().start(7, 1, PROJECT, ["python"])
+    assert daemon.containers == {} and daemon.created("-7-1") == []
+
+
+def test_a_rules_container_that_cannot_be_removed_holds_up_nothing(daemon, caplog):
+    """Its rules are set, and it goes with the build."""
+    made = blocking_runner()
+    rules = f"{2:064x}"  # the second container that is made
+    daemon.errors[rules] = (500, "the disk is slow")
+    made.start(7, 1, PROJECT, ["python"])
+    assert made.find(7, 1) == "running"
+    assert [c["Id"] for c in daemon.role("rules")] == [rules]
+    assert any("build 7" in m and "the disk is slow" in m for m in caplog.messages)
+    daemon.errors.clear()
+    made.remove(7)
+    assert daemon.containers == {}
+
+
+def test_no_step_starts_if_the_helper_does_not(daemon):
+    daemon.errors["start"] = (500, "no such network")
+    with pytest.raises(RunnerError, match="no such network"):
+        blocking_runner().start(7, 1, PROJECT, ["python"])
+    assert daemon.containers == {} and len(daemon.created()) == 1
+
+
+def test_a_helper_is_removed_if_the_reply_about_it_is_lost(daemon):
+    daemon.drop_create_reply = True
+    with pytest.raises(RunnerError, match="start step 1 of build 7"):
+        blocking_runner().start(7, 1, PROJECT, ["python"])
+    assert daemon.containers == {}
+
+
+def test_a_helpers_name_taken_by_another_container_is_left_alone(daemon):
+    other = daemon.add("localmason-build-7-net", {})
+    with pytest.raises(RunnerError, match="localmason-build-7-net.* left alone"):
+        blocking_runner().start(7, 1, PROJECT, ["python"])
+    assert list(daemon.containers) == [other]
+
+
+def test_stop_leaves_the_helper(daemon):
+    made = blocking_runner()
+    made.start(7, 1, PROJECT, ["python"])
+    made.stop(7)
+    [helper] = daemon.role("network")
+    assert helper["State"]["Status"] == "running"
+    assert len(daemon.calls("POST", "/stop")) == 1 and made.find(7, 1) == "exited"
+
+
+def test_remove_takes_the_helper_last(daemon):
+    made = blocking_runner()
+    made.start(7, 1, PROJECT, ["python"])
+    made.start(7, 2, PROJECT, ["python"])
+    made.start(8, 1, PROJECT, ["python"])
+    [helper, _] = [h["Id"] for h in daemon.role("network")]
+    steps = {i for i, c in daemon.containers.items() if "-build-7-" in c["Name"]} - {helper}
+    rules = daemon.add("old-rules", {**daemon.created("-7-rules")[0][1]["Labels"]})
+    before = len(daemon.calls("DELETE", ""))
+    made.remove(7)
+    *first, second_last, last = [
+        r[1].removeprefix("/containers/") for r in daemon.calls("DELETE", "")[before:]
+    ]
+    assert set(first) == steps and (second_last, last) == (rules, helper)
+    assert made.labelled() == {8}
+
+
+def test_a_role_that_is_not_known_holds_up_nothing(daemon):
+    made = blocking_runner()
+    made.start(7, 1, PROJECT, ["python"])
+    [helper] = daemon.role("network")
+    daemon.add("new", {**helper["Config"]["Labels"], "localmason.role": "of a later version"})
+    assert made.labelled() == {7}
+    made.remove(7)
+    assert daemon.containers == {}
+    assert daemon.calls("DELETE", "")[-1][1].endswith(helper["Id"])
+
+
+def test_a_helper_alone_is_labelled(daemon):
+    """Or it would stay for ever if the server ended before the first step."""
+    made = blocking_runner()
+    made.start(7, 1, PROJECT, ["python"])
+    for container in daemon.matching({"label": ["localmason.step"]}):
+        del daemon.containers[container["Id"]]
+    assert made.labelled() == {7} and made.find(7, 1) is None
+    made.remove(7)
+    assert daemon.containers == {} and made.labelled() == set()
+
+
+def test_without_the_block_steps_are_on_the_network_itself(daemon):
+    docker_runner().start(7, 1, PROJECT, ["python"])
+    [(name, body)] = daemon.created()
+    assert name == "localmason-build-7-1" and body["HostConfig"]["NetworkMode"] == "builds"
+
+
+def in_container(daemon, monkeypatch, hostname=None):
+    """As if this ran in a container of the server's image, with the hostname that Docker gives."""
+    own = daemon.add("localmason", {"localmason.image": "server"})
+    daemon.containers[own]["Image"] = SERVER_IMAGE
+    monkeypatch.setattr(runner.socket, "gethostname", lambda: hostname or own[:12])
+
+
+def test_the_server_finds_its_own_image(daemon, monkeypatch):
+    in_container(daemon, monkeypatch)
+    made = blocking_runner(server_image=None)
+    assert made.own_image() == SERVER_IMAGE
+    asked = len(daemon.requests)
+    assert made.own_image() == SERVER_IMAGE and len(daemon.requests) == asked
+
+
+def test_the_configured_image_comes_first(daemon, monkeypatch):
+    in_container(daemon, monkeypatch)
+    assert blocking_runner(server_image=IMAGE).own_image() == IMAGE
+    assert daemon.requests == []
+
+
+# The second is the name of a container, which says nothing about who runs in it. The last is an ID
+# that no container has.
+@pytest.mark.parametrize("hostname", ["my-pc", "localmason", "0", "c" * 12])
+def test_a_server_that_does_not_find_its_image_says_so(daemon, monkeypatch, hostname):
+    in_container(daemon, monkeypatch, hostname)
+    with pytest.raises(
+        RunnerError,
+        match="^cannot tell which image this server runs: set server_image in the configuration$",
+    ):
+        blocking_runner(server_image=None).start(7, 1, PROJECT, ["python"])
+    assert daemon.created() == []
+
+
+@pytest.mark.parametrize("labels", [{}, None, {"localmason.image": "build"}])
+def test_the_image_of_another_container_is_not_taken(daemon, monkeypatch, labels):
+    """A server that shares the network of another container has that one's hostname."""
+    in_container(daemon, monkeypatch)
+    [other] = daemon.containers.values()
+    other["Config"]["Labels"] = labels
+    with pytest.raises(RunnerError, match="set server_image in the configuration"):
+        blocking_runner(server_image=None).own_image()
+
+
+def test_builds_with_helpers_cannot_reach_each_other(daemon):
+    """Whatever the network allows, as the rules let nothing in."""
+    daemon.networks["builds"] = {"IPAM": {"Config": [{"Subnet": "172.30.0.0/16"}]}, "Options": {}}
+    assert blocking_runner().network() == BuildNetwork(("172.30.0.0/16",), False)
+
+
+# The package cache
+
+
+CACHE = "localmason-packages-dev"
+PORTS = (8101, 8102, 8103)
+
+
+def caching_runner(**settings):
+    return blocking_runner("dev", **{"packages_limit": 50 * GIB, **settings})
+
+
+def cached(daemon):
+    """A runner whose package cache runs."""
+    made = caching_runner()
+    assert not made.ensure_packages()  # it has just been started
+    assert made.ensure_packages()
+    return made
+
+
+def test_the_cache_is_started_once(daemon):
+    cached(daemon)
+    [(name, body)] = daemon.created()
+    assert name == CACHE and body["Image"] == SERVER_IMAGE
+    labels = body["Labels"]
+    assert len(labels.pop("localmason.settings")) == 64
+    assert labels == {"localmason.instance": "dev", "localmason.role": "packages"}
+    assert body["Entrypoint"] + body["Cmd"] == ["python", "-m", "localmason.server.packages"]
+    assert body["Env"] == [f"LOCALMASON_PACKAGES_LIMIT={50 * GIB}"]
+    health = body["Healthcheck"]
+    assert health["Test"][:3] == ["CMD", "python", "-c"] and health["Interval"] == 5 * 10**9
+    assert "8101" in health["Test"][3] and "/health" in health["Test"][3]
+    [container] = daemon.containers.values()
+    assert container["State"]["Status"] == "running"
+
+
+def test_the_proxy_gets_neither_socket_nor_data(daemon):
+    cached(daemon)
+    [(_, body)] = daemon.created()
+    host = body["HostConfig"]
+    assert [(m["Type"], m["Source"], m["Target"]) for m in host["Mounts"]] == [
+        ("bind", f"{HOST}/packages", "/packages")
+    ]
+    assert not host.get("Binds") and not host.get("PortBindings")
+    assert body["User"] == "64001:64001"
+    assert host["CapDrop"] == ["ALL"] and not host.get("CapAdd") and not host.get("Privileged")
+    assert host["SecurityOpt"] == ["no-new-privileges"] and host["ReadonlyRootfs"]
+    assert host["Tmpfs"] == {"/tmp": "size=64m"}
+    assert host["NanoCpus"] == 500_000_000
+    assert host["Memory"] == host["MemorySwap"] == 512 * MIB
+    assert host["RestartPolicy"]["Name"] == "unless-stopped"
+
+
+def test_the_cache_is_on_two_networks(daemon):
+    """The one of builds, which leads to the internet, and one that leads nowhere."""
+    cached(daemon)
+    [container] = daemon.role("packages")
+    [(_, body)] = daemon.created()
+    assert body["HostConfig"]["NetworkMode"] == "builds"
+    joined = container["NetworkSettings"]["Networks"]
+    assert joined[CACHE]["Aliases"] == ["localmason-package-cache"]
+    assert body.get("NetworkingConfig") is None  # so on the other network it has no alias
+    network = daemon.networks[CACHE]
+    assert network["Internal"] is True and network["Labels"] == {"localmason.instance": "dev"}
+    order = [path.rsplit("/", 1)[-1] for method, path, *_ in daemon.requests if method == "POST"]
+    assert order == ["create", "create", "connect", "start"]
+
+
+@pytest.mark.parametrize("health", ["starting", "unhealthy"])
+def test_a_cache_that_is_not_healthy_is_left_alone(daemon, health):
+    """It may be busy with what builds want of it."""
+    daemon.health = health
+    made = caching_runner()
+    assert [made.ensure_packages() for _ in range(3)] == [False] * 3
+    assert len(daemon.created()) == 1
+
+
+def test_a_cache_goes_on_over_a_restart_of_the_server(daemon):
+    cached(daemon)
+    assert caching_runner().ensure_packages()
+    assert len(daemon.created()) == 1
+
+
+@pytest.mark.parametrize(
+    "settings", [{"packages_limit": 9 * GIB}, {"server_image": IMAGE}, {"network": "other"}]
+)
+def test_a_proxy_with_old_settings_is_replaced(daemon, settings):
+    cached(daemon)
+    [old] = daemon.role("packages")
+    made = caching_runner(**settings)
+    assert not made.ensure_packages()
+    [new] = daemon.role("packages")
+    assert new["Id"] != old["Id"] and made.ensure_packages()
+
+
+@pytest.mark.parametrize("status", ["created", "exited", "dead", "paused"])
+def test_a_cache_that_does_not_run_is_replaced(daemon, status):
+    made = cached(daemon)
+    [old] = daemon.role("packages")
+    old["State"]["Status"] = status
+    assert not made.ensure_packages()
+    [new] = daemon.role("packages")
+    assert new["Id"] != old["Id"]
+
+
+def test_a_cache_can_be_made_anew(daemon):
+    made = cached(daemon)
+    [old] = daemon.role("packages")
+    assert not made.ensure_packages(anew=True)
+    [new] = daemon.role("packages")
+    assert new["Id"] != old["Id"] and made.ensure_packages()
+
+
+@pytest.mark.parametrize("instance", ["", "dev", "cache"])
+def test_no_container_has_the_name_that_builds_look_up(daemon, instance):
+    """Docker gives the address of a container for its name on every network that it is on. One that
+    builds cannot reach could then come before that of the cache on its own network."""
+    made = blocking_runner(instance, packages_limit=GIB)
+    made.ensure_packages()
+    made.start(7, 1, PROJECT, ["python"], packages=True)
+    names = [name for name, _ in daemon.created()]
+    assert len(names) == 4  # the cache, and the helper, the rules and the step of a build
+    assert PACKAGES_HOST not in names
+    for name in names:
+        assert name.startswith(("localmason-packages", "localmason-build-"))
+    assert not PACKAGES_HOST.startswith(("localmason-packages", "localmason-build-"))
+
+
+def test_a_cache_with_another_alias_is_replaced(daemon, monkeypatch):
+    cached(daemon)
+    monkeypatch.setattr(runner, "PACKAGES_HOST", "another-name")
+    assert not caching_runner().ensure_packages() and len(daemon.created()) == 2
+
+
+def test_a_cache_that_docker_is_restarting_is_left_alone(daemon):
+    made = cached(daemon)
+    [container] = daemon.role("packages")
+    container["State"]["Status"] = "restarting"
+    assert not made.ensure_packages() and len(daemon.created()) == 1
+
+
+def test_a_cache_that_lost_its_network_is_replaced(daemon):
+    made = cached(daemon)
+    [container] = daemon.role("packages")
+    container["NetworkSettings"]["Networks"].clear()
+    assert not made.ensure_packages()
+    assert len(daemon.created()) == 2
+
+
+def test_the_cache_is_not_a_build(daemon):
+    made = cached(daemon)
+    assert made.labelled() == set()
+    made.start(7, 1, PROJECT, ["python"], packages=True)
+    assert made.labelled() == {7}
+    made.stop(7)
+    made.remove(7)
+    assert [c["Name"] for c in daemon.containers.values()] == [f"/{CACHE}"]
+    assert daemon.role("packages")[0]["State"]["Status"] == "running"
+
+
+@pytest.mark.parametrize("labels", [{}, {"localmason.instance": ""}])
+def test_a_network_of_somebody_else_is_not_used(daemon, labels):
+    daemon.add_network(CACHE, labels=labels)
+    daemon.add_network("builds", ("192.0.2.0/24",))
+    made = caching_runner()
+    with pytest.raises(RunnerError, match="network with name .* already exists"):
+        made.ensure_packages()
+    assert made.network().subnets == ("192.0.2.0/24",)
+    made.stop_packages()
+    assert CACHE in daemon.networks and daemon.containers == {}
+
+
+def test_a_network_that_leads_out_is_not_used(daemon):
+    """Or the default route of a build could go through it."""
+    daemon.add_network(CACHE, labels={"localmason.instance": "dev"}, internal=False)
+    with pytest.raises(RunnerError, match="already exists"):
+        caching_runner().ensure_packages()
+
+
+def test_a_cache_that_is_switched_off_goes_with_its_network(daemon):
+    cached(daemon)
+    other = daemon.add("other", {"localmason.instance": "", "localmason.role": "packages"})
+    off = blocking_runner("dev")
+    off.stop_packages()
+    assert list(daemon.containers) == [other] and daemon.networks == {}
+    off.stop_packages()  # nothing is there any more
+
+
+def test_a_build_with_the_cache_is_on_its_network(daemon):
+    cached(daemon).start(7, 1, PROJECT, ["python"], packages=True)
+    [helper] = daemon.role("network")
+    assert list(helper["NetworkSettings"]["Networks"]) == [CACHE]
+    assert not helper["NetworkSettings"]["Networks"][CACHE].get("Aliases")
+    [(_, body)] = daemon.created("-7-net")
+    assert body["HostConfig"]["NetworkMode"] == "builds"  # which leads to the internet
+    [(_, rules)] = daemon.created("-7-rules")
+    plan = netrules.Plan.from_json(rules["Cmd"][-1])
+    assert plan == netrules.Plan(True, ("198.51.100.0/24",), ("198.51.100.1",), PORTS, ())
+    # The rules name the subnet, and a helper that runs is connected.
+    posts = [path for method, path, *_ in daemon.requests if method == "POST"]
+    joined = posts.index(f"/networks/id-of-{CACHE}/connect", posts.index("/containers/create") + 2)
+    assert posts[joined - 1 : joined + 3] == [
+        "/containers/create",
+        f"/networks/id-of-{CACHE}/connect",
+        f"/containers/{helper['Id']}/start",
+        "/containers/create",
+    ]
+
+
+def test_only_ipv4_gets_into_the_rules(daemon):
+    made = cached(daemon)
+    subnets = daemon.networks[CACHE]["IPAM"]["Config"]
+    subnets.append({"Subnet": "2001:db8::/64"})
+    made.start(7, 1, PROJECT, ["python"], packages=True)
+    [(_, rules)] = daemon.created("-7-rules")
+    assert netrules.Plan.from_json(rules["Cmd"][-1]).packages == ("198.51.100.0/24",)
+
+
+@pytest.mark.parametrize("gateway", ["198.51.100.1", "198.51.100.1/24"])
+def test_the_rules_know_the_machine_on_the_network_of_the_cache(daemon, gateway):
+    """Whatever listens on all of its addresses is there as well."""
+    made = cached(daemon)
+    daemon.networks[CACHE]["IPAM"]["Config"][0]["Gateway"] = gateway
+    made.start(7, 1, PROJECT, ["python"], packages=True)
+    [(_, rules)] = daemon.created("-7-rules")
+    assert netrules.Plan.from_json(rules["Cmd"][-1]).hosts == ("198.51.100.1",)
+
+
+@pytest.mark.parametrize("gateway", [None, "", "2001:db8::1", "somewhere"])
+def test_the_cache_is_not_used_if_the_machine_is_not_known_there(daemon, gateway):
+    made = cached(daemon)
+    assert made.ensure_packages()
+    [config] = daemon.networks[CACHE]["IPAM"]["Config"]
+    config["Gateway"] = gateway
+    if gateway is None:
+        del config["Gateway"]
+    with pytest.raises(RunnerError, match="address of this machine"):
+        made.ensure_packages()  # so that builds run without it
+    with pytest.raises(RunnerError, match="address of this machine"):
+        made.start(7, 1, PROJECT, ["python"], packages=True)
+    assert daemon.created("-7-1") == [] and daemon.role("network") == []
+    off = caching_runner(block_home_network=False)  # as builds reach the machine anyway
+    assert off.ensure_packages()
+    off.start(7, 1, PROJECT, ["python"], packages=True)
+
+
+def test_without_the_block_a_build_with_the_cache_has_rules_too(daemon):
+    """They keep the builds on that network apart."""
+    cached(daemon)
+    made = caching_runner(block_home_network=False)
+    made.start(7, 1, PROJECT, ["python"], packages=True)
+    made.start(8, 1, PROJECT, ["python"])
+    assert daemon.created("-8-net") == [] and len(daemon.created("-7-net")) == 1
+    [(_, rules)] = daemon.created("-7-rules")
+    assert netrules.Plan.from_json(rules["Cmd"][-1]).block is False
+    [helper] = daemon.role("network")
+    [(_, step)] = daemon.created("-7-1")
+    assert step["HostConfig"]["NetworkMode"] == f"container:{helper['Id']}"
+
+
+def test_a_build_without_the_cache_is_not_on_its_network(daemon):
+    cached(daemon).start(7, 1, PROJECT, ["python"])
+    [helper] = daemon.role("network")
+    assert helper["NetworkSettings"]["Networks"] == {}
+    [(_, rules)] = daemon.created("-7-rules")
+    assert netrules.Plan.from_json(rules["Cmd"][-1]) == netrules.Plan(True, (), (), (), ())
+    [(_, step)] = daemon.created("-7-1")
+    assert not any(variable.startswith("PIP_INDEX_URL") for variable in step["Env"])
+
+
+def test_no_step_starts_if_the_network_of_the_cache_is_gone(daemon):
+    with pytest.raises(RunnerError, match="the network of the package cache is gone"):
+        caching_runner().start(7, 1, PROJECT, ["python"], packages=True)
+    assert daemon.containers == {}
+
+
+def environment(**env):
+    project = replace(PROJECT, env=env)
+    made = container_options(config(), project, 7, 1, ["python"], packages=True)
+    return made["environment"]
+
+
+def test_pip_asks_the_cache():
+    env = environment()
+    assert env["PIP_INDEX_URL"] == "http://localmason-package-cache:8101/simple/"
+    assert env["PIP_TRUSTED_HOST"] == "localmason-package-cache"
+    assert not any(name.startswith("UV_") and name != "UV_CACHE_DIR" for name in env)
+
+
+@pytest.mark.parametrize(
+    ("theirs", "expected"),
+    [
+        ("packages.example", "packages.example localmason-package-cache"),
+        ("", "localmason-package-cache"),
+        ("a.example localmason-package-cache", "a.example localmason-package-cache"),
+    ],
+)
+def test_pip_trusts_the_cache_beside_the_projects_own_hosts(theirs, expected):
+    """Or it would ignore the cache, which has no HTTPS."""
+    assert environment(PIP_TRUSTED_HOST=theirs)["PIP_TRUSTED_HOST"] == expected
+
+
+@pytest.mark.parametrize("env", [{}, {"PIP_TRUSTED_HOST": "packages.example"}])
+def test_without_the_cache_pip_is_told_nothing(env):
+    made = options(project=replace(PROJECT, env=env))["environment"]
+    assert "PIP_INDEX_URL" not in made
+    assert made.get("PIP_TRUSTED_HOST") == env.get("PIP_TRUSTED_HOST")
+
+
+def test_the_projects_own_index_wins():
+    env = environment(PIP_INDEX_URL="https://packages.example/simple/", PIP_TRUSTED_HOST="")
+    assert env["PIP_INDEX_URL"] == "https://packages.example/simple/"
+    assert env["PIP_TRUSTED_HOST"] == ""
+
+
+def test_nobody_signs_in_from_the_package_network(daemon):
+    daemon.add_network("builds", ("192.0.2.0/24",))
+    made = cached(daemon)
+    found = made.network()
+    assert found.subnets == ("192.0.2.0/24", "198.51.100.0/24")
+    for address in ("192.0.2.9", "198.51.100.9"):
+        why = refused_from(address, found, frozenset(), False)
+        assert why == "nobody can sign in from the network of the builds"
+    assert refused_from("203.0.113.9", found, frozenset(), False) is None
 
 
 # Finding, stopping and removing only its own
@@ -873,10 +1686,268 @@ def test_a_missing_network(daemon):
         docker_runner().network()
 
 
+# LocalMason's own images
+
+
+SERVER = "python -m localmason.server.app"
+
+
+@pytest.fixture
+def host(daemon, monkeypatch):
+    """A machine where this server runs in an image of its own."""
+    in_container(daemon, monkeypatch)
+    [own] = daemon.containers.values()
+    daemon.own = own["Image"] = daemon.add_image("localmason:2", kind="server", created=50)
+    return daemon
+
+
+def listed(**settings):
+    return {image.names: image for image in docker_runner(**settings).images().images}
+
+
+def reasons(**settings):
+    """Why each image is kept, by its first name."""
+    made = docker_runner(**settings)
+    found = made.images()
+    kept = storage.kept_because(found, made._config.projects)
+    return {image.names[0] if image.names else None: kept[image.id] for image in found.images}
+
+
+def deletions(daemon):
+    return [unquote(path.rpartition("/images/")[2]) for _, path, *_ in daemon.calls("DELETE", "")]
+
+
+def refused(image_id, **settings):
+    with pytest.raises(storage.ImageKept) as kept:
+        docker_runner(**settings).delete_image(image_id)
+    return str(kept.value)
+
+
+def test_what_is_told_of_an_image(host):
+    host.add_image("localmason-java:latest", "localmason-java:25", kind="build", created=9)
+    found = docker_runner().images()
+    assert found.own == host.own and not found.other_server
+    image = listed()["localmason-java:latest", "localmason-java:25"]
+    assert (image.size, image.kind, image.used) == (1000, "build", False)
+    assert image.created_at == datetime(1970, 1, 1, 0, 0, 9, tzinfo=UTC)
+
+
+FOREIGN = [
+    ["panelglide-dev:cuda"],
+    ["registry.example.com/me/panelglide:1"],
+    ["registry.example.com/localmason-java:1"],
+    ["localmason/java:1"],
+    ["localmason-tools/java:1"],
+    ["localmason-nas:5000/java:1"],
+    ["localmasonry:1"],
+    ["python:3.13-slim"],
+    [],
+    ["<none>:<none>"],
+    ["localmason-java:1", "panelglide-dev:cuda"],  # which is somebody's too
+]
+
+
+@pytest.mark.parametrize("names", FOREIGN)
+def test_a_foreign_image_is_never_listed(host, names):
+    foreign = host.add_image(*names)
+    assert set(listed()) == {("localmason:2",)}
+    with pytest.raises(KeyError):
+        docker_runner().delete_image(foreign)
+    assert deletions(host) == []
+
+
+def test_what_somebody_built_on_an_image_for_builds_is_theirs(host):
+    """It inherits the label."""
+    foreign = host.add_image("panelglide-dev:cuda", kind="build")
+    assert set(listed()) == {("localmason:2",)}
+    with pytest.raises(KeyError):
+        docker_runner().delete_image(foreign)
+    assert deletions(host) == []
+
+
+def test_which_images_are_localmasons(host):
+    host.add_image("localmason", created=1)
+    host.add_image("localmason-panelglide:latest")
+    host.add_image("registry.example.com/x/localmason:1", kind="server")
+    host.add_image("<none>:<none>", kind="build")
+    host.add_image(digests=["registry.example.com/x/y@sha256:" + "d" * 64], kind="server")
+    kinds = {names: image.kind for names, image in listed().items()}
+    assert kinds == {
+        ("localmason:2",): "server",
+        ("localmason",): "server",  # from before there was the label
+        ("localmason-panelglide:latest",): None,
+        ("registry.example.com/x/localmason:1",): "server",
+        (): "build",
+        ("registry.example.com/x/y@sha256:" + "d" * 64,): "server",
+    }
+
+
+def test_the_image_that_the_server_runs_is_kept(host):
+    assert refused(host.own) == "the server runs it"
+    assert deletions(host) == []
+
+
+def test_the_way_back_is_kept(host):
+    old = host.add_image("localmason:0", kind="server", created=10)
+    back = host.add_image("localmason:1", created=20)  # from before there was the label
+    assert refused(back) == "the way back to the version before"
+    docker_runner().delete_image(old)
+    assert deletions(host) == [old]
+
+
+def test_an_image_of_a_project_is_kept(host):
+    image = host.add_image("localmason-java:1", kind="build")
+    host.add("localmason-build-1-1", {}, status="running")
+    projects = {name: replace(PROJECT, name=name, image=image) for name in ("other", "java")}
+    assert refused(image, projects=projects) == "project java uses it"
+    assert deletions(host) == []
+
+
+@pytest.mark.parametrize("status", ["running", "exited", "created", "paused"])
+def test_an_image_of_any_container_is_kept(host, status):
+    image = host.add_image("localmason-java:1", kind="build")
+    container = host.add("somebodys", {}, status=status)
+    host.containers[container]["Image"] = image
+    assert refused(image) == "a container uses it"
+    assert deletions(host) == []
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        {"labels": {"localmason.image": "server"}},
+        {"labels": {}, "Command": SERVER},
+        {"labels": {}, "Command": f"/sbin/tini -- {SERVER}"},
+        {"labels": {}, "Image": "own"},
+    ],
+)
+@pytest.mark.parametrize("status", ["running", "exited"])
+def test_with_another_server_every_image_is_kept(host, other, status):
+    image = host.add_image("localmason-java:1", kind="build")
+    added = host.add("localmason-dev", other["labels"], status=status)
+    more = {key: value for key, value in other.items() if key != "labels"}
+    if "Image" in more:
+        more["Image"] = host.own
+    host.containers[added].update(more)
+    assert docker_runner().images().other_server
+    assert set(reasons().values()) == {"another LocalMason server runs here"}
+    assert refused(image) == "another LocalMason server runs here"
+    assert deletions(host) == []
+
+
+def test_helpers_are_no_other_server(host):
+    """They are containers of the server's own image."""
+    for role in ("network", "rules", "packages"):
+        labels = {"localmason.image": "server", "localmason.role": role}
+        host.containers[host.add(role, labels)]["Image"] = host.own
+    assert not docker_runner().images().other_server
+
+
+@pytest.mark.parametrize("instance", ["", "dev"])
+def test_a_build_that_runs_the_server_is_no_other_server(host, instance):
+    """As one of LocalMason itself does. One of another server's builds tells of that server."""
+    labels = {"localmason.instance": instance, "localmason.build": "1", "localmason.step": "1"}
+    added = host.add("localmason-build-1-1", labels, status="running")
+    host.containers[added]["Command"] = SERVER
+    assert not docker_runner(instance=instance).images().other_server
+    assert docker_runner(instance="another").images().other_server
+    del labels["localmason.build"]  # not a build
+    assert docker_runner(instance=instance).images().other_server
+
+
+def test_an_image_that_the_running_server_has_loaded_is_kept(host):
+    """It is asked after the images are listed, as that can take long."""
+    image, free = (host.add_image(f"localmason-java:{n}", kind="build") for n in (1, 2))
+    made = docker_runner()
+    with pytest.raises(storage.ImageKept, match="^the running server uses it until"):
+        made.delete_image(image, lambda: {image})
+    with pytest.raises(storage.ImageKept, match=f"^{re.escape(storage.NEVER_STARTED)}$"):
+        made.delete_image(image, lambda: None)
+    assert deletions(host) == []
+    made.delete_image(free, lambda: {image})
+    assert deletions(host) == [free]
+
+
+def test_without_its_own_image_every_image_is_kept(host):
+    image = host.add_image("localmason-java:1", kind="build")
+    host.containers.clear()
+    assert refused(image) == storage.UNKNOWN_SERVER
+    gone = "sha256:" + "e" * 64
+    assert refused(image, server_image=gone) == storage.UNKNOWN_SERVER
+    assert deletions(host) == []
+
+
+def test_a_server_with_a_hostname_of_its_own_knows_itself_by_its_folder(host, monkeypatch):
+    image = host.add_image("localmason-java:1", kind="build")
+    monkeypatch.setattr(runner.socket, "gethostname", lambda: "builds")
+    settings = {"server_image": host.own}
+    [own] = host.containers.values()
+    own["State"]["Status"] = "running"
+    assert refused(image, **settings) == "another LocalMason server runs here"
+    own["Mounts"] = [{"Source": "/srv/other"}]
+    assert refused(image, **settings) == "another LocalMason server runs here"
+    own["Mounts"].append({"Source": HOST})
+    assert not docker_runner(**settings).images().other_server
+    second = host.add("localmason-dev", {"localmason.image": "server"}, status="running")
+    assert refused(image, **settings) == "another LocalMason server runs here"
+    del host.containers[second]
+    docker_runner(**settings).delete_image(image)
+    assert deletions(host) == [image]
+
+
+def test_an_image_with_two_names_goes(host):
+    image = host.add_image("localmason-java:latest", "localmason-java:25", kind="build")
+    docker_runner().delete_image(image)
+    assert [each["Id"] for each in host.images] == [host.own]
+    assert deletions(host) == ["localmason-java:latest", image]
+    for _, _, query, _ in host.calls("DELETE", ""):  # nor does anything go that it was built on
+        assert query == {"force": "False", "noprune": "True"}
+
+
+def test_a_name_that_a_newer_image_has_by_now_is_left_alone(host, monkeypatch):
+    old = host.add_image("localmason-java:latest", "localmason-java:25", kind="build")
+    decide = runner.kept_because
+
+    def build_again(*args):
+        new = host.add_image("localmason-java:latest", kind="build")
+        host.image_of(old)["RepoTags"].remove("localmason-java:latest")
+        host.new = new
+        return decide(*args)
+
+    monkeypatch.setattr(runner, "kept_because", build_again)
+    docker_runner().delete_image(old)
+    assert [each["Id"] for each in host.images] == [host.own, host.new]
+    assert host.image_of("localmason-java:latest")["Id"] == host.new
+
+
+def test_dockers_refusal_is_told(host):
+    image = host.add_image("localmason-java:1", kind="build")
+    host.built_on[image] = "conflict: image has dependent child images"
+    assert refused(image) == (
+        "Docker refuses to delete it: conflict: image has dependent child images"
+    )
+    assert host.image_of("localmason-java:1")  # it can still be found
+
+
+def test_nothing_goes_if_docker_does_not_say_what_containers_use(host):
+    image = host.add_image("localmason-java:1", kind="build")
+    host.containers[host.add("odd", {})]["Image"] = ""
+    with pytest.raises(RunnerError, match="does not say which image"):
+        docker_runner().delete_image(image)
+    assert deletions(host) == []
+
+
+def test_an_image_that_is_gone(host):
+    with pytest.raises(KeyError):
+        docker_runner().delete_image("sha256:" + "e" * 64)
+
+
 # Trouble with Docker
 
 
 CALLS = {
+    "images": lambda r: r.images(),
+    "delete_image": lambda r: r.delete_image(IMAGE),
     "start": lambda r: r.start(7, 1, PROJECT, ["python"]),
     "find": lambda r: r.find(7, 1),
     "output": lambda r: list(r.output(7, 1)),
@@ -885,6 +1956,8 @@ CALLS = {
     "remove": lambda r: r.remove(7),
     "labelled": lambda r: r.labelled(),
     "network": lambda r: r.network(),
+    "ensure_packages": lambda r: r.ensure_packages(),
+    "stop_packages": lambda r: r.stop_packages(),
 }
 
 
@@ -901,7 +1974,8 @@ def test_docker_cannot_be_reached(call, monkeypatch):
 def test_an_error_from_docker_is_a_runner_error(daemon, call):
     daemon.ours("", 7, 1, status="running")
     daemon.errors["json"] = (500, "the daemon is unwell")  # lists and inspections
-    daemon.errors["builds"] = daemon.errors["json"]  # the network
+    daemon.errors["builds"] = daemon.errors["json"]  # the networks
+    daemon.errors["localmason-packages"] = daemon.errors["json"]
     with pytest.raises(RunnerError, match="the daemon is unwell"):
         CALLS[call](docker_runner())
 

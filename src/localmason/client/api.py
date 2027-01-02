@@ -4,6 +4,7 @@ Every call that can block runs in a daemon thread, or waits for a moment at a ti
 Ctrl+C does not end a wait for a socket.
 """
 
+import hashlib
 import json
 import queue
 import re
@@ -26,6 +27,7 @@ from localmason.protocol import (
     CLOSE_FINISHED,
     CLOSE_NO_BUILD,
     FINAL,
+    Artifacts,
     BuildDetail,
     BuildRequest,
     BuildView,
@@ -37,6 +39,8 @@ BUILDS = "/api/v1/builds"
 PASSES = "/api/v1/passes"
 MESSAGE_LIMIT = 8 * 1024**2  # bytes: 256 KB of log can be six times as long in JSON
 SOCKET_FAILURES = 3  # in a row, before the state is asked for instead
+DOWNLOAD_TRIES = 3  # of a zip that arrives broken
+DOWNLOAD_CHUNK = 1024**2  # bytes
 LONG_ADDRESS = 60_000  # characters, from which on a server may refuse to read it
 
 
@@ -49,6 +53,7 @@ class Timing:
     transfer: float = 60  # without any of a request being taken
     answer: float = 15  # of one attempt
     answer_submission: float = 120  # as the server may have to ask GitHub first
+    answer_download: float = 90  # for each part, as the server's disk may have to start first
     retry: float = 2  # before the second attempt, and twice as long before each later one
     retry_most: float = 15
     retry_after_most: float = 120  # whatever the server asks for
@@ -87,6 +92,10 @@ class Refused(ClientError):
 
 class _Lost(Exception):
     """The WebSocket ended before the build did."""
+
+
+class _Broken(Exception):
+    """A download did not arrive as it is on the server."""
 
 
 class _NoSocket(Exception):
@@ -315,6 +324,54 @@ class Api:
                 if view.state is State.CANCELLED:
                     return view
             raise
+
+    def download(self, build_id: int, wanted: Artifacts, out: Path) -> None:
+        """Write the zip with the files of a build to a new file, whole and with the right
+        checksum. One that breaks off is asked for again, from the start."""
+        for left in reversed(range(DOWNLOAD_TRIES)):
+            try:
+                return self._download(build_id, wanted, out)
+            except _Broken as error:
+                problem = f"the download of the files broke off: {error}"
+            if not left:
+                raise Unavailable(f"{problem}. That was attempt {DOWNLOAD_TRIES}")
+            self.notice(f"{problem}. Trying again from the start.")
+            self.pause(self.timing.retry)
+
+    def _download(self, build_id: int, wanted: Artifacts, out: Path) -> None:
+        request = self._http.build_request(
+            "GET",
+            f"{self.url}{BUILDS}/{build_id}/artifacts",
+            headers={"Accept-Encoding": "identity"},  # the checksum is that of the zip itself
+            timeout=self._timeout(self.timing.answer_download),
+        )
+
+        def send() -> httpx.Response:
+            response = self._http.send(request, stream=True)
+            if response.status_code != 200:
+                response.read()  # for what it says
+            return response
+
+        response = self._ask(lambda: self.call(send), self.timing.lookup, self.timing.submit_busy)
+        digest = hashlib.sha256()
+        size = 0
+        try:
+            parts = response.iter_raw(DOWNLOAD_CHUNK)
+            with out.open("wb") as file:
+                while part := self.call(lambda: next(parts, b"")):
+                    size += len(part)
+                    if size > wanted.size:
+                        raise _Broken("the server sent more than it had announced")
+                    digest.update(part)
+                    file.write(part)
+        except (httpx.RequestError, httpx.StreamError) as error:
+            raise _Broken(_reason(error)) from None
+        finally:
+            response.close()
+        if size != wanted.size:
+            raise _Broken(f"only {size} of {wanted.size} bytes arrived")
+        if digest.hexdigest() != wanted.sha256:
+            raise _Broken("what arrived does not have the right checksum")
 
     def find_pass(self, project: str, tree: str, command: Sequence[str]) -> BuildView | None:
         too_long = Refused("the command is too long to look up: the server cannot read the request")

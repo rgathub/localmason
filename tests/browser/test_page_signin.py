@@ -310,7 +310,7 @@ def test_addresses_and_menu(signed_in):
     admin = signed_in("admin", "#/users/anna")
     expect(heading(admin, "anna")).to_be_visible()
     expect(admin.get_by_role("navigation").get_by_role("link")).to_have_text(
-        ["Builds", "Users", "Account"]
+        ["Builds", "Users", "Storage", "Account"]
     )
 
 
