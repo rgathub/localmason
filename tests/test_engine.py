@@ -3279,7 +3279,8 @@ def test_nothing_changes_a_stored_pass(keeping, monkeypatch, event):
             server.now += timedelta(days=1)
         gate.open.set()
         server.start()
-    gate.open.set()
+    if event != "cancel":  # which ends the wait by itself, and could come too late otherwise
+        gate.open.set()
     view = server.finished(1)
     assert (view.state, view.exit_code, view.reason) == (State.PASSED, 0, None)
     if event.startswith("cancel"):
