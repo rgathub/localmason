@@ -4,6 +4,7 @@
 import hashlib
 import logging
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -152,12 +153,12 @@ def test_a_link_works_once_and_without_a_key(keeping, web):
 
 
 def test_a_link_is_valid_for_60_seconds(keeping, web, monkeypatch):
-    now = time.monotonic()
+    now = made = time.monotonic()
     monkeypatch.setattr(artifact_api, "time", SimpleNamespace(monotonic=lambda: now))
     first, second = (web.http.post(LINK).json()["path"] for _ in range(2))
-    now += 59.9
+    now = made + 59.9
     assert web.raw("GET", first)[0] == 200
-    now += 0.1
+    now = made + 60  # not 0.1 more, which can round to less than this
     assert web.raw("GET", second)[0] == 404
 
 
@@ -183,7 +184,9 @@ def test_the_secret_is_not_in_the_log(keeping, web, caplog):
     for address in (odd, path.upper(), f"{path}/", path.replace("/v1/", "/v1//"), path, path):
         web.raw("GET", address)
     web.raw("DELETE", path)
-    until(lambda: any("DELETE" in record.getMessage() for record in caplog.records))
+    # The line of a request may come after the one of the next, as it follows the answer.
+    asked = re.compile("(GET|DELETE) .*, [0-9.]+ s$")
+    until(lambda: sum(bool(asked.search(r.getMessage())) for r in list(caplog.records)) == 7)
     lines = [r.getMessage() for r in caplog.records if not r.name.startswith(others)]
     assert not any(secret.lower() in line.lower() for line in lines)
     assert sum("GET /api/v1/downloads/… 200" in line for line in lines) == 1
