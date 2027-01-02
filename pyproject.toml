@@ -33,6 +33,7 @@ dev = [
     "localmason[server]",
     "playwright>=1.66.1",
     "pytest",
+    "pytest-xdist>=3.9.0",
     "ruff",
 ]
 fuzz = [  # for the targets in fuzz/, which Atheris runs on Linux only
